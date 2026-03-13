@@ -1,0 +1,104 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "name": "Run Flow-Planner Simulation",
+        "type": "python",
+        "request": "launch",
+        "program": "/home/syk/workspace/Flow-Planner/nuplan-devkit/nuplan/planning/script/run_simulation.py",
+        "console": "integratedTerminal",
+        "cwd": "/home/syk/workspace/Flow-Planner",
+        "env": {
+          "CUDA_VISIBLE_DEVICES": "0",
+          "HYDRA_FULL_ERROR": "1",
+          "NUPLAN_DEVKIT_ROOT": "/home/syk/workspace/Flow-Planner/nuplan-devkit",
+          "NUPLAN_DATA_ROOT": "/home/syk/workspace/Flow-Planner/dataset",
+          "NUPLAN_MAPS_ROOT": "/home/syk/workspace/Flow-Planner/dataset/maps",
+          "NUPLAN_EXP_ROOT": "/home/syk/workspace/Flow-Planner"
+        },
+        "args": [
+          "+simulation=closed_loop_reactive_agents",
+          "planner=flow_planner",
+          "planner.flow_planner.config_path=/home/syk/workspace/Flow-Planner/logs/outputs/FlowPlannerTraining/flow_planner_standard/2026-03-10_19-23-06/.hydra/config.yaml",
+          "planner.flow_planner.ckpt_path=/home/syk/workspace/Flow-Planner/logs/outputs/FlowPlannerTraining/flow_planner_standard/2026-03-10_19-23-06/model_epoch_280_trainloss_0.0030.pth",
+          "scenario_builder=nuplan",
+          "scenario_filter=test14-random",
+          "experiment_uid=flow_planner/test14-random/flow_planner_release/model_epoch_280_trainloss_0.0030_debug",
+          "verbose=true",
+          "worker=ray_distributed",
+          "worker.threads_per_node=20",
+          "distributed_mode=SINGLE_NODE",
+          "number_of_gpus_allocated_per_simulation=0.15",
+          "enable_simulation_progress_bar=true",
+          "hydra.searchpath=[pkg://flow_planner.nuplan_simulation.scenario_filter, pkg://flow_planner.nuplan_simulation, pkg://nuplan.planning.script.config.common, pkg://nuplan.planning.script.experiments]"
+        ],
+        "justMyCode": false
+      },
+      {
+        "name": "Run NuBoard (.nuboard file)",
+        "type": "python",
+        "request": "launch",
+        "program": "/home/syk/workspace/Flow-Planner/nuplan-devkit/nuplan/planning/script/run_nuboard.py",
+        "console": "integratedTerminal",
+        "cwd": "/home/syk/workspace/Flow-Planner/nuplan-devkit",
+        "env": {
+          "NUPLAN_DEVKIT_ROOT": "/home/syk/workspace/Flow-Planner/nuplan-devkit",
+          "NUPLAN_DATA_ROOT": "/home/syk/workspace/Flow-Planner/dataset",
+          "NUPLAN_MAPS_ROOT": "/home/syk/workspace/Flow-Planner/dataset/maps",
+          "NUPLAN_EXP_ROOT": "/home/syk/workspace/Flow-Planner",
+          "HYDRA_FULL_ERROR": "1"
+        },
+        "args": [
+          "simulation_path=/home/syk/workspace/Flow-Planner/exp/simulation/closed_loop_nonreactive_agents/flow_planner/test14-random/flow_planner_release/model_epoch_280_trainloss_0.0030_debug",
+          "port_number=5006",
+          "async_scenario_rendering=true",
+          "scenario_rendering_frame_rate_cap_hz=30"
+        ],
+        "justMyCode": false
+      },
+      {
+        "name": "Debug train_predictor",
+        "type": "python",
+        "request": "launch",
+        "python": "/home/syk/miniconda3/envs/flow/bin/python",
+        "module": "torch.distributed.run",
+        "console": "integratedTerminal",
+        "justMyCode": false,
+        "env": {
+          "CUDA_VISIBLE_DEVICES": "0"
+        },
+        "args": [
+          "--nnodes", "1",
+          "--nproc-per-node", "1",
+          "--standalone",
+          "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/train_predictor.py",
+          "--train_set", "/home/syk/workspace/Hyper-Diffusion-Planner/dataset/preprocess",
+          "--train_set_list", "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/train_set_list.json",
+          "--diffusion_model_type", "x_start",
+          "--diffusion_supervision_type", "x_start",
+          "--normalization_file_path", "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/normalization.json",
+          "--batch_size", "512"
+        ]
+      },
+      {
+        "name": "Debug train_predictor (single process)",
+        "type": "python",
+        "request": "launch",
+        "python": "/home/syk/miniconda3/envs/flow/bin/python",
+        "program": "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/train_predictor.py",
+        "console": "integratedTerminal",
+        "justMyCode": false,
+        "env": {
+          "CUDA_VISIBLE_DEVICES": "0"
+        },
+        "args": [
+          "--train_set", "/home/syk/workspace/Hyper-Diffusion-Planner/dataset/preprocess",
+          "--train_set_list", "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/train_set_list.json",
+          "--diffusion_model_type", "x_start",
+          "--diffusion_supervision_type", "x_start",
+          "--normalization_file_path", "/home/syk/workspace/Hyper-Diffusion-Planner/HDP-nuplan/normalization.json",
+          "--batch_size", "128"
+        ]
+      }
+    ]
+  }
