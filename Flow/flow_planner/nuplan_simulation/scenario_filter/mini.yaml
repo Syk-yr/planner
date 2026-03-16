@@ -1,0 +1,124 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+scenario_types: # List of scenario types to include
+  - starting_left_turn
+  - starting_right_turn
+  - starting_straight_traffic_light_intersection_traversal
+  - stopping_with_lead
+  - high_lateral_acceleration
+  - high_magnitude_speed
+  - low_magnitude_speed
+  - traversing_pickup_dropoff
+  - waiting_for_pedestrian_to_cross
+  - behind_long_vehicle
+  - stationary_in_traffic
+  - near_multiple_vehicles
+  - changing_lane
+  - following_lane_with_lead
+
+scenario_tokens:
+  - "2a00c1ceca955ea0"
+  - "ddc7b25cd4645ed9"
+  - "2f8b4cd6ae075f8b"
+  - "6cfb11d6e9e857e7"
+  - "40e9c1be5e3c5dde"
+  - "c8f224ba43715f22"
+  - "4dbb4cfe3259535d"
+  - "8727b60361ff51fc"
+  - "c8198c2af5c25ef7"
+  - "bfe50d4060275f47"
+  - "aacba5bf77685706"
+  - "3b25acc7b3f1549b"
+  - "af33eaae04f957ec"
+  - "16142b62bcbb56be"
+  - "3b520d1800855c2d"
+  - "d083de6a29525398"
+  - "8ee56786d3265283"
+  - "b823d06ec5c85930"
+  - "ce3702531b79560a"
+  - "57339c78cdb05a2f"
+  - "30db97dfe6745228"
+  - "e49622f26903596c"
+  - "f3818f00edd157b3"
+  - "3f0dc0568d285588"
+  - "c403366beb185a9d"
+  - "32100d7b7e4f5715"
+  - "bbf90afc014d516f"
+  - "f750acc4310358f8"
+  - "344758ea7d0054be"
+  - "e9a6b5590a4d5aca"
+  - "d512b5c39661584f"
+  - "288b6300831a52f6"
+  - "d06ffc117972519c"
+  - "e768668e99cf50f5"
+  - "1d14522ef4d05a36"
+  - "7321e97b52a1544c"
+  - "9486228dec4b57b2"
+  - "f24c3ec6105d5879"
+  - "421801d81cc85b31"
+  - "a3a7d8692ff252b9"
+  - "2a343f3e69105004"
+  - "351aa3a2ad92563f"
+  - "81e90a041cfb5f06"
+  - "f8ace08a4ba058cf"
+  - "3635a6ae72965dd2"
+  - "90aa9c678f345572"
+  - "41cabdaeba4258ba"
+  - "21f1e2ef609352b5"
+  - "632e6386aca65f4c"
+  - "491226b4c7255e47"
+  - "2673dc484a8f515d"
+  - "fa7ca069dc4c5d6d"
+  - "03e76481361a5d68"
+  - "958bc55ad73c5ea6"
+  - "9781da94e0905263"
+  - "c01c364aee0e50d9"
+  - "b3ac563e09bd5dfa"
+  - "7fca7e7f6aa55111"
+  - "f9380c78822e5ed1"
+  - "b67bdbc343e45636"
+  - "71a9e87c9ecb5db9"
+  - "005a5671bc8c5574"
+  - "08e1c1f459015bc7"
+  - "a59f3168977b5a52"
+  - "3a034e5a89d656d6"
+  - "3389c65926b55790"
+  - "fb77dce6c3475940"
+  - "0b618eeec9a4502e"
+  - "000b4ca0927257cb"
+  - "257ba3060b5758d6"
+  - "518a4c68dd2954ae"
+  - "d371150cf5575682"
+  - "e483b3f20bbc5f8b"
+  - "b006e4eec7555f76"
+  - "34b71412eff65b54"
+  - "e068cb8c6e4e5977"
+  - "ce60fed20a705ff0"
+  - "2c310964d63153a5"
+  - "27877fb1ab7f51aa"
+  - "c8d8195ec5025b14"
+  - "fa0711be8e2f5c01"
+  - "e64c9dfd91cd535e"
+  - "0ad577e102545991"
+  - "9b26e2b42f5f50a7"
+  - "86cfa0d5d3535a5e"
+  - "7517e7846a1c5243"
+  - "47e5fb1c367b5d2d"
+  - "6456ac30fea05bb8"
+  - "69cccfaed9ae5061"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+
+num_scenarios_per_type: 100
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null # Whether to remove scenarios where the ego moves less than a certain amount
+ego_start_speed_threshold: null # Limit to scenarios where the ego reaches a certain speed from below
+ego_stop_speed_threshold: null # Limit to scenarios where the ego reaches a certain speed from above
+speed_noise_tolerance: null # Value at or below which a speed change between two timepoints should be ignored as noise.
+
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false
