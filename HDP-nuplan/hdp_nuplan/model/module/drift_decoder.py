@@ -85,7 +85,7 @@ class DriftTransformer(nn.Module):
 
         self.route_encoder = route_encoder
         self.agent_embedding = nn.Embedding(future_length, hidden_dim)
-
+        self.ego_state_proj = nn.Linear(2, hidden_dim)
         # z -> hidden token
         self.preproj = Mlp(
             in_features=latent_dim,
@@ -108,7 +108,7 @@ class DriftTransformer(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
 
-    def forward(self, z, cross_c, route_lanes):
+    def forward(self, z, cross_c, route_lanes, ego_current_states):
         """
         z:       [B, T, 4]
         cross_c: [B, N, D]
@@ -116,7 +116,10 @@ class DriftTransformer(nn.Module):
         B, T, _ = z.shape
 
         x = self.preproj(z)
-        x = x + self.agent_embedding.weight[None, :, :].expand(B, -1, -1)
+        x_embedding = self.agent_embedding.weight[None, :, :].expand(B, -1, -1) # (B, T, D) 
+        ego_state_embedding = self.ego_state_proj(ego_current_states)
+        ego_state_embedding = ego_state_embedding[:, None, :]
+        x = x + x_embedding + ego_state_embedding
 
         route_encoding = self.route_encoder(route_lanes)   # [B, D]
         y = self.cond_proj(route_encoding)                 # [B, D]
@@ -224,6 +227,7 @@ class Decoder(nn.Module):
         ego_neighbor_encoding = encoder_outputs["encoding"]
         B = ego_neighbor_encoding.shape[0]
         route_lanes = inputs["route_lanes"]
+        ego_v = inputs['ego_current_state'][:, 4:6]
 
         if self.training:
             gt_traj = inputs["sampled_trajectories"]      # [B, T, 4], normalized target
@@ -233,6 +237,7 @@ class Decoder(nn.Module):
                 z,
                 ego_neighbor_encoding,
                 route_lanes,
+                ego_v,
             ).reshape(B, -1, 4)
 
             loss_dict = self._compute_train_loss(pred_traj, gt_traj)
@@ -249,6 +254,7 @@ class Decoder(nn.Module):
                 z,
                 ego_neighbor_encoding,
                 route_lanes,
+                ego_v,
             ).reshape(B, -1, 4)
 
             pred_world = self._postprocess_prediction(pred_traj)
