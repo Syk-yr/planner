@@ -88,9 +88,9 @@ class HyperDiffusionPlanner(AbstractPlanner):
             else:
                 if "model" in state_dict.keys():
                     state_dict = state_dict['model']
-            # use for ddp
-            model_state_dict = {k[len("module."):]: v for k, v in state_dict.items() if k.startswith("module.")}
-            self._planner.load_state_dict(model_state_dict)
+            # # use for ddp
+            # model_state_dict = {k[len("module."):]: v for k, v in state_dict.items() if k.startswith("module.")}
+            self._planner.load_state_dict(state_dict)
         else:
             print("load random model")
         
@@ -107,7 +107,7 @@ class HyperDiffusionPlanner(AbstractPlanner):
 
     def outputs_to_trajectory(self, outputs: Dict[str, torch.Tensor], ego_state_history: Deque[EgoState]) -> List[InterpolatableState]:    
 
-        predictions = outputs['prediction'][0, 0].detach().cpu().numpy().astype(np.float64) # T, 4
+        predictions = outputs['prediction'][0].detach().cpu().numpy().astype(np.float64) # T, 4
         heading = np.arctan2(predictions[:, 3], predictions[:, 2])[..., None]
         predictions = np.concatenate([predictions[..., :2], heading], axis=-1) 
 

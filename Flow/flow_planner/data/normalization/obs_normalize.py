@@ -24,8 +24,6 @@ class ObservationNormalizer:
             if k == 'ego_past':
                 continue
             mask = torch.sum(torch.ne(data.__dict__[k], 0), dim=-1) == 0
-            print(len(v["mean"]))
-            print(k)
             data.__dict__[k] = (data.__dict__[k] - v["mean"].to(data.__dict__[k].device)) / v["std"].to(data.__dict__[k].device)
             data.__dict__[k][mask] = 0
         return data

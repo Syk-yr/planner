@@ -46,7 +46,7 @@ class DataProcessor(object):
 
     def sampled_past_ego_states_to_array(self, past_ego_states: List[EgoState]) -> npt.NDArray[np.float32]:
 
-        output = np.zeros((len(past_ego_states), 13), dtype=np.float64)
+        output = np.zeros((len(past_ego_states), 7), dtype=np.float64) # 13
         for i in range(0, len(past_ego_states), 1):
             
             output[i, EgoInternalIndex.x()] = past_ego_states[i].rear_axle.x
@@ -56,10 +56,10 @@ class DataProcessor(object):
             output[i, EgoInternalIndex.vy()] = past_ego_states[i].dynamic_car_state.rear_axle_velocity_2d.y
             output[i, EgoInternalIndex.ax()] = past_ego_states[i].dynamic_car_state.rear_axle_acceleration_2d.x
             output[i, EgoInternalIndex.ay()] = past_ego_states[i].dynamic_car_state.rear_axle_acceleration_2d.y
-            output[i, 7] = self._vehicle_parameters.width
-            output[i, 8] = self._vehicle_parameters.length
+        #     output[i, 7] = self._vehicle_parameters.width
+        #     output[i, 8] = self._vehicle_parameters.length
             
-        output[:, 9] = 1 # ego_type
+        # output[:, 9] = 1 # ego_type
 
         return output
 
