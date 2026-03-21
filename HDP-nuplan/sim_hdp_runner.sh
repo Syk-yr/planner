@@ -1,50 +1,51 @@
-export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export CUDA_VISIBLE_DEVICES=0 # ,1,2,3,4,5,6,7
 export HYDRA_FULL_ERROR=1
 
 ###################################
 # User Configuration Section
 ###################################
 # Set environment variables
-export NUPLAN_DEVKIT_ROOT="REPLACE_WITH_NUPLAN_DEVIKIT_DIR"  # nuplan-devkit absolute path (e.g., "/home/user/nuplan-devkit")
-export NUPLAN_DATA_ROOT="REPLACE_WITH_DATA_DIR"  # nuplan dataset absolute path (e.g. "/data")
-export NUPLAN_MAPS_ROOT="REPLACE_WITH_MAPS_DIR" # nuplan maps absolute path (e.g. "/data/nuplan-v1.1/maps")
-export NUPLAN_EXP_ROOT="REPLACE_WITH_EXP_DIR" # nuplan experiment absolute path (e.g. "/data/nuplan-v1.1/exp")
+export NUPLAN_DEVKIT_ROOT="/home/syk/workspace/Hyper-Diffusion-Planner/nuplan-devkit"  # nuplan-devkit absolute path (e.g., "/home/user/nuplan-devkit")
+export NUPLAN_DATA_ROOT="/home/syk/workspace/Hyper-Diffusion-Planner/dataset"  # nuplan dataset absolute path (e.g. "/data")
+export NUPLAN_MAPS_ROOT="/home/syk/workspace/Hyper-Diffusion-Planner/dataset/maps" # nuplan maps absolute path (e.g. "/data/nuplan-v1.1/maps")
+export NUPLAN_EXP_ROOT="/home/syk/workspace/Hyper-Diffusion-Planner/dataset" # nuplan experiment absolute path (e.g. "/data/nuplan-v1.1/exp")
 
 # Dataset split to use
 # Options: 
 #   - "test14-random"
 #   - "test14-hard"
 #   - "val14"
-SPLIT="REPLACE_WITH_SPLIT"  # e.g., "val14"
+SPLIT="test14-random"  # e.g., "val14"
 
 # Challenge type
 # Options: 
 #   - "closed_loop_nonreactive_agents"
 #   - "closed_loop_reactive_agents"
-CHALLENGE="REPLACE_WITH_CHALLENGE"  # e.g., "closed_loop_nonreactive_agents"
+CHALLENGE="closed_loop_reactive_agents"  # e.g., "closed_loop_nonreactive_agents"
 ###################################
 
 
-BRANCH_NAME=hyper_diffusion_planner_nuplan
-ARGS_FILE=./checkpoints/args.json
-CKPT_FILE=./checkpoints/model.pth
+BRANCH_NAME=hyper_drift_planner_nuplan
+ARGS_FILE=/home/syk/workspace/Hyper-Diffusion-Planner/training_log/hyper-drift-planner-training/2026-03-13-22:07:43/args.json
+CKPT_FILE=/home/syk/workspace/Hyper-Diffusion-Planner/training_log/hyper-drift-planner-training/2026-03-13-22:07:43/model_epoch_40_trainloss_0.0813.pth
 
 if [ "$SPLIT" == "val14" ]; then
     SCENARIO_BUILDER="nuplan"
 else
     SCENARIO_BUILDER="nuplan_challenge"
 fi
+SCENARIO_BUILDER="nuplan"
 echo "Processing $CKPT_FILE..."
 FILENAME=$(basename "$CKPT_FILE")
 FILENAME_WITHOUT_EXTENSION="${FILENAME%.*}"
 
-PLANNER=hyper_diffusion_planner
+PLANNER=hyper_drift_planner
 
 python $NUPLAN_DEVKIT_ROOT/nuplan/planning/script/run_simulation.py \
     +simulation=$CHALLENGE \
     planner=$PLANNER \
-    planner.hyper_diffusion_planner.config.args_file=$ARGS_FILE \
-    planner.hyper_diffusion_planner.ckpt_path=$CKPT_FILE \
+    planner.hyper_drift_planner.config.args_file=$ARGS_FILE \
+    planner.hyper_drift_planner.ckpt_path=$CKPT_FILE \
     scenario_builder=$SCENARIO_BUILDER \
     scenario_filter=$SPLIT \
     experiment_uid=$PLANNER/$SPLIT/$BRANCH_NAME/${FILENAME_WITHOUT_EXTENSION}_$(date "+%Y-%m-%d-%H-%M-%S") \

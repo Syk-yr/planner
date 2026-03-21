@@ -18,6 +18,7 @@ from hdp_nuplan.utils.dataset import DiffusionPlannerData
 from hdp_nuplan.utils import ddp
 
 from hdp_nuplan.train_epoch import train_epoch
+from hdp_nuplan.train_drift_epoch import train_drift_epoch
 
 def boolean(v):
     if isinstance(v, bool):
@@ -96,7 +97,7 @@ def get_args():
     parser.add_argument('--use_wandb', default=False, type=boolean)
     parser.add_argument('--notes', default='', type=str)
 
-    parser.add_argument('--drift_temp', type=float, default=0.05)
+    parser.add_argument('--drift_temp', type=float, default=5.0)
     parser.add_argument('--rec_weight', type=float, default=1.0)
     parser.add_argument('--drift_weight', type=float, default=1.0)
     parser.add_argument('--use_feature_drift', default=False, type=boolean)
@@ -119,6 +120,12 @@ def model_training(args):
 
     # init ddp
     global_rank, rank, _ = ddp.ddp_setup_universal(True, args)
+    if args.planner_type == 'diffusion':
+        args.name = "hyper-diffusion-planner-training"
+    elif args.planner_type == 'drift':
+        args.name = "hyper-drift-planner-training"
+    else:
+        args.name = "planner-training"
 
     if global_rank == 0:
         # Logging
@@ -205,7 +212,11 @@ def model_training(args):
     for epoch in range(init_epoch, train_epochs):
         if global_rank == 0:
             print(f"Epoch {epoch+1}/{train_epochs}")
-        train_loss, train_total_loss = train_epoch(train_loader, planner, optimizer, args, model_ema, aug)
+        
+        if args.planner_type == 'diffusion':
+            train_loss, train_total_loss = train_epoch(train_loader, planner, optimizer, args, model_ema, aug)
+        else:
+            train_loss, train_total_loss = train_drift_epoch(train_loader, planner, optimizer, args, model_ema, aug)
         
 
 
