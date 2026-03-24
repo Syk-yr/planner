@@ -24,8 +24,8 @@ logger = logging.getLogger(__name__)
 set_default_path()
 
 # If set, use the env. variable to overwrite the Hydra config
-CONFIG_PATH = os.getenv('NUPLAN_HYDRA_CONFIG_PATH', '/home/syk/workspace/Planner/nuplan-devkit/nuplan/planning/script/config/simulation')
-print(CONFIG_PATH)
+CONFIG_PATH = os.getenv('NUPLAN_HYDRA_CONFIG_PATH', 'config/simulation')
+
 if os.environ.get('NUPLAN_HYDRA_CONFIG_PATH') is not None:
     CONFIG_PATH = os.path.join('../../../../', CONFIG_PATH)
 
@@ -107,7 +107,6 @@ def main(cfg: DictConfig) -> None:
     assert cfg.simulation_log_main_path is None, 'Simulation_log_main_path must not be set when running simulation.'
 
     # Execute simulation with preconfigured planner(s).
-    # print(cfg)
     run_simulation(cfg=cfg)
 
     if is_s3_path(Path(cfg.output_dir)):

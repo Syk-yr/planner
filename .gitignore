@@ -1,3 +1,9 @@
 */.vscode/*
 dataset/*
 training_log/*
+*.pyc
+*.pth
+*.pkl
+*.ckpt
+*.npy
+__pycache__

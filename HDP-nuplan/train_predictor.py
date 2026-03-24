@@ -97,7 +97,7 @@ def get_args():
     parser.add_argument('--use_wandb', default=False, type=boolean)
     parser.add_argument('--notes', default='', type=str)
 
-    parser.add_argument('--drift_temp', type=float, default=5.0)
+    parser.add_argument('--drift_temp', type=float, default=20.0)
     parser.add_argument('--rec_weight', type=float, default=1.0)
     parser.add_argument('--drift_weight', type=float, default=1.0)
     parser.add_argument('--use_feature_drift', default=False, type=boolean)

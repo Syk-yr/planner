@@ -151,7 +151,8 @@ class DataProcessor(object):
 
             # gather data
             data = {"map_name": map_name, "token": token, "ego_current_state": ego_current_state, "ego_agent_future": ego_agent_future,
-                    "neighbor_agents_past": neighbor_agents_past, "neighbor_agents_future": neighbor_agents_future, "static_objects": static_objects}
+                    "neighbor_agents_past": neighbor_agents_past, "neighbor_agents_future": neighbor_agents_future, "static_objects": static_objects, 
+                    "ego_past": ego_agent_past}
             data.update(vector_map)
 
             self.save_to_disk(self._save_dir, data)

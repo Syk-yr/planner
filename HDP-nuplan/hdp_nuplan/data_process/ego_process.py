@@ -7,7 +7,7 @@ from nuplan.common.actor_state.ego_state import EgoState
 from nuplan.planning.training.preprocessing.utils.agents_preprocessing import EgoInternalIndex
 from nuplan.planning.training.preprocessing.features.trajectory_utils import convert_absolute_to_relative_poses
 from nuplan.common.actor_state.vehicle_parameters import get_pacifica_parameters
-
+vehicle_parameters = get_pacifica_parameters()
 def get_ego_past_array_from_scenario(scenario, num_past_poses, past_time_horizon):
     
     current_ego_state = scenario.initial_ego_state
@@ -37,7 +37,7 @@ def get_ego_past_array_from_scenario(scenario, num_past_poses, past_time_horizon
 
 def sampled_past_ego_states_to_array(past_ego_states: List[EgoState]) -> npt.NDArray[np.float32]:
 
-    output = np.zeros((len(past_ego_states), 7), dtype=np.float64)
+    output = np.zeros((len(past_ego_states), 10), dtype=np.float64) # 7
     for i in range(0, len(past_ego_states), 1):
         output[i, EgoInternalIndex.x()] = past_ego_states[i].rear_axle.x
         output[i, EgoInternalIndex.y()] = past_ego_states[i].rear_axle.y
@@ -46,6 +46,10 @@ def sampled_past_ego_states_to_array(past_ego_states: List[EgoState]) -> npt.NDA
         output[i, EgoInternalIndex.vy()] = past_ego_states[i].dynamic_car_state.rear_axle_velocity_2d.y
         output[i, EgoInternalIndex.ax()] = past_ego_states[i].dynamic_car_state.rear_axle_acceleration_2d.x
         output[i, EgoInternalIndex.ay()] = past_ego_states[i].dynamic_car_state.rear_axle_acceleration_2d.y
+        output[i, 7] = vehicle_parameters.width
+        output[i, 8] = vehicle_parameters.length
+            
+    output[:, 9] = 1 # ego_type
         
     return output
 
@@ -87,7 +91,7 @@ def calculate_additional_ego_states(ego_agent_past, time_stamp):
         steering_angle = np.clip(steering_angle, -2 / 3 * np.pi, 2 / 3 * np.pi)
         yaw_rate = np.clip(yaw_rate, -0.95, 0.95)
 
-    current = np.zeros((ego_agent_past.shape[1] + 3), dtype=np.float32)
+    current = np.zeros((ego_agent_past.shape[1]), dtype=np.float32) #  + 3
     current[:2] = current_state[:2]
     current[2] = np.cos(current_state[2])
     current[3] = np.sin(current_state[2])
