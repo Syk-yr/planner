@@ -85,7 +85,13 @@ class DriftTransformer(nn.Module):
 
         self.route_encoder = route_encoder
         self.agent_embedding = nn.Embedding(future_length, hidden_dim)
-        # self.ego_state_proj = nn.Linear(2, hidden_dim)
+        self.ego_state_proj = nn.Linear(2, hidden_dim)
+        # self.ego_state_proj = nn.Sequential(
+        #     nn.Linear(2, hidden_dim),
+        #     nn.LayerNorm(hidden_dim),
+        #     nn.SiLU(),
+        #     nn.Linear(hidden_dim, hidden_dim),
+        # )
         # z -> hidden token
         self.preproj = Mlp(
             in_features=latent_dim,
@@ -117,12 +123,14 @@ class DriftTransformer(nn.Module):
 
         x = self.preproj(z)
         x_embedding = self.agent_embedding.weight[None, :, :].expand(B, -1, -1) # (B, T, D) 
-        # ego_state_embedding = self.ego_state_proj(ego_current_states)
-        # ego_state_embedding = ego_state_embedding[:, None, :]
-        x = x + x_embedding # + ego_state_embedding
+        ego_state_embedding = self.ego_state_proj(ego_current_states)
+        ego_state_embedding = ego_state_embedding[:, None, :]
+        x = x + x_embedding + ego_state_embedding
 
         route_encoding = self.route_encoder(route_lanes)   # [B, D]
         y = self.cond_proj(route_encoding)                 # [B, D]
+        # ego_cond = self.ego_state_proj(ego_current_states)
+        # y = self.cond_proj(route_encoding) + 0.1 * ego_cond
 
         for block in self.blocks:
             x = block(x, cross_c, y)

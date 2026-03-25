@@ -11,9 +11,12 @@ sampled_static_objects_to_array_list,
 agent_future_process
 )
 from hdp_nuplan.data_process.map_process import get_neighbor_vector_set_map, map_process
-from hdp_nuplan.data_process.ego_process import get_ego_past_array_from_scenario, get_ego_future_array_from_scenario, calculate_additional_ego_states
+from hdp_nuplan.data_process.ego_process import get_ego_past_array_from_scenario, get_ego_future_array_from_scenario, calculate_additional_ego_states,sampled_past_ego_states_to_array
 from hdp_nuplan.data_process.utils import convert_to_model_inputs
 
+def sampled_past_timestamps_to_array(past_time_stamps):
+        flat = [t.time_us for t in past_time_stamps]
+        return np.array(flat, dtype=np.int64)
 
 class DataProcessor(object):
     def __init__(self, config):
@@ -40,7 +43,9 @@ class DataProcessor(object):
         '''
         ego
         '''
-        ego_agent_past = None # inference no need ego_agent_past
+        ego_state_buffer = history_buffer.ego_state_buffer # inference no need ego_agent_past
+        ego_agent_past = sampled_past_ego_states_to_array(ego_state_buffer)
+        time_stamps_past = sampled_past_timestamps_to_array([state.time_point for state in ego_state_buffer])
         ego_state = history_buffer.current_state[0]
         ego_coords = Point2D(ego_state.rear_axle.x, ego_state.rear_axle.y)
         anchor_ego_state = np.array([ego_state.rear_axle.x, ego_state.rear_axle.y, ego_state.rear_axle.heading], dtype=np.float64)
@@ -67,9 +72,12 @@ class DataProcessor(object):
         vector_map = map_process(route_roadblock_ids, anchor_ego_state, coords, traffic_light_data, speed_limit, lane_route, self._map_features, 
                                     self._max_elements, self._max_points)
 
+        ego_agent_past = ego_agent_past[-21:]
+        ego_current_state = calculate_additional_ego_states(ego_agent_past, time_stamps_past)
+
         
         data = {"neighbor_agents_past": neighbor_agents_past[:, -21:],
-                "ego_current_state": np.array([0., 0., 1. ,0., 0., 0., 0., 0., 0., 0.], dtype=np.float32), # ego centric x, y, cos, sin, vx, vy, ax, ay, steering angle, yaw rate, we only use x, y, cos, sin during inference
+                "ego_current_state": ego_current_state, # np.array([0., 0., 1. ,0., 0., 0., 0., 0., 0., 0.], dtype=np.float32), # ego centric x, y, cos, sin, vx, vy, ax, ay, steering angle, yaw rate, we only use x, y, cos, sin during inference
                 "static_objects": static_objects}
         data.update(vector_map)
         data = convert_to_model_inputs(data, device)
