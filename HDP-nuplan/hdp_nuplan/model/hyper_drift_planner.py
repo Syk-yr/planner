@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from hdp_nuplan.model.module.encoder import Encoder
-from hdp_nuplan.model.module.drift_decoder import Decoder
+from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder
 
 
 class Hyper_Drift_Planner(nn.Module):
@@ -49,7 +49,10 @@ class Hyper_Drift_Planner_Encoder(nn.Module):
 class Hyper_Drift_Planner_Decoder(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.decoder = Decoder(config)
+        if config.segment:
+            self.decoder = SegDecoder(config)
+        else:
+            self.decoder = Decoder(config)
 
     def forward(self, encoder_outputs, inputs):
         return self.decoder(encoder_outputs, inputs)

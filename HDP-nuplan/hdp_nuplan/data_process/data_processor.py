@@ -77,7 +77,7 @@ class DataProcessor(object):
 
         
         data = {"neighbor_agents_past": neighbor_agents_past[:, -21:],
-                "ego_current_state": ego_current_state, # np.array([0., 0., 1. ,0., 0., 0., 0., 0., 0., 0.], dtype=np.float32), # ego centric x, y, cos, sin, vx, vy, ax, ay, steering angle, yaw rate, we only use x, y, cos, sin during inference
+                "ego_current_state": np.array([0., 0., 1. ,0., ego_current_state[4], ego_current_state[5], 0., 0., 0., 0.], dtype=np.float32), # ego centric x, y, cos, sin, vx, vy, ax, ay, steering angle, yaw rate, we only use x, y, cos, sin during inference
                 "static_objects": static_objects}
         data.update(vector_map)
         data = convert_to_model_inputs(data, device)

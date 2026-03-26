@@ -129,6 +129,7 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
                 planning_loss=f'{loss["ego_planning_loss"].item():.4f}',
                 rec_loss=f'{loss["ego_planning_rec_loss"].item():.4f}', # 模型预测的归一化增量轨迹 pred_norm 和 GT 的归一化增量轨迹 gt_norm 之间的 L1 误差。
                 drift_loss=f'{loss["ego_planning_drift_loss"].item():.4f}', # 做分布层面的推送 / transport，对齐生成分布和真实轨迹分布。
+                consistency_loss=f'{loss["ego_planning_consistency_loss"].item():.4f}',
                 hybrid_loss=f'{loss["ego_planning_hybrid_loss"].item():.4f}',
             )
             epoch_loss.append(loss)

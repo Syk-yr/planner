@@ -146,6 +146,7 @@ def drift_loss_func(
     loss["ego_planning_loss"] = decoder_output["loss"]
     loss["ego_planning_rec_loss"] = decoder_output["loss_rec"]
     loss["ego_planning_drift_loss"] = decoder_output["loss_drift"]
+    loss["ego_planning_consistency_loss"] = decoder_output["loss_consistency"] if 'loss_consistency' in decoder_output else 0.0
 
     # optional hybrid position-space loss for logging / compatibility
     pred_v = norm.inverse(pred_norm)

@@ -105,6 +105,8 @@ def get_args():
     parser.add_argument('--drift_feature_dim', type=int, default=256)
     parser.add_argument('--planner_type', type=str, default='diffusion', choices=['diffusion', 'drift'])
 
+    parser.add_argument('--segment', type=boolean, default=True)
+
     # distributed training parameters
     parser.add_argument('--ddp', default=False, type=boolean, help='use ddp or not')
     parser.add_argument('--port', default='22323', type=str, help='port')
