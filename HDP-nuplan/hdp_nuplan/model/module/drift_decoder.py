@@ -8,86 +8,16 @@ import math
 
 from hdp_nuplan.utils.normalizer import ObservationNormalizer, StateNormalizer
 from hdp_nuplan.model.module.mixer import MixerBlock
-from hdp_nuplan.model.module.dit import DiTBlock, FinalLayer
+from hdp_nuplan.model.module.dit import DiTBlock, FinalLayer, DriftSegJointBlock
 from hdp_nuplan.model.diffusion_utils.drift import (
     drifting_loss,
     drifting_loss_in_feature_space,
     TrajectoryFeatureEncoder,
 )
 
-def build_segment_starts(future_len: int, action_len: int, action_overlap: int) -> List[int]:
-    assert action_len > 0
-    assert 0 <= action_overlap < action_len
-
-    if future_len <= action_len:
-        return [0]
-
-    delta = action_len - action_overlap
-    starts = list(range(0, future_len - action_len + 1, delta))
-
-    tail_start = future_len - action_len
-    if starts[-1] != tail_start:
-        starts.append(tail_start)
-
-    return starts
+from hdp_nuplan.model.module.utils import *
 
 
-def segmentize_trajectory(traj: torch.Tensor, action_len: int, action_overlap: int) -> Tuple[torch.Tensor, List[int]]:
-    """
-    traj: [B, T, D]
-    return:
-        segments: [B, P, L, D]
-        starts:   List[int]
-    """
-    B, T, D = traj.shape
-    starts = build_segment_starts(T, action_len, action_overlap)
-    segments = [traj[:, s:s + action_len, :].unsqueeze(1) for s in starts]
-    segments = torch.cat(segments, dim=1)
-    return segments, starts
-
-
-def assemble_segments(segments: torch.Tensor, future_len: int, starts: List[int]) -> torch.Tensor:
-    """
-    segments: [B, P, L, D]
-    return:
-        full_traj: [B, T, D]
-    """
-    B, P, L, D = segments.shape
-    device = segments.device
-    dtype = segments.dtype
-
-    full = torch.zeros(B, future_len, D, device=device, dtype=dtype)
-    cnt = torch.zeros(B, future_len, 1, device=device, dtype=dtype)
-
-    for i, s in enumerate(starts):
-        full[:, s:s + L, :] += segments[:, i, :, :]
-        cnt[:, s:s + L, :] += 1.0
-
-    full = full / cnt.clamp_min(1.0)
-    return full
-
-
-def segment_consistency_loss(pred_segments: torch.Tensor, starts: List[int]) -> torch.Tensor:
-    """
-    pred_segments: [B, P, L, D]
-    对相邻 segment 的 overlap 区域做一致性约束
-    """
-    B, P, L, D = pred_segments.shape
-    losses = []
-
-    for i in range(P - 1):
-        s0 = starts[i]
-        s1 = starts[i + 1]
-        overlap = s0 + L - s1
-        if overlap > 0:
-            left = pred_segments[:, i, -overlap:, :]
-            right = pred_segments[:, i + 1, :overlap, :]
-            losses.append(F.mse_loss(left, right, reduction="mean"))
-
-    if len(losses) == 0:
-        return pred_segments.new_tensor(0.0)
-
-    return torch.stack(losses).mean()
 
 class RouteEncoder(nn.Module):
     def __init__(self, route_num, lane_len, drop_path_rate=0.3, hidden_dim=192, tokens_mlp_dim=32, channels_mlp_dim=64):
@@ -161,7 +91,7 @@ class DriftTransformer(nn.Module):
 
         self.route_encoder = route_encoder
         self.agent_embedding = nn.Embedding(future_length, hidden_dim)
-        self.ego_state_proj = nn.Linear(2, hidden_dim)
+        # self.ego_state_proj = nn.Linear(2, hidden_dim)
         # self.ego_state_proj = nn.Sequential(
         #     nn.Linear(2, hidden_dim),
         #     nn.LayerNorm(hidden_dim),
@@ -199,9 +129,9 @@ class DriftTransformer(nn.Module):
 
         x = self.preproj(z)
         x_embedding = self.agent_embedding.weight[None, :, :].expand(B, -1, -1) # (B, T, D) 
-        ego_state_embedding = self.ego_state_proj(ego_current_states)
-        ego_state_embedding = ego_state_embedding[:, None, :]
-        x = x + x_embedding + ego_state_embedding
+        # ego_state_embedding = self.ego_state_proj(ego_current_states)
+        # ego_state_embedding = ego_state_embedding[:, None, :]
+        x = x + x_embedding #+ ego_state_embedding
 
         route_encoding = self.route_encoder(route_lanes)   # [B, D]
         y = self.cond_proj(route_encoding)                 # [B, D]
@@ -274,7 +204,7 @@ class Decoder(nn.Module):
         """
         pred_norm / gt_norm: [B, T, 4]
         """
-        loss_rec = F.l1_loss(pred_norm, gt_norm) * self.rec_weight
+        loss_ego_rec = F.l1_loss(pred_norm, gt_norm) * self.rec_weight
 
         if self.use_feature_drift:
             loss_drift = drifting_loss_in_feature_space(
@@ -292,10 +222,10 @@ class Decoder(nn.Module):
                 drift_weight=self.drift_weight,
             )
 
-        loss = loss_rec + loss_drift
+        loss = loss_ego_rec + loss_drift
         return {
             "loss": loss,
-            "loss_rec": loss_rec,
+            "loss_ego_rec": loss_ego_rec,
             "loss_drift": loss_drift,
         }
 
@@ -505,7 +435,7 @@ class SegDecoder(nn.Module):
         gt_full: torch.Tensor,         # [B, T, 4]
     ) -> dict:
         # 1) local token reconstruction
-        loss_rec = F.l1_loss(pred_segments, gt_segments) * self.rec_weight
+        loss_ego_rec = F.l1_loss(pred_segments, gt_segments) * self.rec_weight
 
         # 2) global distribution alignment on assembled full trajectory
         if self.use_feature_drift:
@@ -527,11 +457,11 @@ class SegDecoder(nn.Module):
         # 3) segment overlap consistency
         loss_consistency = segment_consistency_loss(pred_segments, self.segment_starts)
 
-        loss = loss_rec + loss_drift + self.consistency_weight * loss_consistency
+        loss = loss_ego_rec + loss_drift + self.consistency_weight * loss_consistency
 
         return {
             "loss": loss,
-            "loss_rec": loss_rec,
+            "loss_ego_rec": loss_ego_rec,
             "loss_drift": loss_drift,
             "loss_consistency": loss_consistency,
         }
@@ -598,6 +528,687 @@ class SegDecoder(nn.Module):
                 starts=self.segment_starts,
             )  # [B, T, 4]
 
+            pred_world = self._postprocess_prediction(pred_full)
+
+            return {
+                "prediction": pred_world,
+                "prediction_norm": pred_full,
+                "prediction_segments": pred_segments,
+            }
+class DriftTransformerSeg2(nn.Module):
+    """
+    Flow-style segment decoder:
+    one segment -> one token
+    [B, P, L, 4] --> [B, P, H] --> [B, P, L, 4]
+    """
+    def __init__(
+        self,
+        route_encoder: nn.Module,
+        depth: int,
+        action_len: int,
+        action_overlap: int,
+        num_segments: int,
+        state_dim: int = 4,
+        hidden_dim: int = 192,
+        heads: int = 6,
+        dropout: float = 0.1,
+        mlp_ratio: float = 4.0,
+        use_ego_cond: bool = False,
+    ):
+        super().__init__()
+
+        self.route_encoder = route_encoder
+        self.action_len = action_len
+        self.action_overlap = action_overlap
+        self.num_segments = num_segments
+        self.state_dim = state_dim
+        self.hidden_dim = hidden_dim
+        self.output_dim = action_len * state_dim
+        self.use_ego_cond = use_ego_cond
+
+        # whole segment -> one token
+        self.preproj = Mlp(
+            in_features=self.output_dim,
+            hidden_features=max(512, hidden_dim * 2),
+            out_features=hidden_dim,
+            act_layer=nn.GELU,
+            drop=0.,
+        )
+
+        # optional ego condition
+        if self.use_ego_cond:
+            self.ego_state_proj = nn.Sequential(
+                nn.Linear(2, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+        else:
+            self.ego_state_proj = None
+
+        self.blocks = nn.ModuleList([
+            DiTBlock(hidden_dim, heads, dropout, mlp_ratio)
+            for _ in range(depth)
+        ])
+
+        # one segment token -> one full segment
+        self.final_layer = FinalLayer(hidden_dim, self.output_dim)
+
+        self.cond_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        # prebuild fixed Flow-style segment center PE
+        pe = build_segment_center_sincos_pe(
+            num_segments=num_segments,
+            hidden_dim=hidden_dim,
+            action_len=action_len,
+            action_overlap=action_overlap,
+            device=torch.device("cpu"),
+        )  # [1, P, H]
+        self.register_buffer("segment_pe", pe, persistent=False)
+
+    def _get_segment_pe(self, P: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if self.segment_pe.shape[1] >= P:
+            pe = self.segment_pe[:, :P]
+        else:
+            pe = build_segment_center_sincos_pe(
+                num_segments=P,
+                hidden_dim=self.hidden_dim,
+                action_len=self.action_len,
+                action_overlap=self.action_overlap,
+                device=device,
+            )
+        return pe.to(device=device, dtype=dtype)
+
+    def forward(self, z_seg, cross_c, route_lanes, ego_current_states):
+        """
+        z_seg:   [B, P, L, 4]
+        cross_c: [B, N, H]
+        """
+        B, P, L, D = z_seg.shape
+        assert L == self.action_len, f"Expected action_len={self.action_len}, got {L}"
+        assert D == self.state_dim, f"Expected state_dim={self.state_dim}, got {D}"
+
+        # [B, P, L, 4] -> [B, P, L*4]
+        z_flat = z_seg.reshape(B, P, -1)
+
+        # segment tokenization
+        x = self.preproj(z_flat)  # [B, P, H]
+
+        # Flow-style center-time positional encoding
+        x = x + self._get_segment_pe(P, x.device, x.dtype)
+
+        # global condition
+        route_encoding = self.route_encoder(route_lanes)   # [B, H]
+
+        if self.use_ego_cond:
+            ego_cond = self.ego_state_proj(ego_current_states)  # [B, H]
+            y = self.cond_proj(route_encoding + 0.1 * ego_cond)
+        else:
+            y = self.cond_proj(route_encoding)
+
+        # segment-level self-attn + scene cross-attn
+        for block in self.blocks:
+            x = block(x, cross_c, y)   # x remains [B, P, H]
+
+        # [B, P, H] -> [B, P, L*4]
+        pred = self.final_layer(x, y)
+        pred = pred.reshape(B, P, self.action_len, self.state_dim)
+
+        return pred
+
+
+class SegDecoder2(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+
+        self._future_len = config.future_len
+        self.action_len = getattr(config, "action_len", 16)
+        self.action_overlap = getattr(config, "action_overlap", 4)
+        self.consistency_weight = getattr(config, "consistency_weight", 0.1)
+        self.assemble_method = getattr(config, "assemble_method", "linear")
+
+        self.segment_starts = build_segment_starts(
+            future_len=self._future_len,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+        )
+        self.num_segments = len(self.segment_starts)
+
+        self.drift_net = DriftTransformerSeg2(
+            route_encoder=RouteEncoder(
+                config.route_num,
+                config.lane_len,
+                drop_path_rate=config.encoder_drop_path_rate,
+                hidden_dim=config.hidden_dim,
+            ),
+            depth=config.decoder_depth,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+            num_segments=self.num_segments,
+            state_dim=4,
+            hidden_dim=config.hidden_dim,
+            heads=config.num_heads,
+            dropout=config.decoder_drop_path_rate,
+            use_ego_cond=getattr(config, "use_ego_cond", False),
+        )
+
+        self._state_normalizer: StateNormalizer = config.state_normalizer
+        self._observation_normalizer: ObservationNormalizer = config.observation_normalizer
+
+        self.drift_temp = getattr(config, "drift_temp", 0.05)
+        self.rec_weight = getattr(config, "rec_weight", 1.0)
+        self.drift_weight = getattr(config, "drift_weight", 1.0)
+        self.use_feature_drift = getattr(config, "use_feature_drift", False)
+
+        if self.use_feature_drift:
+            self.traj_feature_encoder = TrajectoryFeatureEncoder(
+                future_len=config.future_len,
+                input_dim=4,
+                hidden_dim=getattr(config, "drift_feature_hidden_dim", 256),
+                out_dim=getattr(config, "drift_feature_dim", 256),
+            )
+        else:
+            self.traj_feature_encoder = None
+
+    def _assemble_prediction(self, pred_segments: torch.Tensor) -> torch.Tensor:
+        if self.assemble_method == "linear":
+            return assemble_segments_linear(
+                pred_segments,
+                future_len=self._future_len,
+                starts=self.segment_starts,
+                action_overlap=self.action_overlap,
+            )
+        return assemble_segments(
+            pred_segments,
+            future_len=self._future_len,
+            starts=self.segment_starts,
+        )
+
+    def _postprocess_prediction(self, pred_norm: torch.Tensor) -> torch.Tensor:
+        x0 = self._state_normalizer.inverse(pred_norm.reshape(pred_norm.shape[0], -1, 4))
+        x0 = torch.cat(
+            [
+                torch.cumsum(x0[..., :2], dim=-2),
+                x0[..., 2:],
+            ],
+            dim=-1,
+        )
+        return x0
+
+    def _compute_train_loss(
+        self,
+        pred_segments: torch.Tensor,   # [B, P, L, 4]
+        gt_segments: torch.Tensor,     # [B, P, L, 4]
+        pred_full: torch.Tensor,       # [B, T, 4]
+        gt_full: torch.Tensor,         # [B, T, 4]
+    ) -> dict:
+        # local segment reconstruction
+        loss_ego_rec = F.l1_loss(pred_segments, gt_segments) * self.rec_weight
+
+        # global full-trajectory drifting loss
+        if self.use_feature_drift:
+            loss_drift = drifting_loss_in_feature_space(
+                pred_full,
+                gt_full,
+                self.traj_feature_encoder,
+                temp=self.drift_temp,
+                drift_weight=self.drift_weight,
+            )
+        else:
+            loss_drift = drifting_loss(
+                pred_full,
+                gt_full,
+                temp=self.drift_temp,
+                drift_weight=self.drift_weight,
+            )
+
+        # overlap consistency
+        loss_consistency = segment_consistency_loss(pred_segments, self.segment_starts)
+
+        loss = loss_ego_rec + loss_drift + self.consistency_weight * loss_consistency
+
+        return {
+            "loss": loss,
+            "loss_ego_rec": loss_ego_rec,
+            "loss_drift": loss_drift,
+            "loss_consistency": loss_consistency,
+        }
+
+    def forward(self, encoder_outputs, inputs):
+        ego_neighbor_encoding = encoder_outputs["encoding"]   # [B, N, H]
+        B = ego_neighbor_encoding.shape[0]
+        route_lanes = inputs["route_lanes"]
+        ego_v = inputs["ego_current_state"][:, 4:6]
+
+        if self.training:
+            gt_full = inputs["sampled_trajectories"]   # [B, T, 4]
+            gt_segments, _ = segmentize_trajectory(
+                gt_full,
+                self.action_len,
+                self.action_overlap,
+            )  # [B, P, L, 4]
+
+            z = torch.randn_like(gt_segments) * 0.1
+
+            pred_segments = self.drift_net(
+                z_seg=z,
+                cross_c=ego_neighbor_encoding,
+                route_lanes=route_lanes,
+                ego_current_states=ego_v,
+            )  # [B, P, L, 4]
+
+            pred_full = self._assemble_prediction(pred_segments)  # [B, T, 4]
+
+            loss_dict = self._compute_train_loss(
+                pred_segments=pred_segments,
+                gt_segments=gt_segments,
+                pred_full=pred_full,
+                gt_full=gt_full,
+            )
+
+            return {
+                "prediction": pred_full,
+                "prediction_segments": pred_segments,
+                "target": gt_full,
+                "target_segments": gt_segments,
+                **loss_dict,
+            }
+
+        else:
+            z = torch.randn(
+                B,
+                self.num_segments,
+                self.action_len,
+                4,
+                device=ego_neighbor_encoding.device,
+            ) * 0.1
+
+            pred_segments = self.drift_net(
+                z_seg=z,
+                cross_c=ego_neighbor_encoding,
+                route_lanes=route_lanes,
+                ego_current_states=ego_v,
+            )
+
+            pred_full = self._assemble_prediction(pred_segments)
+            pred_world = self._postprocess_prediction(pred_full)
+
+            return {
+                "prediction": pred_world,
+                "prediction_norm": pred_full,
+                "prediction_segments": pred_segments,
+            }
+
+
+class DriftTransformerSegJA(nn.Module):
+    """
+    JA + Flow-style segment decoder
+
+    z_seg: [B, P, L, 4]
+      -> flatten each segment into one token
+      -> joint attention with (agent/static, lane, ego-segment)
+      -> decode each ego segment token back to [L, 4]
+    """
+    def __init__(
+        self,
+        route_encoder: nn.Module,
+        depth: int,
+        action_len: int,
+        action_overlap: int,
+        hidden_dim: int = 192,
+        heads: int = 6,
+        dropout: float = 0.1,
+        enable_attn_dist: bool = False,
+        max_num_segments: int = 32,
+        agent_token_num: int = 37,
+        lane_token_num: int = 70,
+        use_ego_cond: bool = False,
+    ):
+        super().__init__()
+
+        self.route_encoder = route_encoder
+        self.hidden_dim = hidden_dim
+        self.action_len = action_len
+        self.action_overlap = action_overlap
+        self.output_dim = action_len * 4
+        self.max_num_segments = max_num_segments
+        self.agent_token_num = agent_token_num
+        self.lane_token_num = lane_token_num
+        self.enable_attn_dist = enable_attn_dist
+        self.use_ego_cond = use_ego_cond
+
+        # [B, P, L, 4] -> [B, P, L*4] -> [B, P, H]
+        self.preproj = Mlp(
+            in_features=self.output_dim,
+            hidden_features=max(512, hidden_dim * 2),
+            out_features=hidden_dim,
+            act_layer=nn.GELU,
+            drop=0.,
+        )
+
+        # Flow-style fixed sin/cos PE on segment centers
+        pe = build_segment_center_sincos_pe(
+            num_segments=max_num_segments,
+            hidden_dim=hidden_dim,
+            action_len=action_len,
+            action_overlap=action_overlap,
+            device=torch.device("cpu"),
+        )  # [1, P, H]
+        self.register_buffer("segment_pe", pe, persistent=False)
+
+        if self.use_ego_cond:
+            self.ego_state_proj = nn.Sequential(
+                nn.Linear(2, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.SiLU(),
+                nn.Linear(hidden_dim, hidden_dim),
+            )
+        else:
+            self.ego_state_proj = None
+
+        token_num = agent_token_num + lane_token_num + max_num_segments
+        self.blocks = nn.ModuleList([
+            DriftSegJointBlock(
+                hidden_dim=hidden_dim,
+                heads=heads,
+                dropout=dropout,
+                enable_attn_dist=enable_attn_dist,
+                token_num=token_num,
+            )
+            for _ in range(depth)
+        ])
+
+        self.norm_ego = nn.LayerNorm(hidden_dim)
+
+        self.cond_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+        # final token -> whole segment
+        self.final_layer = FinalLayer(hidden_dim, self.output_dim)
+
+    def _get_segment_pe(self, P: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        if self.segment_pe.shape[1] >= P:
+            pe = self.segment_pe[:, :P]
+        else:
+            pe = build_segment_center_sincos_pe(
+                num_segments=P,
+                hidden_dim=self.hidden_dim,
+                action_len=self.action_len,
+                action_overlap=self.action_overlap,
+                device=device,
+            )
+        return pe.to(device=device, dtype=dtype)
+
+    def _prepare_attn_dist(
+        self,
+        token_dist: torch.Tensor,
+        n_agent: int,
+        n_lane: int,
+        n_seg: int,
+    ) -> torch.Tensor:
+        """
+        JAEncoder token_dist currently follows:
+            [neighbors/static, lanes, ego_segments, pred_neighbor_loc]
+
+        We only need:
+            [neighbors/static, lanes, ego_segments]
+        so we slice the top-left block.
+
+        If token_dist is shorter than needed, pad zeros for safety.
+        """
+        if token_dist is None:
+            return None
+
+        total_needed = n_agent + n_lane + n_seg
+        cur = token_dist.shape[-1]
+
+        if cur > total_needed:
+            token_dist = token_dist[:, :total_needed, :total_needed]
+        elif cur < total_needed:
+            pad = total_needed - cur
+            token_dist = F.pad(token_dist, (0, pad, 0, pad), mode="constant", value=0.0)
+
+        return token_dist
+
+    def forward(
+        self,
+        z_seg: torch.Tensor,          # [B, P, L, 4]
+        encoder_outputs: dict,
+        ego_current_states: torch.Tensor = None,
+        route_lanes: torch.Tensor = None,
+    ):
+        B, P, L, D = z_seg.shape
+        assert L == self.action_len, f"Expected action_len={self.action_len}, got {L}"
+        assert D == 4, f"Expected state_dim=4, got {D}"
+
+        agent_tokens, lane_tokens = encoder_outputs["encodings"]
+        agent_mask, lane_mask = encoder_outputs["masks"]          # valid=True
+        token_dist = encoder_outputs.get("token_dist", None)
+        routes_cond = self.route_encoder(route_lanes)
+
+        # [B, P, L, 4] -> [B, P, L*4]
+        z_flat = z_seg.reshape(B, P, -1)
+        ego_tokens = self.preproj(z_flat)
+
+        # Flow-style center-time positional encoding
+        ego_tokens = ego_tokens + self._get_segment_pe(P, ego_tokens.device, ego_tokens.dtype)
+
+        # global condition
+        y = routes_cond
+        y = self.cond_proj(y)
+
+        token_dist = self._prepare_attn_dist(
+            token_dist=token_dist,
+            n_agent=agent_tokens.shape[1],
+            n_lane=lane_tokens.shape[1],
+            n_seg=P,
+        )
+
+        conds = (y, y, y)
+
+        for block in self.blocks:
+            agent_tokens, lane_tokens, ego_tokens = block(
+                agent_tokens,
+                lane_tokens,
+                ego_tokens,
+                conds=conds,
+                masks=(agent_mask, lane_mask, None),
+                attn_dist=token_dist,
+            )
+
+        ego_tokens = self.norm_ego(ego_tokens)
+        pred = self.final_layer(ego_tokens, y)   # [B, P, L*4]
+        pred = pred.view(B, P, L, 4)
+
+        return pred
+
+
+class SegJADecoder(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+
+        self._future_len = config.future_len
+        self.action_len = getattr(config, "action_len", 16)
+        self.action_overlap = getattr(config, "action_overlap", 4)
+        self.consistency_weight = getattr(config, "consistency_weight", 0.1)
+        self.assemble_method = getattr(config, "assemble_method", "linear")
+
+        self.segment_starts = build_segment_starts(
+            future_len=self._future_len,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+        )
+        self.num_segments = len(self.segment_starts)
+
+        self.drift_net = DriftTransformerSegJA(
+            route_encoder=RouteEncoder(
+                config.route_num,
+                config.lane_len,
+                drop_path_rate=config.encoder_drop_path_rate,
+                hidden_dim=config.hidden_dim,
+            ),
+            depth=config.decoder_depth,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+            hidden_dim=config.hidden_dim,
+            heads=config.num_heads,
+            dropout=config.decoder_drop_path_rate,
+            enable_attn_dist=getattr(config, "enable_attn_dist", False),
+            max_num_segments=self.num_segments,
+            agent_token_num=config.agent_num + config.static_objects_num,
+            lane_token_num=config.lane_num,
+            use_ego_cond=getattr(config, "use_ego_cond", False),
+        )
+
+        self._state_normalizer: StateNormalizer = config.state_normalizer
+        self._observation_normalizer: ObservationNormalizer = config.observation_normalizer
+
+        self.drift_temp = getattr(config, "drift_temp", 0.05)
+        self.rec_weight = getattr(config, "rec_weight", 1.0)
+        self.drift_weight = getattr(config, "drift_weight", 1.0)
+        self.use_feature_drift = getattr(config, "use_feature_drift", False)
+
+        if self.use_feature_drift:
+            self.traj_feature_encoder = TrajectoryFeatureEncoder(
+                future_len=config.future_len,
+                input_dim=4,
+                hidden_dim=getattr(config, "drift_feature_hidden_dim", 256),
+                out_dim=getattr(config, "drift_feature_dim", 256),
+            )
+        else:
+            self.traj_feature_encoder = None
+
+    def _assemble_prediction(self, pred_segments: torch.Tensor) -> torch.Tensor:
+        if self.assemble_method == "linear":
+            return assemble_segments_linear(
+                pred_segments,
+                future_len=self._future_len,
+                starts=self.segment_starts,
+                action_overlap=self.action_overlap,
+            )
+        return assemble_segments(
+            pred_segments,
+            future_len=self._future_len,
+            starts=self.segment_starts,
+        )
+
+    def _postprocess_prediction(self, pred_norm: torch.Tensor) -> torch.Tensor:
+        """
+        pred_norm: [B, T, 4], normalized incremental state
+        """
+        x0 = self._state_normalizer.inverse(pred_norm.reshape(pred_norm.shape[0], -1, 4))
+        x0 = torch.cat(
+            [
+                torch.cumsum(x0[..., :2], dim=-2),
+                x0[..., 2:],
+            ],
+            dim=-1,
+        )
+        return x0
+
+    def _compute_train_loss(
+        self,
+        pred_segments: torch.Tensor,   # [B, P, L, 4]
+        gt_segments: torch.Tensor,     # [B, P, L, 4]
+        pred_full: torch.Tensor,       # [B, T, 4]
+        gt_full: torch.Tensor,         # [B, T, 4]
+    ) -> dict:
+        # 1) local segment reconstruction
+        loss_ego_rec = F.l1_loss(pred_segments, gt_segments) * self.rec_weight
+
+        # 2) global drifting alignment on assembled trajectory
+        if self.use_feature_drift:
+            loss_drift = drifting_loss_in_feature_space(
+                pred_full,
+                gt_full,
+                self.traj_feature_encoder,
+                temp=self.drift_temp,
+                drift_weight=self.drift_weight,
+            )
+        else:
+            loss_drift = drifting_loss(
+                pred_full,
+                gt_full,
+                temp=self.drift_temp,
+                drift_weight=self.drift_weight,
+            )
+
+        # 3) overlap consistency
+        loss_consistency = segment_consistency_loss(pred_segments, self.segment_starts)
+
+        loss = loss_ego_rec + loss_drift + self.consistency_weight * loss_consistency
+
+        return {
+            "loss": loss,
+            "loss_ego_rec": loss_ego_rec,
+            "loss_drift": loss_drift,
+            "loss_consistency": loss_consistency,
+        }
+
+    def forward(self, encoder_outputs, inputs):
+        B = inputs["ego_current_state"].shape[0]
+        ego_v = inputs["ego_current_state"][:, 4:6]
+
+        if self.training:
+            gt_full = inputs["sampled_trajectories"]  # [B, T, 4], normalized incremental target
+            gt_segments, _ = segmentize_trajectory(
+                gt_full,
+                self.action_len,
+                self.action_overlap,
+            )  # [B, P, L, 4]
+
+            z = torch.randn_like(gt_segments) * 0.1
+
+            pred_segments = self.drift_net(
+                z_seg=z,
+                encoder_outputs=encoder_outputs,
+                ego_current_states=ego_v,
+                route_lanes=inputs["route_lanes"],
+            )  # [B, P, L, 4]
+
+            pred_full = self._assemble_prediction(pred_segments)  # [B, T, 4]
+
+            loss_dict = self._compute_train_loss(
+                pred_segments=pred_segments,
+                gt_segments=gt_segments,
+                pred_full=pred_full,
+                gt_full=gt_full,
+            )
+
+            return {
+                "prediction": pred_full,
+                "prediction_segments": pred_segments,
+                "target": gt_full,
+                "target_segments": gt_segments,
+                **loss_dict,
+            }
+
+        else:
+            z = torch.randn(
+                B,
+                self.num_segments,
+                self.action_len,
+                4,
+                device=inputs["ego_current_state"].device,
+            ) * 0.1
+
+            pred_segments = self.drift_net(
+                z_seg=z,
+                encoder_outputs=encoder_outputs,
+                ego_current_states=ego_v,
+                route_lanes=inputs["route_lanes"],
+            )  # [B, P, L, 4]
+
+            pred_full = self._assemble_prediction(pred_segments)  # [B, T, 4]
             pred_world = self._postprocess_prediction(pred_full)
 
             return {
