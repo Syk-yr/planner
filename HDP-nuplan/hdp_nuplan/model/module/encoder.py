@@ -4,7 +4,7 @@ from timm.models.layers import Mlp
 from timm.layers import DropPath
 
 from hdp_nuplan.model.module.mixer import MixerBlock
-
+from hdp_nuplan.model.module.utils import *
 
 class Encoder(nn.Module):
     def __init__(self, config):
@@ -61,6 +61,93 @@ class Encoder(nn.Module):
         encoding_input = encoding_input + encoding_pos_result.view(B, self.token_num, -1)
 
         encoder_outputs['encoding'] = self.fusion(encoding_input, encoding_mask.view(B, self.token_num))
+
+        return encoder_outputs
+
+
+class JAEncoder(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+
+        self.hidden_dim = config.hidden_dim
+
+        self.token_num = config.agent_num + config.static_objects_num + config.lane_num
+
+        self.neighbor_encoder = AgentFusionEncoder(config.time_len, drop_path_rate=config.encoder_drop_path_rate, hidden_dim=config.hidden_dim, depth=config.encoder_depth)
+        self.static_encoder = StaticFusionEncoder(config.static_objects_state_dim, drop_path_rate=config.encoder_drop_path_rate, hidden_dim=config.hidden_dim)
+        self.lane_encoder = LaneFusionEncoder(config.lane_len, drop_path_rate=config.encoder_drop_path_rate, hidden_dim=config.hidden_dim, depth=config.encoder_depth)
+        self.neighbor_pred_num = getattr(config, "neighbor_pred_num", 10)
+
+        # position embedding encode x, y, cos, sin, type
+        self.pos_emb = nn.Linear(7, config.hidden_dim)
+
+        self.segment_starts = build_segment_starts(
+            future_len=getattr(config, "future_len", 80),
+            action_len=getattr(config, "action_len", 20),
+            action_overlap=getattr(config, "action_overlap", 10),
+        )
+        self.num_segments = len(self.segment_starts)    
+
+    def forward(self, inputs):
+        encoder_outputs = {}
+
+        # agents
+        neighbors = inputs['neighbor_agents_past']
+
+        # static objects
+        static = inputs['static_objects']
+
+        # vector maps
+        lanes = inputs['lanes']
+        lanes_speed_limit = inputs['lanes_speed_limit']
+        lanes_has_speed_limit = inputs['lanes_has_speed_limit']
+
+        B = neighbors.shape[0]
+
+
+        # agents / static / lanes
+        encoding_neighbors, neighbors_mask, neighbor_pos = self.neighbor_encoder(neighbors)
+        encoding_static, static_mask, static_pos = self.static_encoder(static)
+        encoding_lanes, lanes_mask, lane_pos = self.lane_encoder(
+            lanes, lanes_speed_limit, lanes_has_speed_limit
+        )
+
+        lanes_loc = lanes[:, :, int(self.lane_encoder._lane_len / 2), :2].clone()
+        static_loc = static[:, :, :2].clone()
+        neighbors_loc = neighbors[:, :, -1, :2].clone()
+        ego_loc = torch.tensor([-0.5, 0], device=neighbors.device)[None, None, :].repeat(B, self.num_segments, 1)
+        pred_neighbor_loc = neighbors[:, :self.neighbor_pred_num, -1, :2].clone()
+        all_loc = torch.cat([neighbors_loc, static_loc, lanes_loc, ego_loc, pred_neighbor_loc], dim=-2)
+        token_dist = torch.norm(all_loc[:, None, :, :] - all_loc[:, :, None, :], dim=-1)
+
+        def encoding_process(encoding, mask, pos):
+            token_num = encoding.shape[1]
+            pos = pos.view(B * token_num, -1).type(torch.float32)
+            mask = mask.view(-1)
+            encoding_pos = self.pos_emb(pos[~mask])
+            encoding_pos_result = torch.zeros((B * token_num, self.hidden_dim), device=encoding_pos.device)
+            encoding_pos_result[~mask] = encoding_pos
+            encoding = encoding + encoding_pos_result.view(B, token_num, -1)
+            return encoding
+        
+        neighbors_encoding = encoding_process(encoding_neighbors, neighbors_mask, neighbor_pos)
+        static_encoding = encoding_process(encoding_static, static_mask, static_pos)
+        lanes_encoding = encoding_process(encoding_lanes, lanes_mask, lane_pos)
+
+        # routes_cond = self.route_encoder(routes)
+    
+        encoder_outputs = {
+            "encodings": (
+                torch.cat([neighbors_encoding, static_encoding], dim=1),   # [B, N_agent_static, H]
+                lanes_encoding,                                            # [B, N_lane, H]
+            ),
+            "masks": (
+                ~torch.cat([neighbors_mask, static_mask], dim=1),          # valid=True
+                ~lanes_mask,                                               # valid=True
+            ),
+            # "routes_cond": routes_cond,                                 # [B, H]
+            "token_dist": token_dist,                                      # [B, N_total, N_total]
+        }
 
         return encoder_outputs
 
@@ -232,30 +319,50 @@ class LaneFusionEncoder(nn.Module):
 
         x = torch.mean(x, dim=1)
 
-        # Reshape speed_limit and traffic to match flattened dimensions
-        speed_limit = speed_limit.view(B * P, 1)
-        has_speed_limit = has_speed_limit.view(B * P, 1)
-        traffic = traffic.view(B * P, -1)
+        # # Reshape speed_limit and traffic to match flattened dimensions
+        # speed_limit = speed_limit.view(B * P, 1)
+        # has_speed_limit = has_speed_limit.view(B * P, 1)
+        # traffic = traffic.view(B * P, -1)
 
-        # Apply embedding directly to valid speed limit data
-        has_speed_limit = has_speed_limit[valid_indices].squeeze(-1)
-        speed_limit = speed_limit[valid_indices].squeeze(-1)
-        speed_limit_embedding = torch.zeros((speed_limit.shape[0], self._channel), device=x.device)
+        # # Apply embedding directly to valid speed limit data
+        # has_speed_limit = has_speed_limit[valid_indices].squeeze(-1)
+        # speed_limit = speed_limit[valid_indices].squeeze(-1)
+        # speed_limit_embedding = torch.zeros((speed_limit.shape[0], self._channel), device=x.device)
 
-        if has_speed_limit.sum() > 0:
-            speed_limit_with_limit = self.speed_limit_emb(speed_limit[has_speed_limit].unsqueeze(-1))
-            speed_limit_embedding[has_speed_limit] = speed_limit_with_limit
+        # if has_speed_limit.sum() > 0:
+        #     speed_limit_with_limit = self.speed_limit_emb(speed_limit[has_speed_limit].unsqueeze(-1))
+        #     speed_limit_embedding[has_speed_limit] = speed_limit_with_limit
 
-        if (~has_speed_limit).sum() > 0:
-            speed_limit_no_limit = self.unknown_speed_emb.weight.expand(
-                (~has_speed_limit).sum().item(), -1
-            )
-            speed_limit_embedding[~has_speed_limit] = speed_limit_no_limit
+        # if (~has_speed_limit).sum() > 0:
+        #     speed_limit_no_limit = self.unknown_speed_emb.weight.expand(
+        #         (~has_speed_limit).sum().item(), -1
+        #     )
+        #     speed_limit_embedding[~has_speed_limit] = speed_limit_no_limit
 
-        # Process traffic lights directly for valid positions
-        traffic = traffic[valid_indices]
-        traffic_light_embedding = self.traffic_emb(traffic)  # Traffic light embedding for valid data
+        # # Process traffic lights directly for valid positions
+        # traffic = traffic[valid_indices]
+        # traffic_light_embedding = self.traffic_emb(traffic)  # Traffic light embedding for valid data
 
+
+        # x = x + speed_limit_embedding + traffic_light_embedding
+        # x = self.emb_project(self.norm(x))
+
+        has_speed_limit = has_speed_limit.view(B * P, 1)[valid_indices].squeeze(-1).bool()   # [N]
+        speed_limit = speed_limit.view(B * P, 1)[valid_indices].float()                       # [N, 1]
+        traffic = traffic.view(B * P, -1)[valid_indices]
+
+        # always build both branches, then select by mask
+        speed_limit_with_limit = self.speed_limit_emb(speed_limit)                            # [N, C]
+
+        unknown_ids = torch.zeros(
+            speed_limit.shape[0], dtype=torch.long, device=x.device
+        )
+        speed_limit_no_limit = self.unknown_speed_emb(unknown_ids)                            # [N, C]
+
+        mask = has_speed_limit.unsqueeze(-1)                                                  # [N, 1]
+        speed_limit_embedding = torch.where(mask, speed_limit_with_limit, speed_limit_no_limit)
+
+        traffic_light_embedding = self.traffic_emb(traffic)
 
         x = x + speed_limit_embedding + traffic_light_embedding
         x = self.emb_project(self.norm(x))

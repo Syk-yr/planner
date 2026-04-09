@@ -17,6 +17,6 @@ sudo -E $RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 1 
 --diffusion_model_type "x_start" \
 --diffusion_supervision_type "x_start" \
 --normalization_file_path $FILE_PATH \
---planner_type "diffusion" \
+--planner_type "drift" \
 --batch_size 128 \
---resume_model_path '/home/syk/workspace/Planner/training_log/hyper-diffusion-planner-training/2026-03-23-16:51:47'
+# --resume_model_path '/home/syk/workspace/Planner/training_log/hyper-diffusion-planner-training/2026-03-23-16:51:47'

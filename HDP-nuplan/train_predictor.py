@@ -103,9 +103,20 @@ def get_args():
     parser.add_argument('--use_feature_drift', default=False, type=boolean)
     parser.add_argument('--drift_feature_hidden_dim', type=int, default=256)
     parser.add_argument('--drift_feature_dim', type=int, default=256)
-    parser.add_argument('--planner_type', type=str, default='diffusion', choices=['diffusion', 'drift'])
+    parser.add_argument('--planner_type', type=str, default='drift', choices=['diffusion', 'drift'])
 
-    parser.add_argument('--segment', type=boolean, default=True)
+    parser.add_argument('--use_seg_decoder', type=boolean, default=False)
+    parser.add_argument('--action_overlap', type=int, default=10)
+    parser.add_argument('--action_len', type=int, default=20)
+    parser.add_argument('--consistency_weight', type=float, default=0.1)
+    parser.add_argument('--assemble_method', type=str, default="linear")
+
+    
+    parser.add_argument('--use_ja', type=boolean, default=False)
+    parser.add_argument('--neighbor_pred_num', type=int, default=10)
+    parser.add_argument('--use_cfg_cond', type=boolean, default=False)
+    parser.add_argument('--use_post_fusion', type=boolean, default=False)
+    
 
     # distributed training parameters
     parser.add_argument('--ddp', default=False, type=boolean, help='use ddp or not')

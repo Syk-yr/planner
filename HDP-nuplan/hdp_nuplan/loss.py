@@ -128,28 +128,30 @@ def drift_loss_func(
     """
     ego_future, neighbors_future, neighbor_future_mask = futures
     del neighbors_future, neighbor_future_mask  # reserved for future extensions
-
-    # GT -> normalized incremental trajectory
     ego_future_norm = build_normalized_ego_future(ego_future, norm)  # [B, T, 4]
+    
+    gt_traj = ego_future_norm
+    joint_actor_valid_mask = None
 
     merged_inputs = {
         **inputs,
-        "sampled_trajectories": ego_future_norm,   # positive sample for drift training
+        "sampled_trajectories": gt_traj,
+        "joint_actor_valid_mask": joint_actor_valid_mask,
     }
 
     _, decoder_output = model(merged_inputs)
 
-    pred_norm = decoder_output["prediction"]      # [B, T, 4] during training
-    gt_norm = decoder_output["target"]            # [B, T, 4]
-
+    pred_ego_norm = decoder_output["prediction"]      # [B, T, 4] during training
+    # gt_norm = decoder_output["target"]            # [B, T, 4]
     # core losses from decoder
     loss["ego_planning_loss"] = decoder_output["loss"]
-    loss["ego_planning_rec_loss"] = decoder_output["loss_rec"]
+    loss["ego_planning_rec_loss"] = decoder_output["loss_ego_rec"] 
+    loss["neighbor_prediction_loss"] = decoder_output["loss_nbr_rec"] if 'loss_nbr_rec' in decoder_output else torch.tensor(0., device=decoder_output["loss_ego_rec"].device)
     loss["ego_planning_drift_loss"] = decoder_output["loss_drift"]
-    loss["ego_planning_consistency_loss"] = decoder_output["loss_consistency"] if 'loss_consistency' in decoder_output else 0.0
+    loss["ego_planning_consistency_loss"] = decoder_output["loss_consistency"] if 'loss_consistency' in decoder_output else torch.tensor(0., device=decoder_output["loss_ego_rec"].device)
 
     # optional hybrid position-space loss for logging / compatibility
-    pred_v = norm.inverse(pred_norm)
+    pred_v = norm.inverse(pred_ego_norm)
     pred_x = detached_integral(pred_v[..., :2], detach_window_size=10)
 
     loss["ego_planning_hybrid_loss"] = torch.sum(

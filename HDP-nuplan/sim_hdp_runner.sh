@@ -6,7 +6,7 @@ export HYDRA_FULL_ERROR=1
 ###################################
 # Set environment variables
 export NUPLAN_DEVKIT_ROOT="/home/syk/workspace/Planner/nuplan-devkit"  # nuplan-devkit absolute path (e.g., "/home/user/nuplan-devkit")
-export NUPLAN_DATA_ROOT="/home/syk/workspace/Planner/dataset/nuplan/"  # nuplan dataset absolute path (e.g. "/data")
+export NUPLAN_DATA_ROOT="/home/syk/workspace/Planner/dataset/nuplan"  # nuplan dataset absolute path (e.g. "/data")
 export NUPLAN_MAPS_ROOT="/home/syk/workspace/Planner/dataset/nuplan/maps" # nuplan maps absolute path (e.g. "/data/nuplan-v1.1/maps")
 export NUPLAN_EXP_ROOT="/home/syk/workspace/Planner/dataset/nuplan" # nuplan experiment absolute path (e.g. "/data/nuplan-v1.1/exp")
 
@@ -15,7 +15,7 @@ export NUPLAN_EXP_ROOT="/home/syk/workspace/Planner/dataset/nuplan" # nuplan exp
 #   - "test14-random"
 #   - "test14-hard"
 #   - "val14"
-SPLIT="test14-random"  # e.g., "val14"
+SPLIT="val14"  # e.g., "val14"
 
 # Challenge type
 # Options: 
@@ -26,15 +26,15 @@ CHALLENGE="closed_loop_reactive_agents"  # e.g., "closed_loop_nonreactive_agents
 
 PLANNER=hyper_drift_planner # hyper_diffusion_planner # 
 BRANCH_NAME=${PLANNER}_nuplan
-ARGS_FILE=/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-03-18-mini-best/args.json
-CKPT_FILE=/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-03-18-mini-best/model_epoch_70_trainloss_0.0128.pth
+ARGS_FILE=/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-04-07-seg2/args.json
+CKPT_FILE=/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-04-07-seg2/model_epoch_260_trainloss_0.0486.pth
 
 if [ "$SPLIT" == "val14" ]; then
     SCENARIO_BUILDER="nuplan"
 else
     SCENARIO_BUILDER="nuplan_challenge"
 fi
-
+# SCENARIO_BUILDER="nuplan"
 echo "Processing $CKPT_FILE..."
 FILENAME=$(basename "$CKPT_FILE")
 FILENAME_WITHOUT_EXTENSION="${FILENAME%.*}"

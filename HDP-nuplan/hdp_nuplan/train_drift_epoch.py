@@ -6,8 +6,8 @@ from hdp_nuplan.utils.data_augmentation import StatePerturbation
 from hdp_nuplan.utils.train_utils import get_epoch_mean_loss
 from hdp_nuplan.utils import ddp
 from hdp_nuplan.loss import drift_loss_func
-
-
+from torch.cuda.amp import autocast, GradScaler
+scaler = GradScaler(enabled=True)
 def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePerturbation = None):
     epoch_loss = []
 

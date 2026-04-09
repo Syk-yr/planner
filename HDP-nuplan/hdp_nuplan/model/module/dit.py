@@ -1,7 +1,14 @@
 import math
 import torch
 import torch.nn as nn
-from timm.models.layers import Mlp
+from timm.models.layers import Mlp,DropPath
+from torch import Tensor
+from torch import nn, einsum
+import torch.nn.functional as F
+from torch.nn import Module, ModuleList
+
+from einops import pack, unpack
+from einops.layers.torch import Rearrange
 
 def modulate(x, shift, scale, only_first=False):
     if only_first:
@@ -120,4 +127,277 @@ class FinalLayer(nn.Module):
         x = modulate(self.norm_final(x), shift, scale)
         x = self.proj(x)
         return x
-    
+
+
+def exists(v):
+    return v is not None
+
+def default(v, d):
+    return v if exists(v) else d
+
+def softclamp(t, value):
+    return (t / value).tanh() * value
+
+class BiasedAttention(Module):
+    def __init__(
+        self,
+        dropout = 0.,
+    ):
+        super().__init__()
+        # dropouts
+        self.dropout = dropout
+        self.attn_dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        *,
+        q, k, v,
+        mask = None,
+        taus = None,
+        attn_bias = None,
+    ):
+        D = q.shape[-1]
+
+        sim = einsum('bhid, bhjd -> bhij', q, k) / (D**0.5)
+
+        if mask is not None:
+            mask = mask[:, None, None, :]
+            sim = sim.masked_fill(~mask, -torch.finfo(sim.dtype).max)
+
+        if attn_bias is not None  and taus is not None:
+            attn_bias = taus * attn_bias.unsqueeze(-1) # (B, token_num, token_num, heads)
+            attn_bias = attn_bias.permute(0, 3, 1, 2) 
+            sim = sim - attn_bias # (B, heads, token_num, token_num)
+
+        attn = F.softmax(sim, dim=-1, dtype=torch.float32)
+        attn = attn.type(sim.dtype)
+        attn = self.attn_dropout(attn)
+        out = einsum('bhij, bhjd -> bhid', attn, v)
+
+        return out
+
+class JointAttention(Module):
+    def __init__(
+        self,
+        dim_inputs: tuple[int, ...],
+        dim_head = 64,
+        heads = 8,
+        enable_attn_dist = False,
+        token_num = 118,
+        attend_kwargs: dict = dict(),
+    ):
+        super().__init__()
+        """
+        Global attention of inputs features.
+        Reference implementation: https://github.com/lucidrains/mmdit
+        """
+
+        dim_inner = dim_head * heads
+
+        num_inputs = len(dim_inputs)
+        self.num_inputs = num_inputs
+
+        self.in_proj = ModuleList([nn.Linear(dim_input, dim_inner * 3, bias = False) for dim_input in dim_inputs])
+
+        self.split_heads = Rearrange('b n (qkv h d) -> qkv b h n d', h = heads, qkv = 3)
+
+        self.attend = BiasedAttention(
+            **attend_kwargs
+        )
+
+        self.merge_heads = Rearrange('b h n d -> b n (h d)')
+
+        self.out_proj = ModuleList([nn.Linear(dim_inner, dim_input, bias = False) for dim_input in dim_inputs])
+
+        self.token_num = token_num
+
+        if enable_attn_dist:
+            self.gen_taus = nn.Linear(dim_head * heads, self.token_num * heads)
+        else:
+            self.gen_taus = None
+
+        self.register_buffer('dummy', torch.tensor(0), persistent = False)
+
+    def forward(
+        self,
+        inputs: tuple[Tensor],
+        masks: tuple[Tensor | None] | None = None,
+        attn_dist = None,
+    ):
+
+        device = self.dummy.device
+
+        B = inputs[0].shape[0]
+
+        assert len(inputs) == self.num_inputs
+
+        masks = default(masks, (None,) * self.num_inputs)
+
+        all_qkvs = []
+        all_masks = []
+
+        for x, mask, to_qkv in zip(inputs, masks, self.in_proj):
+
+            qkv = to_qkv(x)
+            qkv = self.split_heads(qkv)
+            all_qkvs.append(qkv)
+
+            if not exists(mask):
+                mask = torch.ones(x.shape[:2], device = device, dtype = torch.bool)
+            all_masks.append(mask)
+
+        all_qkvs, packed_shape = pack(all_qkvs, 'qkv b h * d')
+        all_masks, _ = pack(all_masks, 'b *')
+
+        q, k, v = all_qkvs
+        
+        taus = None if self.gen_taus is None else self.gen_taus(q.reshape(B, self.token_num, -1)).reshape(B, self.token_num, self.token_num, -1)
+
+        outs = self.attend(q=q, k=k, v=v, mask=all_masks, taus=taus, attn_bias=attn_dist)
+
+        # merge heads and then separate by modality for combine heads projection
+
+        outs = self.merge_heads(outs)
+        outs = unpack(outs, packed_shape, 'b * d')
+
+        # separate combination of heads for each modality
+
+        all_outs = []
+
+        for out, to_out in zip(outs, self.out_proj):
+            out = to_out(out)
+            all_outs.append(out)
+
+        return tuple(all_outs)
+
+
+
+class AdaptiveLayerNorm(nn.Module):
+    def __init__(self, dim, dim_cond):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.to_gamma_beta = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(dim_cond, dim * 2)
+        )
+
+    def forward(self, x, cond):
+        gamma, beta = self.to_gamma_beta(cond).chunk(2, dim=-1)
+        return self.norm(x) * (1 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+
+
+class FeedForward(nn.Module):
+    def __init__(self, dim, mult=4, dropout=0.1):
+        super().__init__()
+        hidden = int(dim * mult)
+        self.net = nn.Sequential(
+            nn.Linear(dim, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, dim),
+            nn.Dropout(dropout),
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+class SelfAttentionBlock(nn.Module):
+    def __init__(self, dim=192, heads=6, dropout=0.1, mlp_ratio=4.0):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, heads, dropout, batch_first=True)
+
+        self.drop_path = DropPath(dropout) if dropout > 0.0 else nn.Identity()
+        self.norm2 = nn.LayerNorm(dim)
+        mlp_hidden_dim = int(dim * mlp_ratio)
+        self.mlp = Mlp(in_features=dim, hidden_features=mlp_hidden_dim, act_layer=nn.GELU, drop=dropout)
+
+    def forward(self, x, mask):
+        x = x + self.drop_path(self.attn(self.norm1(x), x, x, key_padding_mask=mask)[0])
+        x = x + self.drop_path(self.mlp(self.norm2(x)))
+        return x
+
+class PostFusion(nn.Module):
+    def __init__(self, hidden_dim, heads, action_num, mlp_hidden_dim=256, dropout=0.1):
+        '''
+        Further fusing the tokens after MMDiT.
+        '''
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.heads = heads
+        self.action_num = action_num
+        self.attend = SelfAttentionBlock(dim=hidden_dim, heads=heads)
+        self.mlp = Mlp(in_features=hidden_dim, hidden_features=mlp_hidden_dim, act_layer=nn.GELU, drop=dropout)
+        self.norm = nn.LayerNorm(hidden_dim)
+
+    def forward(self, x_token, kv_token, kv_mask):
+        total_token = torch.cat([kv_token, x_token], dim=1)
+
+        total_mask = torch.cat([kv_mask, torch.ones_like(kv_mask[:, :self.action_num], dtype=bool, device=kv_mask.device)], dim=-1)
+        fused_token = self.attend(total_token, ~total_mask)
+        pooled_token = fused_token.mean(dim=1)[:, None, :]
+        x_token = x_token + self.mlp(self.norm(pooled_token))
+        return x_token
+
+
+class DriftSegJointBlock(nn.Module):
+    def __init__(self, hidden_dim=192, heads=6, dropout=0.1, ff_mult=4, enable_attn_dist=False, token_num=118):
+        super().__init__()
+
+        self.attn_layernorms = nn.ModuleList([
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),  # agent/static
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),  # lane
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),  # ego segment
+        ])
+
+        self.joint_attn = JointAttention(
+            dim_inputs=(hidden_dim, hidden_dim, hidden_dim),
+            dim_head=hidden_dim // heads,
+            heads=heads,
+            enable_attn_dist=enable_attn_dist,
+            token_num=token_num,
+        )
+
+        self.ff_layernorms = nn.ModuleList([
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),
+            AdaptiveLayerNorm(hidden_dim, hidden_dim),
+        ])
+
+        self.feedforwards = nn.ModuleList([
+            FeedForward(hidden_dim, mult=ff_mult, dropout=dropout),
+            FeedForward(hidden_dim, mult=ff_mult, dropout=dropout),
+            FeedForward(hidden_dim, mult=ff_mult, dropout=dropout),
+        ])
+
+        self.gates = nn.ModuleList([
+            nn.Sequential(nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 2)),
+            nn.Sequential(nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 2)),
+            nn.Sequential(nn.SiLU(), nn.Linear(hidden_dim, hidden_dim * 2)),
+        ])
+
+        for g in self.gates:
+            nn.init.zeros_(g[-1].weight)
+            nn.init.constant_(g[-1].bias, 1.0)
+
+    def forward(self, agent_tokens, lane_tokens, ego_tokens, conds, masks=None, attn_dist=None):
+        modality_tokens = [agent_tokens, lane_tokens, ego_tokens]
+
+        attn_gammas = []
+        ff_gammas = []
+        for gate_proj, cond in zip(self.gates, conds):
+            g_attn, g_ff = gate_proj(cond).chunk(2, dim=-1)
+            attn_gammas.append(g_attn)
+            ff_gammas.append(g_ff)
+
+        res = [t for t in modality_tokens]
+        attn_in = [ln(t, cond) for ln, t, cond in zip(self.attn_layernorms, modality_tokens, conds)]
+        attn_out = self.joint_attn(inputs=tuple(attn_in), masks=masks, attn_dist=attn_dist)
+        modality_tokens = [r + o * g.unsqueeze(1) for r, o, g in zip(res, attn_out, attn_gammas)]
+
+        res = [t for t in modality_tokens]
+        ff_in = [ln(t, cond) for ln, t, cond in zip(self.ff_layernorms, modality_tokens, conds)]
+        ff_out = [ff(t) for ff, t in zip(self.feedforwards, ff_in)]
+        modality_tokens = [r + o * g.unsqueeze(1) for r, o, g in zip(res, ff_out, ff_gammas)]
+
+        return tuple(modality_tokens)
