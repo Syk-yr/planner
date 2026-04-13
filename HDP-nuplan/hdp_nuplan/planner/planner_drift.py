@@ -123,8 +123,11 @@ class HyperDriftPlanner(AbstractPlanner):
         """
         inputs = self.planner_input_to_model_inputs(current_input)
 
-        inputs = self.observation_normalizer(inputs)        
-        _, outputs = self._planner(inputs)
+        inputs = self.observation_normalizer(inputs)
+        inputs['map_name'] = current_input.map_name
+        inputs['token'] = current_input.token
+        with torch.inference_mode():        
+            _, outputs = self._planner(inputs)
 
         trajectory = InterpolatedTrajectory(
             trajectory=self.outputs_to_trajectory(outputs, current_input.history.ego_states)

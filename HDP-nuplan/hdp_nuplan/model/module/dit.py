@@ -401,3 +401,54 @@ class DriftSegJointBlock(nn.Module):
         modality_tokens = [r + o * g.unsqueeze(1) for r, o, g in zip(res, ff_out, ff_gammas)]
 
         return tuple(modality_tokens)
+    
+from hdp_nuplan.model.module.mixer import MixerBlock
+class RouteEncoder(nn.Module):
+    def __init__(self, route_num, lane_len, drop_path_rate=0.3, hidden_dim=192, tokens_mlp_dim=32, channels_mlp_dim=64):
+        super().__init__()
+
+        self._channel = channels_mlp_dim
+
+        self.channel_pre_project = Mlp(
+            in_features=4, hidden_features=channels_mlp_dim,
+            out_features=channels_mlp_dim, act_layer=nn.GELU, drop=0.
+        )
+        self.token_pre_project = Mlp(
+            in_features=route_num * lane_len, hidden_features=tokens_mlp_dim,
+            out_features=tokens_mlp_dim, act_layer=nn.GELU, drop=0.
+        )
+
+        self.Mixer = MixerBlock(tokens_mlp_dim, channels_mlp_dim, drop_path_rate)
+        self.norm = nn.LayerNorm(channels_mlp_dim)
+        self.emb_project = Mlp(
+            in_features=channels_mlp_dim, hidden_features=hidden_dim,
+            out_features=hidden_dim, act_layer=nn.GELU, drop=drop_path_rate
+        )
+
+    def forward(self, x):
+        """
+        x: [B, P, V, D]
+        """
+        x = x[..., :4]
+
+        B, P, V, _ = x.shape
+        mask_v = torch.sum(torch.ne(x[..., :4], 0), dim=-1).to(x.device) == 0
+        mask_p = torch.sum(~mask_v, dim=-1) == 0
+        mask_b = torch.sum(~mask_p, dim=-1) == 0
+        x = x.view(B, P * V, -1)
+
+        valid_indices = ~mask_b.view(-1)
+        x = x[valid_indices]
+
+        x = self.channel_pre_project(x)
+        x = x.permute(0, 2, 1)
+        x = self.token_pre_project(x)
+        x = x.permute(0, 2, 1)
+        x = self.Mixer(x)
+
+        x = torch.mean(x, dim=1)
+        x = self.emb_project(self.norm(x))
+
+        x_result = torch.zeros((B, x.shape[-1]), device=x.device)
+        x_result[valid_indices] = x
+        return x_result.view(B, -1)

@@ -1,5 +1,5 @@
 import math
-from typing import Optional
+from typing import Optional, Dict, Tuple
 
 import torch
 import torch.nn as nn
@@ -71,9 +71,8 @@ def compute_drift(
     # weighted mean
     pos_mean = (k_pos @ pos_f) / z_pos                      # [Bg, C]
     neg_mean = (k_neg @ gen_f) / z_neg                      # [Bg, C]
-
-    drift = (pos_mean - gen_f) - (neg_mean - gen_f)         # [Bg, C]
-    drift = pos_mean - neg_mean
+  
+    drift = pos_mean - neg_mean # [Bg, C]
 
     return drift.reshape(original_shape)
 
@@ -131,3 +130,143 @@ def drifting_loss_in_feature_space(
         target = (gen_feat + v).detach()
 
     return drift_weight * F.mse_loss(gen_feat, target)
+
+
+# ----------------------------------------------------------------------
+# Official full drifting loss (ported from official drifting control code)
+# gen: [B, C_g, S], fixed_pos: [B, C_p, S]
+# ----------------------------------------------------------------------
+def _official_cdist(x: torch.Tensor, y: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """
+    Pairwise L2 distance: [B, N, D] x [B, M, D] -> [B, N, M]
+    Dot-product formulation to match the official implementation.
+    """
+    xydot = torch.einsum("bnd,bmd->bnm", x, y)
+    xnorms = torch.einsum("bnd,bnd->bn", x, x)
+    ynorms = torch.einsum("bmd,bmd->bm", y, y)
+    sq_dist = xnorms[:, :, None] + ynorms[:, None, :] - 2 * xydot
+    return torch.sqrt(torch.clamp(sq_dist, min=eps))
+
+
+def official_drift_loss(
+    gen: torch.Tensor,
+    fixed_pos: torch.Tensor,
+    fixed_neg: Optional[torch.Tensor] = None,
+    weight_gen: Optional[torch.Tensor] = None,
+    weight_pos: Optional[torch.Tensor] = None,
+    weight_neg: Optional[torch.Tensor] = None,
+    R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """
+    Official-style drifting loss.
+
+    Args:
+        gen:        [B, C_g, S]
+        fixed_pos:  [B, C_p, S]
+        fixed_neg:  [B, C_n, S] or None
+        weight_*:   [B, C_*] or None
+        R_list:     multiple temperatures
+
+    Returns:
+        loss_per_batch: [B]
+        info: dict of scalar tensors, including scale and per-temperature force norms
+    """
+    assert gen.dim() == 3, f"gen must be [B, C_g, S], got {tuple(gen.shape)}"
+    assert fixed_pos.dim() == 3, f"fixed_pos must be [B, C_p, S], got {tuple(fixed_pos.shape)}"
+
+    B, C_g, S = gen.shape
+    _, C_p, S_pos = fixed_pos.shape
+    assert S == S_pos, f"gen and fixed_pos must share the same last dim, got {S} vs {S_pos}"
+
+    if fixed_neg is None:
+        fixed_neg = gen.new_zeros(B, 0, S)
+    _, C_n, S_neg = fixed_neg.shape
+    assert S == S_neg, f"gen and fixed_neg must share the same last dim, got {S} vs {S_neg}"
+
+    if weight_gen is None:
+        weight_gen = gen.new_ones(B, C_g)
+    if weight_pos is None:
+        weight_pos = gen.new_ones(B, C_p)
+    if weight_neg is None:
+        weight_neg = gen.new_ones(B, C_n)
+
+    gen = gen.float()
+    fixed_pos = fixed_pos.float()
+    fixed_neg = fixed_neg.float()
+    weight_gen = weight_gen.float()
+    weight_pos = weight_pos.float()
+    weight_neg = weight_neg.float()
+
+    old_gen = gen.detach()
+    targets = torch.cat([old_gen, fixed_neg, fixed_pos], dim=1)         # [B, C_g+C_n+C_p, S]
+    targets_w = torch.cat([weight_gen, weight_neg, weight_pos], dim=1)  # [B, C_g+C_n+C_p]
+
+    with torch.no_grad():
+        info: Dict[str, torch.Tensor] = {}
+
+        # global distance normalization
+        dist = _official_cdist(old_gen, targets)                         # [B, C_g, C_g+C_n+C_p]
+        weighted_dist = dist * targets_w[:, None, :]
+        scale = weighted_dist.mean() / targets_w.mean().clamp_min(1e-8)
+        info["scale"] = scale
+
+        scale_inputs = torch.clamp(scale / math.sqrt(float(S)), min=1e-3)
+        old_gen_scaled = old_gen / scale_inputs
+        targets_scaled = targets / scale_inputs
+
+        dist_normed = dist / torch.clamp(scale, min=1e-3)
+
+        # mask self-connections in the generated block
+        mask_val = 100.0
+        diag_mask = torch.eye(C_g, device=gen.device, dtype=gen.dtype)   # [C_g, C_g]
+        block_mask = F.pad(diag_mask, (0, C_n + C_p))                    # [C_g, C_g+C_n+C_p]
+        block_mask = block_mask.unsqueeze(0)                             # [1, C_g, C_g+C_n+C_p]
+        dist_normed = dist_normed + block_mask * mask_val
+
+        # aggregate normalized force across multiple temperatures
+        force_across_R = torch.zeros_like(old_gen_scaled)
+
+        split_idx = C_g + C_n
+        for R in R_list:
+            logits = -dist_normed / float(R)
+
+            affinity = torch.softmax(logits, dim=-1)
+            aff_transpose = torch.softmax(logits, dim=-2)
+            affinity = torch.sqrt(torch.clamp(affinity * aff_transpose, min=1e-6))
+
+            affinity = affinity * targets_w[:, None, :]
+
+            aff_neg = affinity[:, :, :split_idx]   # generated + optional explicit negatives
+            aff_pos = affinity[:, :, split_idx:]   # positives
+
+            sum_pos = aff_pos.sum(dim=-1, keepdim=True)
+            r_coeff_neg = -aff_neg * sum_pos
+
+            sum_neg = aff_neg.sum(dim=-1, keepdim=True)
+            r_coeff_pos = aff_pos * sum_neg
+
+            R_coeff = torch.cat([r_coeff_neg, r_coeff_pos], dim=2)
+
+            total_force_R = torch.einsum("biy,byx->bix", R_coeff, targets_scaled)
+            total_coeffs = R_coeff.sum(dim=-1)
+            total_force_R = total_force_R - total_coeffs.unsqueeze(-1) * old_gen_scaled
+
+            f_norm_val = (total_force_R ** 2).mean()
+            info[f"loss_{R}"] = f_norm_val
+
+            force_scale = torch.sqrt(torch.clamp(f_norm_val, min=1e-8))
+            force_across_R = force_across_R + total_force_R / force_scale
+
+        goal_scaled = old_gen_scaled + force_across_R
+
+    # optimize toward the frozen drifted target
+    gen_scaled = gen / scale_inputs.detach()
+    diff = gen_scaled - goal_scaled.detach()
+    loss_per_batch = (diff ** 2).mean(dim=(-1, -2))  # [B]
+
+    # return scalar logs
+    info = {
+        k: (v.mean() if isinstance(v, torch.Tensor) else torch.tensor(float(v), device=gen.device))
+        for k, v in info.items()
+    }
+    return loss_per_batch, info

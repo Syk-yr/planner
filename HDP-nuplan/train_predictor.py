@@ -105,7 +105,21 @@ def get_args():
     parser.add_argument('--drift_feature_dim', type=int, default=256)
     parser.add_argument('--planner_type', type=str, default='drift', choices=['diffusion', 'drift'])
 
-    parser.add_argument('--use_seg_decoder', type=boolean, default=False)
+    parser.add_argument('--gen_per_label', type=int, default=8)
+    parser.add_argument('--temperatures', type=float, nargs='+', default=[0.1, 0.5, 1.0])
+    parser.add_argument('--soft_bog_tau', type=float, default=0.2)
+    parser.add_argument('--drift_rec_ratio', type=float, default=0.3)
+    parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
+    parser.add_argument('--rec_front_steps', type=int, default=30)
+    parser.add_argument('--rec_tail_weight', type=float, default=0.3)
+
+    parser.add_argument('--anchor_path', type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/k_means_32.pt',)
+    parser.add_argument('--use_anchor_drift_decoder', type=boolean, default=False)
+    parser.add_argument('--samples_per_anchor', type=int, default=2)
+    parser.add_argument('--num_anchors', type=int, default=8)
+    parser.add_argument('--use_ego_cond', type=boolean, default=False)
+
+    parser.add_argument('--use_seg_decoder', type=boolean, default=True)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
     parser.add_argument('--consistency_weight', type=float, default=0.1)

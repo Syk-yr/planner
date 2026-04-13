@@ -137,7 +137,7 @@ class Simulation:
         # Extract traffic light status data
         traffic_light_data = list(self._scenario.get_traffic_light_status_at_iteration(iteration.index))
         logger.debug(f"Executing {iteration.index}!")
-        return PlannerInput(iteration=iteration, history=self._history_buffer, traffic_light_data=traffic_light_data)
+        return PlannerInput(iteration=iteration, history=self._history_buffer, traffic_light_data=traffic_light_data, map_name=self._scenario._map_name,token=self._scenario.token)
 
     def propagate(self, trajectory: AbstractTrajectory) -> None:
         """

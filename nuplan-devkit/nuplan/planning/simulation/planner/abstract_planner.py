@@ -35,6 +35,8 @@ class PlannerInput:
 
     iteration: SimulationIteration  # Iteration and time in a simulation progress
     history: SimulationHistoryBuffer  # Rolling buffer containing past observations and states.
+    map_name: str
+    token: str
     traffic_light_data: Optional[List[TrafficLightStatusData]] = None  # The traffic light status data
 
 

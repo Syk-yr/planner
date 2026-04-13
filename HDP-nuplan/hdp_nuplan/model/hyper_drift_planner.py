@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from hdp_nuplan.model.module.encoder import Encoder,JAEncoder
-from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder
+from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder, AnchorDriftDecoder
 
 
 class Hyper_Drift_Planner(nn.Module):
@@ -62,10 +62,13 @@ class Hyper_Drift_Planner_Decoder(nn.Module):
     def __init__(self, config):
         super().__init__()
 
+        self.use_anchor_drift_decoder = getattr(config, "use_anchor_drift_decoder", False)
         self.use_ja = getattr(config, "use_ja", True)
         self.use_seg_decoder = getattr(config, "use_seg_decoder", True)
 
-        if self.use_ja:
+        if self.use_anchor_drift_decoder:
+            self.decoder = AnchorDriftDecoder(config)
+        elif self.use_ja:
             self.decoder = SegJADecoder(config)
         elif self.use_seg_decoder:
             self.decoder = SegDecoder2(config)
