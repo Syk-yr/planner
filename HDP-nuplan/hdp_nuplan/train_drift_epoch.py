@@ -3,11 +3,27 @@ import torch
 from torch import nn
 
 from hdp_nuplan.utils.data_augmentation import StatePerturbation
-from hdp_nuplan.utils.train_utils import get_epoch_mean_loss
+from hdp_nuplan.utils.train_utils import get_mean_loss
 from hdp_nuplan.utils import ddp
 from hdp_nuplan.loss import drift_loss_func
 from torch.cuda.amp import autocast, GradScaler
 scaler = GradScaler(enabled=True)
+
+def scalarize_loss_dict(loss_dict):
+    log_loss = {}
+    for k, v in loss_dict.items():
+        if torch.is_tensor(v):
+            if v.numel() == 1:
+                log_loss[k] = float(v.detach().item())
+            else:
+                log_loss[k] = float(v.detach().mean().item())
+        elif isinstance(v, (int, float)):
+            log_loss[k] = float(v)
+        else:
+            # skip unsupported types
+            continue
+    return log_loss
+
 def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePerturbation = None):
     epoch_loss = []
 
@@ -72,7 +88,7 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
                 ],
                 dim=-1,
             )
-
+            ego_future = ego_future[:,:args.future_len]
             mask = torch.sum(torch.ne(neighbors_future[..., :3], 0), dim=-1) == 0
             neighbors_future = torch.cat(
                 [
@@ -97,6 +113,7 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
                 futures=(ego_future, neighbors_future, mask),
                 norm=args.state_normalizer,
                 loss=loss,
+                epoch = args.epoch,
             )
 
             # main total loss
@@ -132,9 +149,9 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
                 consistency_loss=f'{loss["ego_planning_consistency_loss"].item():.4f}',
                 hybrid_loss=f'{loss["ego_planning_hybrid_loss"].item():.4f}',
             )
-            epoch_loss.append(loss)
+            epoch_loss.append(scalarize_loss_dict(loss))
 
-    epoch_mean_loss = get_epoch_mean_loss(epoch_loss)
+    epoch_mean_loss = get_mean_loss(epoch_loss)
 
     if args.ddp:
         epoch_mean_loss = ddp.reduce_and_average_losses(epoch_mean_loss, torch.device(args.device))

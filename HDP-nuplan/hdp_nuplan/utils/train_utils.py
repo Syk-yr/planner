@@ -26,6 +26,25 @@ def set_seed(CUR_SEED):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
+def get_mean_loss(epoch_loss):
+    """
+    epoch_loss: List[Dict[str, float]]
+    """
+    epoch_mean_loss = {}
+    if len(epoch_loss) == 0:
+        return epoch_mean_loss
+
+    for current_loss in epoch_loss:
+        for key, value in current_loss.items():
+            if key not in epoch_mean_loss:
+                epoch_mean_loss[key] = []
+            epoch_mean_loss[key].append(float(value))
+
+    for key, values in epoch_mean_loss.items():
+        epoch_mean_loss[key] = float(np.mean(values))
+
+    return epoch_mean_loss
+
 def get_epoch_mean_loss(epoch_loss):
     epoch_mean_loss = {}
     for current_loss in epoch_loss:

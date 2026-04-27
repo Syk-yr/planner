@@ -88,10 +88,29 @@ def is_dist_avail_and_initialized():
 
 
 def reduce_and_average_losses(loss_dict, device):
-       torch.distributed.barrier()
-       world_size = dist.get_world_size()
-       for key in loss_dict.keys():
-              loss_tensor = torch.tensor([loss_dict[key].item()]).to(device)
-              dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-              loss_dict[key] = loss_tensor.item() / world_size
-       return loss_dict
+    if not dist.is_available() or not dist.is_initialized():
+        # single process fallback
+        return {
+            k: (float(v.detach().item()) if torch.is_tensor(v) else float(v))
+            for k, v in loss_dict.items()
+        }
+
+    world_size = dist.get_world_size()
+    reduced = {}
+
+    # sort keys for deterministic order across ranks
+    for key in sorted(loss_dict.keys()):
+        value = loss_dict[key]
+
+        if torch.is_tensor(value):
+            if value.numel() == 1:
+                loss_tensor = value.detach().to(device=device, dtype=torch.float32)
+            else:
+                loss_tensor = value.detach().mean().to(device=device, dtype=torch.float32)
+        else:
+            loss_tensor = torch.tensor(float(value), device=device, dtype=torch.float32)
+
+        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
+        reduced[key] = (loss_tensor / world_size).item()
+
+    return reduced

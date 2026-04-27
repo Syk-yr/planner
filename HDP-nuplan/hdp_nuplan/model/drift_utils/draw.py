@@ -377,10 +377,10 @@ def visualize_pred_world_all(
         plt.savefig(save_file, dpi=160, bbox_inches="tight")
         plt.close(fig)
     
-idx = 0
+
 def draw(inputs,output,idx = 0):
     vis_name = f"{inputs.get('map_name', 'unknown')}_{inputs.get('token', 'unknown')}_{idx}.png"
-    vis_path = os.path.join("/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/model/drift_utils/candidate_vis", vis_name)
+    vis_path = os.path.join("/home/syk/workspace/Planner/vis/candidate_vis", vis_name)
 
     visualize_pred_world_all(
         outputs={

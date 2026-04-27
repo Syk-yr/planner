@@ -1,7 +1,7 @@
 import os
 from torch.utils.tensorboard import SummaryWriter
 
-import wandb
+# import wandb
 
 class TensorBoardLogger():
     def __init__(self, run_name, notes, args, wandb_resume_id, save_path, rank=0):
@@ -16,15 +16,15 @@ class TensorBoardLogger():
         if rank == 0:
             os.environ["WANDB_MODE"] = "online" if args.use_wandb else "offline"
 
-            wandb_writer = wandb.init(project='Diffusion-Planner', 
-                name=run_name, 
-                notes=notes,
-                resume="allow",
-                id = wandb_resume_id,
-                sync_tensorboard=True,
-                dir=f'{save_path}')
-            wandb.config.update(args)
-            self.id = wandb_writer.id
+            # wandb_writer = wandb.init(project='Diffusion-Planner', 
+            #     name=run_name, 
+            #     notes=notes,
+            #     resume="allow",
+            #     id = wandb_resume_id,
+            #     sync_tensorboard=True,
+            #     dir=f'{save_path}')
+            # wandb.config.update(args)
+            # self.id = wandb_writer.id
             
             self.writer = SummaryWriter(log_dir=f'{save_path}/tb')
     

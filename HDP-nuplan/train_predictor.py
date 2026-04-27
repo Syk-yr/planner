@@ -40,7 +40,7 @@ def get_args():
     parser.add_argument('--train_set', type=str, help='path to train data', default=None)
     parser.add_argument('--train_set_list', type=str, help='data list of train data', default=None)
 
-    parser.add_argument('--future_len', type=int, help='number of time point', default=80)
+    parser.add_argument('--future_len', type=int, help='number of time point', default=40)
     parser.add_argument('--time_len', type=int, help='number of time point', default=21)
 
     parser.add_argument('--agent_state_dim', type=int, help='past state dim for agents', default=11)
@@ -75,11 +75,8 @@ def get_args():
     parser.add_argument('--warm_up_epoch', type=int, help='number of warm up', default=5)
     parser.add_argument('--encoder_drop_path_rate', type=float, help='encoder drop out rate', default=0.1)
     parser.add_argument('--decoder_drop_path_rate', type=float, help='decoder drop out rate', default=0.1)
-
     parser.add_argument('--planning_hybrid_loss', type=float, help='coefficient of planning hybrid loss (default: 0.01)', default=0.01)
-
     parser.add_argument('--device', type=str, help='run on which device (default: cuda)', default='cuda')
-
     parser.add_argument('--use_ema', default=True, type=boolean)
 
     # Model
@@ -97,43 +94,68 @@ def get_args():
     parser.add_argument('--use_wandb', default=False, type=boolean)
     parser.add_argument('--notes', default='', type=str)
 
-    parser.add_argument('--drift_temp', type=float, default=20.0)
-    parser.add_argument('--rec_weight', type=float, default=1.0)
-    parser.add_argument('--drift_weight', type=float, default=1.0)
-    parser.add_argument('--use_feature_drift', default=False, type=boolean)
     parser.add_argument('--drift_feature_hidden_dim', type=int, default=256)
     parser.add_argument('--drift_feature_dim', type=int, default=256)
     parser.add_argument('--planner_type', type=str, default='drift', choices=['diffusion', 'drift'])
 
-    parser.add_argument('--gen_per_label', type=int, default=8)
-    parser.add_argument('--temperatures', type=float, nargs='+', default=[0.1, 0.5, 1.0])
-    parser.add_argument('--soft_bog_tau', type=float, default=0.2)
+    parser.add_argument('--drift_temp', type=float, default=20.0)
+    parser.add_argument('--rec_weight', type=float, default=1.0)
+    parser.add_argument('--drift_weight', type=float, default=0.05)
     parser.add_argument('--drift_rec_ratio', type=float, default=0.3)
+    parser.add_argument('--temperatures', type=float, nargs='+', default=[0.1, 0.5, 1.0])
+    parser.add_argument('--use_feature_drift', default=False, type=boolean)
+    parser.add_argument('--soft_bog_tau', type=float, default=0.2)
     parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
-    parser.add_argument('--rec_front_steps', type=int, default=30)
-    parser.add_argument('--rec_tail_weight', type=float, default=0.3)
+    
+    parser.add_argument('--anchor_path', type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_mini.pt',)
+    parser.add_argument('--num_modes', type=int, default=20)
+    parser.add_argument('--gen_per_label', type=int, default=4)
+   
+    parser.add_argument('--is_mode_decoder', type=boolean, default=True)
+    parser.add_argument('--residual_drift_loss', type=boolean, default=True)
+    parser.add_argument('--mode_cls_weight', type=float, default=0.1)
+    parser.add_argument('--mode_refine_tau', type=float, default=0.2)
+    parser.add_argument('--mode_uniform_weight', type=float, default=0.4)
+    parser.add_argument('--mode_infer_cls_weight', type=float, default=0.25)
+    parser.add_argument('--use_scence', type=boolean, default=True)
+    parser.add_argument('--res_reg_weight', type=float, default=0.01)
+    parser.add_argument('--detach_dit_for_score', type=boolean, default=True)
+    parser.add_argument('--noise_std', type=float, default=0.1)
+    parser.add_argument('--feasibility_weight', type=float, default=0.05)
+    parser.add_argument('--feasibility_smooth_weight', type=float, default=1.0)
+    parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
+    parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--anchor_path', type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/k_means_32.pt',)
-    parser.add_argument('--use_anchor_drift_decoder', type=boolean, default=False)
-    parser.add_argument('--samples_per_anchor', type=int, default=2)
-    parser.add_argument('--num_anchors', type=int, default=8)
-    parser.add_argument('--use_ego_cond', type=boolean, default=False)
-
-    parser.add_argument('--use_seg_decoder', type=boolean, default=True)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
     parser.add_argument('--consistency_weight', type=float, default=0.1)
     parser.add_argument('--assemble_method', type=str, default="linear")
+    parser.add_argument('--use_ego_cond', type=boolean, default=False)
 
-    
-    parser.add_argument('--use_ja', type=boolean, default=False)
+    parser.add_argument("--use_anchor_drift", type=boolean, default=True)
+    parser.add_argument("--drift_pos_topk", type=int, default=4)
+    parser.add_argument("--drift_neg_topk", type=int, default=8)
+    parser.add_argument("--drift_gt_pos_weight", type=float, default=2.0)
+    parser.add_argument("--drift_pos_tau", type=float, default=0.2)
+    parser.add_argument("--drift_neg_tau", type=float, default=0.2)
+
+    parser.add_argument('--use_time_weight_rec', type=boolean, default=False)
+    parser.add_argument('--rec_front_steps', type=int, default=30)
+    parser.add_argument('--rec_tail_weight', type=float, default=0.3)
+
+    parser.add_argument('--samples_per_anchor', type=int, default=2)
+    parser.add_argument('--num_anchors', type=int, default=8)
+
+    parser.add_argument('--use_ja', type=boolean, default=True)
     parser.add_argument('--neighbor_pred_num', type=int, default=10)
+    parser.add_argument('--enable_attn_dist', type=boolean, default=True)
     parser.add_argument('--use_cfg_cond', type=boolean, default=False)
     parser.add_argument('--use_post_fusion', type=boolean, default=False)
-    
+    parser.add_argument('--epoch', type=int, default=0)
 
     # distributed training parameters
-    parser.add_argument('--ddp', default=False, type=boolean, help='use ddp or not')
+    parser.add_argument('--ddp', default=True, type=boolean, help='use ddp or not')
     parser.add_argument('--port', default='22323', type=str, help='port')
 
     args = parser.parse_args()
@@ -202,7 +224,10 @@ def model_training(args):
     # set up model
     planner = Hyper_Diffusion_Planner(args) if args.planner_type == 'diffusion' else Hyper_Drift_Planner(args)
     planner = planner.to(rank if args.device == 'cuda' else args.device)
-
+    if global_rank == 0:
+        print("Encoder Model Params: {}".format(sum(p.numel() for p in planner.encoder.parameters())))
+        print("Decoder Model Params: {}".format(sum(p.numel() for p in planner.decoder.parameters())))
+        print("drift_net Model Params: {}".format(sum(p.numel() for p in planner.decoder.decoder.drift_net.blocks.parameters())))
     if args.ddp:
         planner = DDP(planner, device_ids=[rank])
 
@@ -215,6 +240,7 @@ def model_training(args):
     
     if global_rank == 0:
         print("Model Params: {}".format(sum(p.numel() for p in ddp.get_model(planner, args.ddp).parameters())))
+        
 
     # optimizer
     params = [{'params': ddp.get_model(planner, args.ddp).parameters(), 'lr': args.learning_rate}]
@@ -237,6 +263,7 @@ def model_training(args):
 
     # begin training
     for epoch in range(init_epoch, train_epochs):
+        args.epoch = epoch
         if global_rank == 0:
             print(f"Epoch {epoch+1}/{train_epochs}")
         

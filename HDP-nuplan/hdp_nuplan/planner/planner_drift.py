@@ -112,6 +112,7 @@ class HyperDriftPlanner(AbstractPlanner):
         predictions = outputs['prediction'][0].detach().cpu().numpy().astype(np.float64) # T, 4
         heading = np.arctan2(predictions[:, 3], predictions[:, 2])[..., None]
         predictions = np.concatenate([predictions[..., :2], heading], axis=-1) 
+        self._future_horizon =  predictions.shape[0] * self._step_interval
 
         states = transform_predictions_to_states(predictions, ego_state_history, self._future_horizon, self._step_interval)
 

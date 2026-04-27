@@ -170,7 +170,10 @@ def classify_maneuver(
         return "straight"
 
     # 5) fallback
-    return "other"
+    if end_y > 0:
+        return "lane_change_left"
+    else:
+        return "lane_change_right"
 
 
 # =========================================================
@@ -320,7 +323,7 @@ def visualize_all_anchors(
         "right_turn": "tab:green",
         "lane_change_left": "tab:red",
         "lane_change_right": "tab:purple",
-        "other": "tab:gray",
+        # "other": "tab:gray",
     }
 
     plt.figure(figsize=(9, 9))
@@ -344,15 +347,15 @@ def visualize_all_anchors(
 # =========================================================
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vis_path", type=str, default="/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/maneuver_anchor_vis_32.png")
+    parser.add_argument("--vis_path", type=str, default="/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/maneuver_anchor_vis_20_mini.png")
     parser.add_argument("--max_files", type=int, default=None)
     parser.add_argument("--max_samples_per_bucket", type=int, default=100000)
     parser.add_argument("--data_root", type=str, default='/home/syk/workspace/Planner/dataset/nuplan/preprocess_mini')
     parser.add_argument("--list_json", type=str, default='/home/syk/workspace/Planner/dataset/nuplan/preprocess_mini.json')
-    parser.add_argument("--save_path", type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/k_means_32.pt')
+    parser.add_argument("--save_path", type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_mini.pt')
     parser.add_argument("--seed", type=int, default=3407)
 
-    parser.add_argument("--anchor_mode", type=str, default="k32", choices=["k32", "k64", "custom"])
+    parser.add_argument("--anchor_mode", type=str, default="k20", choices=["k32", "k64", "custom"])
     parser.add_argument("--custom_quota_json", type=str, default=None)
 
     args = parser.parse_args()
@@ -371,6 +374,35 @@ def main():
             "lane_change_right": 4,
             "other": 2,
         }
+    elif args.anchor_mode == "k16":
+        quota_dict = {
+            "stationary": 1,
+            "straight": 4,
+            "left_turn": 3,
+            "right_turn": 3,
+            "lane_change_left": 2,
+            "lane_change_right": 2,
+            "other": 1,
+        }
+    elif args.anchor_mode == "k8":
+        quota_dict = {
+            "stationary": 1,
+            "straight": 2,
+            "left_turn": 1,
+            "right_turn": 1,
+            "lane_change_left": 1,
+            "lane_change_right": 1,
+        }
+    elif args.anchor_mode == "k20":
+        quota_dict = {
+            "stationary": 2,
+            "straight": 4,
+            "left_turn": 4,
+            "right_turn": 4,
+            "lane_change_left": 3,
+            "lane_change_right": 3,
+            # "other": 0,
+        }
     elif args.anchor_mode == "k64":
         quota_dict = {
             "stationary": 6,
@@ -380,6 +412,16 @@ def main():
             "lane_change_left": 8,
             "lane_change_right": 8,
             "other": 6,
+        }
+    elif args.anchor_mode == "k128":
+        quota_dict = {
+            "stationary": 12,
+            "straight": 32,
+            "left_turn": 20,
+            "right_turn": 20,
+            "lane_change_left": 16,
+            "lane_change_right": 16,
+            "other": 12,
         }
     else:
         if args.custom_quota_json is None:
@@ -392,6 +434,14 @@ def main():
         list_json=args.list_json,
         max_files=args.max_files,
     )
+    # paths = []
+    # args.data_root = ['preprocess_1','preprocess_2','preprocess_3','preprocess_4']
+    # for p in args.data_root:
+    #     paths+=load_npz_paths(
+    #         data_root='/home/syk/workspace/Planner/dataset/nuplan/' + p,
+    #         list_json='/home/syk/workspace/Planner/dataset/nuplan/' + p + '.json',
+    #         max_files=args.max_files,
+    #     )
     print(f"Found npz files: {len(paths)}")
 
     anchors, bucket_names, bucket_counts, raw_bucket_data = build_maneuver_anchor_bank(

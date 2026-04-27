@@ -1,6 +1,7 @@
 from typing import Any, Callable, Dict, List, Tuple, Optional
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from hdp_nuplan.utils.normalizer import StateNormalizer
 from hdp_nuplan.utils.traj_kinematics import detached_integral
@@ -101,7 +102,7 @@ def build_normalized_ego_future(
     ego_future_vel[..., 2:] = ego_future[..., 2:]
     ego_future_norm = norm(ego_future_vel)
     return ego_future_norm
-
+# from viztracer import VizTracer
 
 def drift_loss_func(
     model: nn.Module,
@@ -109,6 +110,7 @@ def drift_loss_func(
     futures: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     norm: StateNormalizer,
     loss: Dict[str, Any],
+    epoch = 0,
 ):
     """
     Drift-based one-step trajectory generation loss.
@@ -137,18 +139,110 @@ def drift_loss_func(
         **inputs,
         "sampled_trajectories": gt_traj,
         "joint_actor_valid_mask": joint_actor_valid_mask,
+        "epoch":epoch
     }
-
+    # with VizTracer(output_file="my_report.json"):
     _, decoder_output = model(merged_inputs)
+    device = decoder_output["loss"].device
+    def zero():
+        return torch.tensor(0.0, device=device)
+
+    def get_metric(name: str):
+        return decoder_output[name] if name in decoder_output else zero()
 
     pred_ego_norm = decoder_output["prediction"]      # [B, T, 4] during training
     # gt_norm = decoder_output["target"]            # [B, T, 4]
+    # ------------------------------------------------------------
     # core losses from decoder
+    # ------------------------------------------------------------
     loss["ego_planning_loss"] = decoder_output["loss"]
-    loss["ego_planning_rec_loss"] = decoder_output["loss_ego_rec"] 
-    loss["neighbor_prediction_loss"] = decoder_output["loss_nbr_rec"] if 'loss_nbr_rec' in decoder_output else torch.tensor(0., device=decoder_output["loss_ego_rec"].device)
-    loss["ego_planning_drift_loss"] = decoder_output["loss_drift"]
-    loss["ego_planning_consistency_loss"] = decoder_output["loss_consistency"] if 'loss_consistency' in decoder_output else torch.tensor(0., device=decoder_output["loss_ego_rec"].device)
+    loss["ego_planning_rec_loss"] = get_metric("loss_ego_rec")
+    loss["neighbor_prediction_loss"] = get_metric("loss_nbr_rec")
+    loss["ego_planning_drift_loss"] = get_metric("loss_drift")
+    loss["ego_planning_consistency_loss"] = get_metric("loss_consistency")
+    loss["ego_planning_resreg_loss"] = get_metric("loss_res_reg")
+    loss["ego_planning_feas_loss"] = get_metric("loss_feas")
+    loss["ego_planning_cls_loss"] = get_metric("loss_mode_cls")
+
+    # ------------------------------------------------------------
+    # refinement quality supervision / monitoring
+    # ------------------------------------------------------------
+    loss["mode_rec_mean"] = get_metric("mode_rec_mean")
+    loss["pred_rec_mean"] = get_metric("pred_rec_mean")
+    loss["best_mode_rec_mean"] = get_metric("best_mode_rec_mean")
+    loss["best_pred_rec_mean"] = get_metric("best_pred_rec_mean")
+    loss["mean_refine_improve"] = get_metric("mean_refine_improve")
+    loss["best_refine_improve"] = get_metric("best_refine_improve")
+    loss["drift_weight"] = get_metric("drift_weight")
+
+    # ------------------------------------------------------------
+    # mode classification quality
+    # ------------------------------------------------------------
+    loss["mode_top1_acc"] = get_metric("mode_top1_acc")
+    loss["mode_gt_dist_mean"] = get_metric("mode_gt_dist_mean")
+    loss["mode_cls_loss_raw"] = get_metric("mode_cls_loss_raw")
+    loss["candidate_residual_raw"] = get_metric("candidate_residual_raw")
+    loss["candidate_residual_gen_norm"] = get_metric("candidate_residual_gen_norm")
+    loss["candidate_residual_gap"] = get_metric("candidate_residual_gap")
+    loss["candidate_residual_loss_std"] = get_metric("candidate_residual_loss_std")
+    
+
+    if "mode_logits" in decoder_output:
+        mode_logits = decoder_output["mode_logits"]                   # [B, M]
+        mode_prob = F.softmax(mode_logits, dim=1)
+        mode_log_prob = torch.log(mode_prob.clamp_min(1e-8))
+
+        loss["mode_prob_entropy"] = -(mode_prob * mode_log_prob).sum(dim=1).mean()
+        loss["mode_prob_max"] = mode_prob.max(dim=1).values.mean()
+
+        if mode_prob.shape[1] > 1:
+            top2 = mode_prob.topk(k=2, dim=1).values
+            loss["mode_prob_margin"] = (top2[:, 0] - top2[:, 1]).mean()
+        else:
+            loss["mode_prob_margin"] = zero()
+    else:
+        loss["mode_prob_entropy"] = zero()
+        loss["mode_prob_max"] = zero()
+        loss["mode_prob_margin"] = zero()
+
+    # ------------------------------------------------------------
+    # multimodality / diversity monitoring
+    # ------------------------------------------------------------
+    if "prediction_all" in decoder_output:
+        pred_all = decoder_output["prediction_all"]                   # [B, M, T, 4] during training
+        B, M, T, D = pred_all.shape
+        pred_flat = pred_all.reshape(B, M, T * D)
+
+        traj_pair_dist = torch.cdist(pred_flat, pred_flat, p=2)       # [B, M, M]
+        eye = torch.eye(M, device=device, dtype=torch.bool).unsqueeze(0)
+
+        valid_pair_dist = traj_pair_dist.masked_select(~eye)
+        if valid_pair_dist.numel() > 0:
+            loss["mode_traj_pairwise_dist_mean"] = valid_pair_dist.mean()
+            loss["mode_traj_pairwise_dist_min"] = traj_pair_dist.masked_fill(eye, float("inf")).min(dim=-1).values.mean()
+        else:
+            loss["mode_traj_pairwise_dist_mean"] = zero()
+            loss["mode_traj_pairwise_dist_min"] = zero()
+    else:
+        loss["mode_traj_pairwise_dist_mean"] = zero()
+        loss["mode_traj_pairwise_dist_min"] = zero()
+
+    if "mode_feat" in decoder_output:
+        mode_feat = decoder_output["mode_feat"]                        # [B, M, D]
+        mode_feat = F.normalize(mode_feat, dim=-1)
+        feat_sim = torch.matmul(mode_feat, mode_feat.transpose(1, 2)) # [B, M, M]
+        eye = torch.eye(feat_sim.shape[-1], device=device, dtype=torch.bool).unsqueeze(0)
+
+        valid_feat_sim = feat_sim.masked_select(~eye)
+        if valid_feat_sim.numel() > 0:
+            loss["mode_feat_cos_sim_mean"] = valid_feat_sim.mean()
+            loss["mode_feat_cos_sim_max"] = feat_sim.masked_fill(eye, -1.0).max(dim=-1).values.mean()
+        else:
+            loss["mode_feat_cos_sim_mean"] = zero()
+            loss["mode_feat_cos_sim_max"] = zero()
+    else:
+        loss["mode_feat_cos_sim_mean"] = zero()
+        loss["mode_feat_cos_sim_max"] = zero()
 
     # optional hybrid position-space loss for logging / compatibility
     pred_v = norm.inverse(pred_ego_norm)
@@ -160,65 +254,5 @@ def drift_loss_func(
     ).mean()
 
     assert not torch.isnan(loss["ego_planning_loss"]).any(), "loss cannot be nan"
-
-    return loss, decoder_output
-
-def diffusion_rl_loss_func(
-    model: nn.Module,
-    inputs: Dict[str, torch.Tensor],
-    sde,
-    futures: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-    norm: StateNormalizer,
-    loss: Dict[str, Any],
-    model_type: str,
-    supervision_type: str = None,
-    sample_weights: Optional[torch.Tensor] = None,
-    planning_hybrid_loss: float = 0.1,
-    bc_coef: float = 0.0,
-    eps: float = 1e-3,
-):
-    """
-    RL post-training loss: weighted regression on diffusion + hybrid loss.
-
-    sample_weights: [B] non-negative weights, usually exp(beta * normalized_reward)
-    bc_coef: optional extra IL regularization coefficient
-    """
-    loss, decoder_output = diffusion_loss_func(
-        model=model,
-        inputs=inputs,
-        sde=sde,
-        futures=futures,
-        norm=norm,
-        loss=loss,
-        model_type=model_type,
-        supervision_type=supervision_type,
-        eps=eps,
-    )
-
-    dpm_per_sample = loss["ego_planning_loss_per_sample"]           # [B]
-    hybrid_per_sample = loss["ego_planning_hybrid_loss_per_sample"] # [B]
-    total_per_sample = dpm_per_sample + planning_hybrid_loss * hybrid_per_sample
-
-    if sample_weights is None:
-        sample_weights = torch.ones_like(total_per_sample)
-
-    sample_weights = sample_weights.detach()
-    sample_weights = torch.clamp(sample_weights, min=0.0)
-
-    weight_sum = sample_weights.sum().clamp_min(1e-6)
-    weighted_rl_loss = (sample_weights * total_per_sample).sum() / weight_sum
-
-    # optional BC anchor to avoid policy drift
-    il_loss = total_per_sample.mean()
-    final_loss = weighted_rl_loss + bc_coef * il_loss
-
-    loss["sample_weights"] = sample_weights
-    loss["weight_mean"] = sample_weights.mean()
-    loss["weight_max"] = sample_weights.max()
-    loss["weight_min"] = sample_weights.min()
-
-    loss["rl_loss"] = weighted_rl_loss
-    loss["bc_loss"] = il_loss
-    loss["loss"] = final_loss
 
     return loss, decoder_output

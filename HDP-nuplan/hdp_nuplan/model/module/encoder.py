@@ -1,3 +1,4 @@
+from mpmath.libmp.libmpc import negative_rnd
 import torch
 import torch.nn as nn
 from timm.models.layers import Mlp
@@ -64,8 +65,120 @@ class Encoder(nn.Module):
 
         return encoder_outputs
 
-
 class JAEncoder(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+
+        self.hidden_dim = config.hidden_dim
+        self.token_num = config.agent_num + config.static_objects_num + config.lane_num
+        self.neighbor_pred_num = getattr(config, "neighbor_pred_num", 10)
+        self.seg = getattr(config, "is_seg_decoder", False)
+        if self.seg:
+            self.segment_starts = build_segment_starts(
+                future_len=getattr(config, "future_len", 80),
+                action_len=getattr(config, "action_len", 20),
+                action_overlap=getattr(config, "action_overlap", 10),
+            )
+            self.action_num = len(self.segment_starts)   
+        else:
+            self.action_num =  1
+        
+        self.neighbor_encoder = AgentFusionEncoder(
+            config.time_len,
+            drop_path_rate=config.encoder_drop_path_rate,
+            hidden_dim=config.hidden_dim,
+            depth=config.encoder_depth,
+        )
+
+        self.static_encoder = StaticFusionEncoder(
+            config.static_objects_state_dim,
+            drop_path_rate=config.encoder_drop_path_rate,
+            hidden_dim=config.hidden_dim,
+        )
+        self.lane_encoder = LaneFusionEncoder(
+            config.lane_len,
+            drop_path_rate=config.encoder_drop_path_rate,
+            hidden_dim=config.hidden_dim,
+            depth=config.encoder_depth,
+        )
+        self.ego_loc =  None
+        # same as drift encoder / JAEncoder
+        self.pos_emb = nn.Linear(7, config.hidden_dim)
+
+    def _encoding_process(self, encoding, mask, pos, B):
+        token_num = encoding.shape[1]
+
+        pos = pos.view(B * token_num, -1).type(torch.float32)
+        mask = mask.view(-1)
+
+        encoding_pos = self.pos_emb(pos[~mask])
+        encoding_pos_result = torch.zeros(
+            (B * token_num, self.hidden_dim),
+            device=encoding_pos.device,
+        )
+        encoding_pos_result[~mask] = encoding_pos
+
+        encoding = encoding + encoding_pos_result.view(B, token_num, -1)
+        return encoding
+
+    def forward(self, inputs):
+        # -------------------------
+        # inputs (same as drift encoder)
+        # -------------------------
+        neighbors = inputs["neighbor_agents_past"]
+        static = inputs["static_objects"]
+        lanes = inputs["lanes"]
+        lanes_speed_limit = inputs["lanes_speed_limit"]
+        lanes_has_speed_limit = inputs["lanes_has_speed_limit"]
+
+        B = neighbors.shape[0]
+
+        # -------------------------
+        # encode each modality
+        # -------------------------
+        encoding_neighbors, neighbors_mask, neighbor_pos = self.neighbor_encoder(neighbors)
+        encoding_static, static_mask, static_pos = self.static_encoder(static)
+        encoding_lanes, lanes_mask, lane_pos = self.lane_encoder(
+            lanes,
+            lanes_speed_limit,
+            lanes_has_speed_limit,
+        )
+
+        neighbors_encoding = self._encoding_process(
+            encoding_neighbors, neighbors_mask, neighbor_pos, B
+        )
+        static_encoding = self._encoding_process(
+            encoding_static, static_mask, static_pos, B
+        )
+        lanes_encoding = self._encoding_process(
+            encoding_lanes, lanes_mask, lane_pos, B
+        )
+
+        lanes_loc = lanes[:, :, int(self.lane_encoder._lane_len / 2), :2].clone()
+        static_loc = static[:, :, :2].clone()
+        neighbors_loc = neighbors[:, :, -1, :2].clone()
+
+        if self.ego_loc is None:
+            self.ego_loc = torch.tensor([-0.5, 0],device=lanes_loc.device)[None, None, :].repeat(B, self.action_num, 1)
+        pred_neighbor_loc = neighbors[:, :self.neighbor_pred_num, -1, :2].clone()
+        all_loc = torch.cat([neighbors_loc, static_loc, lanes_loc, self.ego_loc, pred_neighbor_loc], dim=-2)
+        token_dist = torch.norm(all_loc[:, None, :, :] - all_loc[:, :, None, :], dim=-1)
+    
+        encoder_outputs = {
+            "encodings": (
+                torch.cat([neighbors_encoding, static_encoding], dim=1),   # [B, N_agent_static, H]
+                lanes_encoding,                                            # [B, N_lane, H]
+            ),
+            "masks": (
+                ~torch.cat([neighbors_mask, static_mask], dim=1),          # valid=True
+                ~lanes_mask,                                               # valid=True
+            ),
+            "token_dist": token_dist,                                      # [B, N_scene, N_scene]
+        }
+
+        return encoder_outputs
+
+class JASegEncoder(nn.Module):
     def __init__(self, config):
         super().__init__()
 

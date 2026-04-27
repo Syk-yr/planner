@@ -1,562 +1,929 @@
+from typing import Dict, Optional
+
 import torch
 import torch.nn.functional as F
 import math
-from typing import List, Tuple, Dict
 
+# =========================================================
+# Vehicle constants
+# =========================================================
 EGO_WIDTH = 2.297
-EGO_FRONT_LEHGTH=4.049
-EGO_REAR_LEHGTH=1.127
-EGO_LEHGTH=5.176
-ego_radius = ((EGO_LEHGTH / 2) ** 2 + (EGO_WIDTH / 2) ** 2) ** 0.5
+EGO_FRONT_LENGTH = 4.049
+EGO_REAR_LENGTH = 1.127
+EGO_LENGTH = 5.176
+COG_TO_REAR = 1.67
 
-def build_segment_starts(future_len: int, action_len: int, action_overlap: int) -> List[int]:
-    assert action_len > 0
-    assert 0 <= action_overlap < action_len
 
-    if future_len <= action_len:
-        return [0]
+# =========================================================
+# PDM weights / thresholds
+# =========================================================
+PDM_WEIGHT = {
+    "progress": 5.0,
+    "ttc": 5.0,
+    "comfortable": 2.0,
+}
 
-    delta = action_len - action_overlap
-    starts = list(range(0, future_len - action_len + 1, delta))
+PDM_THRESHOLD = {
+    "driving_direction_compliance": 2.0,
+    "driving_direction_violation": 6.0,
+    "stopped_speed": 5e-3,
+    "progress_distance": 0.1,
+}
 
-    tail_start = future_len - action_len
-    if starts[-1] != tail_start:
-        starts.append(tail_start)
+# from pdm_comfort_metrics.py
+PDM_COMFORT = {
+    "max_abs_mag_jerk": 8.37,
+    "max_abs_lat_accel": 4.89,
+    "max_lon_accel": 2.40,
+    "min_lon_accel": -4.05,
+    "max_abs_yaw_accel": 1.93,
+    "max_abs_lon_jerk": 4.13,
+    "max_abs_yaw_rate": 0.95,
+}
 
+# tensor-only approximation config
+PDM_TENSOR_CFG = {
+    "dt": 0.1,
+    "collision_inflation": 0.2,
+    "collision_margin": 0.5,
+    "route_near_threshold": 2.5,
+    "drivable_center_threshold": 4.5,
+    "ttc_future_idcs": (0, 3, 6, 9),
+    "predicted_neighbor_num": 10,
+}
+
+
+# =========================================================
+# Basic utils
+# =========================================================
+def _normalize(v: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    return v / v.norm(dim=-1, keepdim=True).clamp_min(eps)
+
+
+def _angle_diff(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    d = a - b
+    return torch.atan2(torch.sin(d), torch.cos(d))
+
+
+def _cross_2d(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+def _safe_last_frame(x: torch.Tensor) -> torch.Tensor:
+    return x[:, :, -1] if x.ndim == 4 else x
+
+
+def _valid_mask(x: torch.Tensor, dims: int = 4) -> torch.Tensor:
+    return torch.any(x[..., :dims] != 0, dim=-1)
+
+
+# =========================================================
+# Route / lane reference
+# =========================================================
+def _flatten_polyline(poly: torch.Tensor):
+    """
+    poly: [P, V, D] or similar
+    returns:
+        pts: [M, 2]
+        h:   [M, 2]
+        s:   [M]
+    """
+    valid = torch.any(poly[..., :2] != 0, dim=-1)
+    pts = poly[..., :2][valid]
+
+    if pts.shape[0] < 2:
+        return None, None, None
+
+    keep = torch.ones(pts.shape[0], dtype=torch.bool, device=pts.device)
+    keep[1:] = (pts[1:] - pts[:-1]).norm(dim=-1) > 1e-3
+    pts = pts[keep]
+
+    if pts.shape[0] < 2:
+        return None, None, None
+
+    h = None
+    if poly.shape[-1] >= 4:
+        h_raw = poly[..., 2:4][valid][keep]
+        if (h_raw.norm(dim=-1) > 1e-3).float().mean() > 0.5:
+            h = _normalize(h_raw)
+
+    if h is None:
+        tangent = torch.zeros_like(pts)
+        tangent[:-1] = pts[1:] - pts[:-1]
+        tangent[-1] = tangent[-2]
+        bad = tangent.norm(dim=-1) < 1e-6
+        if bad.any():
+            tangent[bad] = torch.tensor([1.0, 0.0], device=pts.device, dtype=pts.dtype)
+        h = _normalize(tangent)
+
+    seg = pts[1:] - pts[:-1]
+    s = torch.zeros(pts.shape[0], device=pts.device, dtype=pts.dtype)
+    s[1:] = torch.cumsum(seg.norm(dim=-1), dim=0)
+
+    return pts, h, s
+
+
+def _ordered_route_match(pred_world: torch.Tensor, route_lanes: torch.Tensor):
+    """
+    pred_world: [B, K, T, 4]  (x, y, cos, sin)
+    route_lanes: [B, P, V, D]
+    """
+    B, K, T, _ = pred_world.shape
+    device, dtype = pred_world.device, pred_world.dtype
+
+    pred_xy = pred_world[..., :2]
+    pred_h = _normalize(pred_world[..., 2:4])
+
+    route_mean = torch.full((B, K), 1e3, device=device, dtype=dtype)
+    route_final = torch.full((B, K), 1e3, device=device, dtype=dtype)
+    route_heading = torch.full((B, K), 1e3, device=device, dtype=dtype)
+    route_progress = torch.zeros((B, K), device=device, dtype=dtype)
+
+    matched_route_h = torch.zeros((B, K, T, 2), device=device, dtype=dtype)
+    matched_route_d = torch.full((B, K, T), 1e3, device=device, dtype=dtype)
+
+    for b in range(B):
+        pts_b, h_b, s_b = _flatten_polyline(route_lanes[b])
+        if pts_b is None:
+            continue
+
+        dist_all = torch.cdist(pred_xy[b].reshape(K * T, 2), pts_b).view(K, T, -1)
+        time_idx = torch.arange(T, device=device)
+
+        for k in range(K):
+            prev = 0
+            M = pts_b.shape[0]
+            matched = torch.empty(T, dtype=torch.long, device=device)
+
+            for t in range(T):
+                idx = M - 1 if prev >= M - 1 else prev + int(torch.argmin(dist_all[k, t, prev:]).item())
+                matched[t] = idx
+                prev = idx
+
+            d = dist_all[k, time_idx, matched]
+            route_vec = h_b[matched]
+
+            route_mean[b, k] = d.mean()
+            route_final[b, k] = d[-1]
+            route_heading[b, k] = (1.0 - (pred_h[b, k] * route_vec).sum(dim=-1).clamp(-1.0, 1.0)).mean()
+            route_progress[b, k] = (s_b[matched[-1]] - s_b[matched[0]]).clamp_min(0.0)
+
+            matched_route_h[b, k] = route_vec
+            matched_route_d[b, k] = d
+
+    return {
+        "route_mean": route_mean,
+        "route_final": route_final,
+        "route_heading": route_heading,
+        "route_progress": route_progress,
+        "matched_route_h": matched_route_h,
+        "matched_route_dist": matched_route_d,
+    }
+
+
+def _all_lane_distance(pred_xy: torch.Tensor, lanes: torch.Tensor) -> torch.Tensor:
+    """
+    pred_xy: [B, K, T, 2]
+    lanes:   [B, L, P, D]
+    """
+    B, K, T, _ = pred_xy.shape
+    out = torch.full((B, K, T), 1e3, device=pred_xy.device, dtype=pred_xy.dtype)
+
+    for b in range(B):
+        valid = torch.any(lanes[b][..., :2] != 0, dim=-1)
+        pts = lanes[b][..., :2][valid]
+        if pts.numel() == 0:
+            continue
+        out[b] = torch.cdist(pred_xy[b].reshape(K * T, 2), pts).min(dim=-1).values.view(K, T)
+
+    return out
+
+
+# =========================================================
+# Rectangle geometry
+# =========================================================
+def _build_ego_rect(pred_world: torch.Tensor, inflation: float = 0.2) -> torch.Tensor:
+    """
+    pred_world: [B, K, T, 4]
+    returns:    [B, K, T, 6] = x, y, cos, sin, l, w
+    """
+    B, K, T, _ = pred_world.shape
+    out = pred_world.clone()
+    h = _normalize(out[..., 2:4])
+    out[..., 2:4] = h
+
+    out[..., 0] = out[..., 0] + h[..., 0] * COG_TO_REAR
+    out[..., 1] = out[..., 1] + h[..., 1] * COG_TO_REAR
+
+    lw = torch.tensor(
+        [EGO_LENGTH, EGO_WIDTH],
+        device=pred_world.device,
+        dtype=pred_world.dtype,
+    ).view(1, 1, 1, 2)
+
+    return torch.cat([out, lw.expand(B, K, T, 2) + inflation], dim=-1)
+
+
+def _center_rect_to_points(rect: torch.Tensor) -> torch.Tensor:
+    """
+    rect: [N, 6] = (x, y, cos_h, sin_h, l, w)
+    return: [N, 4, 2]
+    """
+    xy, cos_h, sin_h, lw = rect[:, :2], rect[:, 2], rect[:, 3], rect[:, 4:]
+    rot = torch.stack([cos_h, -sin_h, sin_h, cos_h], dim=1).reshape(-1, 2, 2)
+    corners = rect.new_tensor([[1.0, 1.0], [-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]) / 2.0
+    lw_corner = torch.einsum("bj,ij->bij", lw, corners)
+    lw_corner = torch.einsum("bij,bkj->bik", lw_corner, rot)
+    return xy[:, None, :] + lw_corner
+
+
+def _batch_signed_distance_rect(rect1: torch.Tensor, rect2: torch.Tensor) -> torch.Tensor:
+    """
+    rect1: [N, 4, 2]
+    rect2: [N, 4, 2]
+    return: [N]
+    """
+    norm_vec = torch.stack(
+        [
+            rect1[:, 0] - rect1[:, 1],
+            rect1[:, 1] - rect1[:, 2],
+            rect2[:, 0] - rect2[:, 1],
+            rect2[:, 1] - rect2[:, 2],
+        ],
+        dim=1,
+    )
+    norm_vec = norm_vec / norm_vec.norm(dim=2, keepdim=True).clamp_min(1e-6)
+
+    proj1 = torch.einsum("bij,bkj->bik", norm_vec, rect1)
+    proj2 = torch.einsum("bij,bkj->bik", norm_vec, rect2)
+
+    proj1_min, proj1_max = proj1.min(dim=2).values, proj1.max(dim=2).values
+    proj2_min, proj2_max = proj2.min(dim=2).values, proj2.max(dim=2).values
+
+    overlap = torch.cat([proj1_min - proj2_max, proj2_min - proj1_max], dim=1)
+    pos_dist = torch.where(overlap < 0, rect1.new_tensor(1e5), overlap)
+
+    return torch.where(
+        (overlap < 0).all(dim=1),
+        overlap.max(dim=1).values,
+        pos_dist.min(dim=1).values,
+    )
+
+
+def _pairwise_signed_distance(
+    ego_rect: torch.Tensor,    # [B, K, T, 6]
+    obj_rect: torch.Tensor,    # [B, O, T, 6]
+    obj_valid: torch.Tensor,   # [B, O]
+):
+    B, K, T, _ = ego_rect.shape
+    _, O, T2, _ = obj_rect.shape
+    assert T == T2
+
+    ego_expand = ego_rect[:, :, None, :, :].expand(B, K, O, T, 6)
+    obj_expand = obj_rect[:, None, :, :, :].expand(B, K, O, T, 6)
+    valid = obj_valid[:, None, :, None].expand(B, K, O, T)
+
+    dist = ego_rect.new_full((B, K, O, T), 1e3)
+    if valid.any():
+        ego_valid_rect = ego_expand[valid].reshape(-1, 6)
+        obj_valid_rect = obj_expand[valid].reshape(-1, 6)
+        dist[valid] = _batch_signed_distance_rect(
+            _center_rect_to_points(ego_valid_rect),
+            _center_rect_to_points(obj_valid_rect),
+        )
+
+    return dist
+
+
+# =========================================================
+# Dynamic / static object extraction
+# =========================================================
+def _extract_dynamic_agents(inputs: Dict[str, torch.Tensor], T: int, dt: float, max_neighbors: int):
+    """
+    neighbor_agents_past last frame format is assumed compatible with your current code:
+    [x, y, cos, sin, vx, vy, width, length, ...]
+    """
+    neighbors = _safe_last_frame(inputs["neighbor_agents_past"])[:, :max_neighbors]
+    if neighbors.numel() == 0:
+        return None
+
+    B, N, _ = neighbors.shape
+    valid = _valid_mask(neighbors)
+
+    xy = neighbors[..., :2]
+    cs = _normalize(neighbors[..., 2:4])
+    vel = neighbors[..., 4:6]
+    lw = neighbors[..., [7, 6]].clamp_min(0.1)
+
+    t = torch.arange(1, T + 1, device=neighbors.device, dtype=neighbors.dtype) * dt
+    fut_xy = xy[:, :, None, :] + vel[:, :, None, :] * t[None, None, :, None]
+    fut_cs = cs[:, :, None, :].expand(B, N, T, 2)
+    fut_lw = lw[:, :, None, :].expand(B, N, T, 2)
+
+    return {
+        "rect": torch.cat([fut_xy, fut_cs, fut_lw], dim=-1),
+        "valid": valid,
+        "is_static": vel.norm(dim=-1) < PDM_THRESHOLD["stopped_speed"],
+    }
+
+
+def _extract_static_objects(inputs: Dict[str, torch.Tensor], T: int):
+    """
+    static_objects is assumed to follow a similar compact box format:
+    [x, y, cos, sin, ..., width, length]
+    """
+    if "static_objects" not in inputs:
+        return None
+
+    objs = inputs["static_objects"]
+    if objs.numel() == 0 or objs.ndim != 3 or objs.shape[-1] < 8:
+        return None
+
+    B, S, _ = objs.shape
+    valid = _valid_mask(objs)
+
+    xy = objs[..., :2]
+    cs = _normalize(objs[..., 2:4])
+    lw = objs[..., [7, 6]].clamp_min(0.1)
+
+    rect = torch.cat([xy, cs, lw], dim=-1)[:, :, None, :].expand(B, S, T, 6).contiguous()
+
+    return {
+        "rect": rect,
+        "valid": valid,
+        "is_static": torch.ones(B, S, dtype=torch.bool, device=objs.device),
+    }
+
+
+# =========================================================
+# PDM-style multiplicative metrics
+# =========================================================
+def _ego_speed(pred_world: torch.Tensor, dt: float) -> torch.Tensor:
+    dxy = pred_world[:, :, 1:, :2] - pred_world[:, :, :-1, :2]
+    speed = dxy.norm(dim=-1) / dt
+    return torch.cat([speed[..., :1], speed], dim=-1) if speed.shape[-1] > 0 else pred_world.new_zeros(pred_world.shape[:3])
+
+
+def _drivable_and_direction_scores(
+    pred_world: torch.Tensor,
+    inputs: Dict[str, torch.Tensor],
+    route_pack: Dict,
+    cfg: Dict,
+):
+    """
+    Tensor approximation of:
+      - drivable area compliance
+      - driving direction compliance
+    """
+    B, K, T, _ = pred_world.shape
+    pred_xy = pred_world[..., :2]
+    pred_h = _normalize(pred_world[..., 2:4])
+
+    lane_dist = _all_lane_distance(pred_xy, inputs["lanes"])
+    drivable = (lane_dist.max(dim=-1).values <= cfg["drivable_center_threshold"]).to(pred_world.dtype)
+
+    route_dist = route_pack["matched_route_dist"]
+    route_h = route_pack["matched_route_h"]
+    dot = (pred_h * route_h).sum(dim=-1)
+
+    oncoming_mask = (route_dist <= cfg["route_near_threshold"]) & (dot < 0.0)
+
+    step = torch.zeros((B, K, T), device=pred_world.device, dtype=pred_world.dtype)
+    if T > 1:
+        step[..., 1:] = (pred_xy[..., 1:, :] - pred_xy[..., :-1, :]).norm(dim=-1)
+    step = step * oncoming_mask.to(step.dtype)
+
+    direction = pred_world.new_ones(B, K)
+
+    for b in range(B):
+        for k in range(K):
+            mask = oncoming_mask[b, k]
+            prog = step[b, k]
+            if not mask.any():
+                continue
+
+            changes = torch.where(mask[1:] != mask[:-1])[0] + 1
+            max_sum = 0.0
+            start = 0
+
+            for end in list(changes.cpu().numpy()) + [T]:
+                if bool(mask[start]):
+                    max_sum = max(max_sum, float(prog[start:end].sum().item()))
+                start = int(end)
+
+            if max_sum < PDM_THRESHOLD["driving_direction_compliance"]:
+                direction[b, k] = 1.0
+            elif max_sum < PDM_THRESHOLD["driving_direction_violation"]:
+                direction[b, k] = 0.5
+            else:
+                direction[b, k] = 0.0
+
+    area_bad = ((drivable < 1.0)[:, :, None].expand(B, K, T)) | oncoming_mask
+    return drivable, direction, area_bad, lane_dist
+
+
+def _collision_and_ttc_scores(
+    pred_world: torch.Tensor,
+    inputs: Dict[str, torch.Tensor],
+    area_bad: torch.Tensor,
+    cfg: Dict,
+):
+    """
+    Tensor approximation of:
+      - no-at-fault collision
+      - TTC
+    """
+    B, K, T, _ = pred_world.shape
+
+    ego_rect = _build_ego_rect(pred_world, inflation=cfg["collision_inflation"])
+    ego_h = _normalize(pred_world[..., 2:4])
+    ego_center = ego_rect[..., :2]
+    ego_speed = _ego_speed(pred_world, cfg["dt"])
+
+    groups = []
+    dyn = _extract_dynamic_agents(inputs, T, cfg["dt"], cfg["predicted_neighbor_num"])
+    sta = _extract_static_objects(inputs, T)
+    if dyn is not None:
+        groups.append(dyn)
+    if sta is not None:
+        groups.append(sta)
+
+    no_collision = pred_world.new_ones(B, K)
+    collision_time = pred_world.new_full((B, K), float("inf"))
+    ttc_score = pred_world.new_ones(B, K)
+    ttc_time = pred_world.new_full((B, K), float("inf"))
+
+    if not groups:
+        return no_collision, collision_time, ttc_score, ttc_time
+
+    future_idcs = [i for i in cfg["ttc_future_idcs"] if i < T]
+
+    for group in groups:
+        dist = _pairwise_signed_distance(ego_rect, group["rect"], group["valid"])
+        coll = dist < 0.0
+
+        rel = group["rect"][:, None, :, :, :2] - ego_center[:, :, None, :, :]
+        rel_long = (rel * ego_h[:, :, None, :, :]).sum(dim=-1)
+        rel_lat = _cross_2d(rel, ego_h[:, :, None, :, :]).abs()
+
+        front = rel_long > 0.25 * EGO_LENGTH
+        lateral = (~front) & (rel_lat > 0.5 * EGO_WIDTH)
+        stopped_obj = group["is_static"][:, None, :, None].expand_as(coll)
+
+        fault_collision = coll & (front | stopped_obj | (area_bad[:, :, None, :] & lateral))
+
+        dynamic_any = (fault_collision & (~stopped_obj)).any(dim=3).any(dim=2)
+        static_any = (fault_collision & stopped_obj).any(dim=3).any(dim=2)
+
+        no_collision = torch.where(dynamic_any, torch.zeros_like(no_collision), no_collision)
+        no_collision = torch.where(
+            (~dynamic_any) & static_any,
+            torch.minimum(no_collision, no_collision.new_full(no_collision.shape, 0.5)),
+            no_collision,
+        )
+
+        any_fault_t = fault_collision.any(dim=2)
+        time_grid = torch.arange(T, device=pred_world.device)[None, None, :].expand(B, K, T)
+        first_t = torch.where(any_fault_t, time_grid, time_grid.new_full(time_grid.shape, T)).min(dim=-1).values
+        collision_time = torch.minimum(collision_time, first_t.float())
+
+        ttc_fault = torch.zeros((B, K), dtype=torch.bool, device=pred_world.device)
+        ttc_first = torch.full((B, K), T, dtype=torch.long, device=pred_world.device)
+
+        for t in range(T):
+            for dt_idx in future_idcs:
+                t2 = min(t + dt_idx, T - 1)
+
+                coll_t = coll[:, :, :, t2]
+                rel_long_t = rel_long[:, :, :, t]
+                ahead = rel_long_t > 0.0
+                not_behind = rel_long_t > -EGO_REAR_LENGTH
+
+                gate = ahead | (area_bad[:, :, t][:, :, None] & not_behind)
+                bad = coll_t & gate & (ego_speed[:, :, t][:, :, None] > PDM_THRESHOLD["stopped_speed"])
+
+                hit = bad.any(dim=2)
+                update = hit & (~ttc_fault)
+
+                ttc_fault |= hit
+                ttc_first = torch.where(update, torch.full_like(ttc_first, t), ttc_first)
+
+        ttc_score = torch.where(ttc_fault, torch.zeros_like(ttc_score), ttc_score)
+        ttc_time = torch.minimum(ttc_time, ttc_first.float())
+
+    return no_collision, collision_time, ttc_score, ttc_time
+
+
+# =========================================================
+# PDM-style weighted metrics
+# =========================================================
+def _progress_metric(route_pack: Dict):
+    return route_pack["route_progress"].clamp_min(0.0)
+
+
+def _comfort_metric(pred_world: torch.Tensor, dt: float):
+    """
+    Tensor approximation of PDM comfort metric using the same thresholds.
+    """
+    B, K, T, _ = pred_world.shape
+
+    if T < 4:
+        comfortable = torch.ones((B, K), device=pred_world.device, dtype=pred_world.dtype)
+        return comfortable, {}
+
+    xy = pred_world[..., :2]
+    h = _normalize(pred_world[..., 2:4])
+    yaw = torch.atan2(h[..., 1], h[..., 0])
+
+    vel = torch.zeros((B, K, T, 2), device=pred_world.device, dtype=pred_world.dtype)
+    vel[..., 1:, :] = (xy[..., 1:, :] - xy[..., :-1, :]) / dt
+    vel[..., 0, :] = vel[..., 1, :]
+
+    acc = torch.zeros_like(vel)
+    acc[..., 1:, :] = (vel[..., 1:, :] - vel[..., :-1, :]) / dt
+    acc[..., 0, :] = acc[..., 1, :]
+
+    jerk = torch.zeros_like(acc)
+    jerk[..., 1:, :] = (acc[..., 1:, :] - acc[..., :-1, :]) / dt
+    jerk[..., 0, :] = jerk[..., 1, :]
+
+    h_x, h_y = h[..., 0], h[..., 1]
+    acc_lon = acc[..., 0] * h_x + acc[..., 1] * h_y
+    acc_lat = -acc[..., 0] * h_y + acc[..., 1] * h_x
+    jerk_mag = jerk.norm(dim=-1)
+    jerk_lon = jerk[..., 0] * h_x + jerk[..., 1] * h_y
+
+    yaw_rate = torch.zeros((B, K, T), device=pred_world.device, dtype=pred_world.dtype)
+    yaw_rate[..., 1:] = _angle_diff(yaw[..., 1:], yaw[..., :-1]) / dt
+    yaw_rate[..., 0] = yaw_rate[..., 1]
+
+    yaw_acc = torch.zeros_like(yaw_rate)
+    yaw_acc[..., 1:] = (yaw_rate[..., 1:] - yaw_rate[..., :-1]) / dt
+    yaw_acc[..., 0] = yaw_acc[..., 1]
+
+    ok = (
+        (acc_lon > PDM_COMFORT["min_lon_accel"])
+        & (acc_lon < PDM_COMFORT["max_lon_accel"])
+        & (acc_lat.abs() < PDM_COMFORT["max_abs_lat_accel"])
+        & (jerk_mag.abs() < PDM_COMFORT["max_abs_mag_jerk"])
+        & (jerk_lon.abs() < PDM_COMFORT["max_abs_lon_jerk"])
+        & (yaw_acc.abs() < PDM_COMFORT["max_abs_yaw_accel"])
+        & (yaw_rate.abs() < PDM_COMFORT["max_abs_yaw_rate"])
+    )
+
+    aux = {
+        "max_abs_lon_acc": acc_lon.abs().max(dim=-1).values,
+        "max_abs_lat_acc": acc_lat.abs().max(dim=-1).values,
+        "max_abs_jerk": jerk_mag.abs().max(dim=-1).values,
+        "max_abs_lon_jerk": jerk_lon.abs().max(dim=-1).values,
+        "max_abs_yaw_acc": yaw_acc.abs().max(dim=-1).values,
+        "max_abs_yaw_rate": yaw_rate.abs().max(dim=-1).values,
+    }
+    return ok.all(dim=-1).to(pred_world.dtype), aux
+
+
+# =========================================================
+# Final tensorized PDM scorer
+# =========================================================
+def rerank_candidates_pdm(
+    pred_world_all: torch.Tensor,   # [B, K, T, 4]
+    inputs: Dict[str, torch.Tensor],
+    return_pdm_score: bool = False,
+):
+    """
+    Returns:
+        planner_cost: [B, K], lower is better
+        aux: dict
+    """
+    cfg = PDM_TENSOR_CFG
+
+    route_pack = _ordered_route_match(pred_world_all, inputs["route_lanes"])
+    drivable, direction, area_bad, lane_dist = _drivable_and_direction_scores(
+        pred_world_all, inputs, route_pack, cfg
+    )
+    no_collision, collision_time, ttc_score, ttc_time = _collision_and_ttc_scores(
+        pred_world_all, inputs, area_bad, cfg
+    )
+    progress_raw = _progress_metric(route_pack)
+    comfortable, comfort_aux = _comfort_metric(pred_world_all, cfg["dt"])
+
+    # multiplicative metrics
+    multi = torch.stack(
+        [no_collision, direction, drivable],
+        dim=0,
+    )
+    multi_prod = multi.prod(dim=0)
+
+    # progress normalization exactly in PDM style
+    raw_progress = progress_raw * multi_prod
+    max_raw = raw_progress.max(dim=1, keepdim=True).values
+
+    progress_norm = torch.where(
+        max_raw > PDM_THRESHOLD["progress_distance"],
+        raw_progress / max_raw.clamp_min(1e-6),
+        torch.ones_like(raw_progress),
+    )
+    progress_norm = torch.where(
+        (max_raw <= PDM_THRESHOLD["progress_distance"]) & (multi_prod == 0.0),
+        torch.zeros_like(progress_norm),
+        progress_norm,
+    )
+
+    # weighted metrics
+    weighted = (
+        PDM_WEIGHT["progress"] * progress_norm
+        + PDM_WEIGHT["ttc"] * ttc_score
+        + PDM_WEIGHT["comfortable"] * comfortable
+    ) / float(sum(PDM_WEIGHT.values()))
+
+    pdm_score = multi_prod * weighted
+    planner_cost = 1.0 - pdm_score
+
+    aux = {
+        "pdm_score": pdm_score,
+        "planner_cost": planner_cost,
+        "no_at_fault_collision": no_collision,
+        "driving_direction_compliance": direction,
+        "drivable_area_compliance": drivable,
+        "progress_raw": progress_raw,
+        "progress_normalized": progress_norm,
+        "ttc": ttc_score,
+        "comfortable": comfortable,
+        "route_mean": route_pack["route_mean"],
+        "route_final": route_pack["route_final"],
+        "route_heading": route_pack["route_heading"],
+        "lane_dist_max": lane_dist.max(dim=-1).values,
+        "collision_time_idx": collision_time,
+        "ttc_time_idx": ttc_time,
+        **comfort_aux,
+    }
+
+    if return_pdm_score:
+        return pdm_score, aux
+    return planner_cost, aux
+
+
+def select_best_trajectory_pdm(
+    pred_world_all: torch.Tensor,
+    inputs: Dict[str, torch.Tensor],
+    active_logits: Optional[torch.Tensor] = None,
+    cls_weight: float = 0.0,
+):
+    planner_cost, aux = rerank_candidates_pdm(
+        pred_world_all,
+        inputs,
+        return_pdm_score=False,
+    )
+
+    total_cost = planner_cost
+    if active_logits is not None and cls_weight > 0.0:
+        cls_cost = -F.log_softmax(active_logits, dim=1)
+        total_cost = total_cost + cls_weight * cls_cost
+        aux["cls_cost"] = cls_cost
+
+    best_idx = total_cost.argmin(dim=1)
+    batch_idx = torch.arange(pred_world_all.shape[0], device=pred_world_all.device)
+    best_traj = pred_world_all[batch_idx, best_idx]
+
+    aux["best_idx"] = best_idx
+    aux["total_cost"] = total_cost
+    return best_traj, best_idx, aux
+
+def masked_mean(x: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    w = valid_mask.to(x.dtype).unsqueeze(-1)
+    denom = w.sum(dim=1).clamp_min(1.0)
+    return (x * w).sum(dim=1) / denom
+
+def build_scene_context(
+        encoder_ctx,
+        route_ctx: torch.Tensor,
+    ) -> torch.Tensor:
+    """
+    return: [B, D]
+    """
+    if "encodings" in encoder_ctx:
+        agent_tokens, lane_tokens = encoder_ctx["encodings"]
+        agent_mask, lane_mask = encoder_ctx["masks"]   # valid=True
+
+        agent_ctx = masked_mean(agent_tokens, agent_mask)
+        lane_ctx = masked_mean(lane_tokens, lane_mask)
+
+        return agent_ctx + 0.5 * lane_ctx + route_ctx
+
+    # plain Encoder path
+    scene_ctx = encoder_ctx["encoding"].mean(dim=1)
+    return scene_ctx + route_ctx
+
+def extract_common_inputs(encoder_outputs, inputs):
+    """
+    Unified protocol:
+    encoder_ctx can be:
+        - JAEncoder dict: {"encodings", "masks", "token_dist"}
+        - Encoder dict:  {"encoding"}
+    """
+    if "encodings" in encoder_outputs or "encoding" in encoder_outputs:
+        encoder_ctx = encoder_outputs
+    else:
+        raise KeyError(
+            f"Unsupported encoder_outputs keys: {list(encoder_outputs.keys())}"
+        )
+
+    route_lanes = inputs["route_lanes"]                 # [B, P, V, D]
+    ego_v = inputs["ego_current_state"][:, 4:6]         # [B, 2]
+    cfg_flags = inputs.get("cfg_flags", None)           # [B] or None
+    return encoder_ctx, route_lanes, ego_v, cfg_flags
+
+def repeat_encoder_ctx(encoder_ctx, repeat_n: int):
+    """
+    repeat encoder context on batch dimension.
+    Works for:
+    - tensor
+    - {"encoding": tensor}
+    - {"encodings": (tensor, tensor), "masks": (...), "token_dist": tensor}
+    """
+    if torch.is_tensor(encoder_ctx):
+        return encoder_ctx.repeat_interleave(repeat_n, dim=0)
+
+    out = {}
+    for k, v in encoder_ctx.items():
+        if torch.is_tensor(v):
+            out[k] = v.repeat_interleave(repeat_n, dim=0)
+        elif isinstance(v, tuple):
+            out[k] = tuple(
+                t.repeat_interleave(repeat_n, dim=0) if torch.is_tensor(t) else t
+                for t in v
+            )
+        else:
+            out[k] = v
+    return out
+
+
+def repeat_condition(x: torch.Tensor, repeat_n: int) -> torch.Tensor:
+    return x.repeat_interleave(repeat_n, dim=0)
+    
+def batched_gather_traj_bank(
+    traj_bank: torch.Tensor,
+    idx: torch.Tensor,
+) -> torch.Tensor:
+    B, M, T, D = traj_bank.shape
+    K = idx.shape[1] # [B, K]
+
+    batch_idx = torch.arange(B, device=traj_bank.device)[:, None].expand(B, K)
+    gathered = traj_bank[batch_idx, idx]  # [B, K, T, D]
+    return gathered
+
+import torch
+from typing import List, Tuple
+
+def build_segment_starts(
+    future_len: int,
+    action_len: int,
+    action_overlap: int,
+) -> List[int]:
+    """
+    生成重叠式轨迹段的起始索引列表。
+    
+    参数
+    ----------
+    future_len : int
+        完整轨迹的总步数（例如 T）。
+    action_len : int
+        每个 segment 的长度（步数）。
+    action_overlap : int
+        相邻 segment 之间的重叠步数。
+        
+    返回
+    -------
+    List[int]
+        每个段的起始索引，长度即为 segments 数量 P。
+    """
+    step = action_len - action_overlap
+    if step <= 0:
+        raise ValueError("action_overlap must be less than action_len")
+    
+    starts = list(range(0, future_len - action_overlap, step))
+    # 确保最后一个段能覆盖到轨迹末尾
+    if starts[-1] + action_len < future_len:
+        # 如果最后一个起始索引不够覆盖，则添加一个以末尾对齐的段
+        starts.append(future_len - action_len)
+    # 修剪超过范围的可能重复或超出索引
+    starts = [s for s in starts if s + action_len <= future_len]
     return starts
 
 
-def segmentize_trajectory(traj: torch.Tensor, action_len: int, action_overlap: int) -> Tuple[torch.Tensor, List[int]]:
-    """
-    traj: [B, T, D]
-    return:
-        segments: [B, P, L, D]
-        starts:   List[int]
-    """
-    B, T, D = traj.shape
-    starts = build_segment_starts(T, action_len, action_overlap)
-    segments = [traj[:, s:s + action_len, :].unsqueeze(1) for s in starts]
-    segments = torch.cat(segments, dim=1)
-    return segments, starts
-
-
-def assemble_segments(segments: torch.Tensor, future_len: int, starts: List[int]) -> torch.Tensor:
-    """
-    segments: [B, P, L, D]
-    return:
-        full_traj: [B, T, D]
-    """
-    B, P, L, D = segments.shape
-    device = segments.device
-    dtype = segments.dtype
-
-    full = torch.zeros(B, future_len, D, device=device, dtype=dtype)
-    cnt = torch.zeros(B, future_len, 1, device=device, dtype=dtype)
-
-    for i, s in enumerate(starts):
-        full[:, s:s + L, :] += segments[:, i, :, :]
-        cnt[:, s:s + L, :] += 1.0
-
-    full = full / cnt.clamp_min(1.0)
-    return full
-
-
-def segment_consistency_loss(pred_segments: torch.Tensor, starts: List[int]) -> torch.Tensor:
-    """
-    pred_segments: [B, P, L, D]
-    对相邻 segment 的 overlap 区域做一致性约束
-    """
-    B, P, L, D = pred_segments.shape
-    losses = []
-
-    for i in range(P - 1):
-        s0 = starts[i]
-        s1 = starts[i + 1]
-        overlap = s0 + L - s1
-        if overlap > 0:
-            left = pred_segments[:, i, -overlap:, :]
-            right = pred_segments[:, i + 1, :overlap, :]
-            losses.append(F.mse_loss(left, right, reduction="mean"))
-
-    if len(losses) == 0:
-        return pred_segments.new_tensor(0.0)
-
-    return torch.stack(losses).mean()
-
-
-def segmentize_actor_trajectory(
-    traj: torch.Tensor,   # [B, A, T, D]
+def segmentize_trajectory(
+    traj: torch.Tensor,
     action_len: int,
     action_overlap: int,
 ) -> Tuple[torch.Tensor, List[int]]:
-    B, A, T, D = traj.shape
+    """
+    将完整的轨迹切分成多个重叠段。
+    
+    参数
+    ----------
+    traj : torch.Tensor
+        形状为 [B, T, D] 或 [B, M, T, D] 的轨迹张量。
+        输入必须至少有 3 维（若为 4 维，则第二维视为 batch 大小的扩展）。
+    action_len : int
+        每个段的长度（步数）。
+    action_overlap : int
+        相邻段之间的重叠步数。
+        
+    返回
+    -------
+    segments : torch.Tensor
+        形状为 [B, P, action_len, D] 或 [B, M, P, action_len, D] 的段张量。
+    starts : List[int]
+        每个段的起始索引，长度为 P。
+    """
+    # 处理可能的 4 维输入（如 [B, M, T, D]）
+    if traj.dim() == 3:
+        B, T, D = traj.shape
+        is_4d = False
+    elif traj.dim() == 4:
+        B, M, T, D = traj.shape
+        is_4d = True
+        # 将 M 折叠到 B 维度以便统一处理
+        traj = traj.reshape(B * M, T, D)
+    else:
+        raise ValueError(f"Expected traj to have 3 or 4 dimensions, got {traj.dim()}")
+
     starts = build_segment_starts(T, action_len, action_overlap)
-    segs = [traj[:, :, s:s + action_len, :].unsqueeze(2) for s in starts]   # [B,A,1,L,D]
-    segs = torch.cat(segs, dim=2)  # [B,A,P,L,D]
-    return segs, starts
+    P = len(starts)
 
-def assemble_actor_segments(
-    segments: torch.Tensor,   # [B, A, P, L, D]
-    future_len: int,
-    starts: List[int],
-) -> torch.Tensor:
-    B, A, P, L, D = segments.shape
-    full = torch.zeros(B, A, future_len, D, device=segments.device, dtype=segments.dtype)
-    cnt = torch.zeros(B, A, future_len, 1, device=segments.device, dtype=segments.dtype)
+    segments = []
+    for s in starts:
+        segments.append(traj[:, s:s + action_len])
+    segments = torch.stack(segments, dim=1)  # [B', P, L, D]
 
-    for i, s in enumerate(starts):
-        full[:, :, s:s + L, :] += segments[:, :, i, :, :]
-        cnt[:, :, s:s + L, :] += 1.0
+    if is_4d:
+        # 恢复 M 维度
+        segments = segments.reshape(B, M, P, action_len, D)
 
-    return full / cnt.clamp_min(1.0)
-
-def actor_segment_consistency_loss(
-    pred_segments: torch.Tensor,   # [B, A, P, L, D]
-    starts: List[int],
-    actor_valid_mask: torch.Tensor = None,   # [B, A], optional
-) -> torch.Tensor:
-    B, A, P, L, D = pred_segments.shape
-    losses = []
-
-    for i in range(P - 1):
-        s0 = starts[i]
-        s1 = starts[i + 1]
-        overlap = s0 + L - s1
-        if overlap <= 0:
-            continue
-
-        left = pred_segments[:, :, i, -overlap:, :]
-        right = pred_segments[:, :, i + 1, :overlap, :]
-        diff = (left - right) ** 2  # [B,A,overlap,D]
-
-        if actor_valid_mask is not None:
-            w = actor_valid_mask[:, :, None, None].float()
-            diff = diff * w
-            denom = w.sum().clamp_min(1.0) * overlap * D
-            losses.append(diff.sum() / denom)
-        else:
-            losses.append(diff.mean())
-
-    if len(losses) == 0:
-        return pred_segments.new_tensor(0.0)
-
-    return torch.stack(losses).mean()
-
+    return segments, starts
 
 def build_segment_center_sincos_pe(
     num_segments: int,
     hidden_dim: int,
-    action_len: int,
-    action_overlap: int,
-    device: torch.device,
+    action_len: int = None,        # 保持接口兼容，实际不使用
+    action_overlap: int = None,
+    device: torch.device = torch.device("cpu"),
 ) -> torch.Tensor:
     """
-    [1, P, H], using segment-center timestep like Flow's action token PE.
+    为每个轨迹段中心生成正弦/余弦位置编码。
+    输出形状: [1, num_segments, hidden_dim]
     """
-    step = action_len - action_overlap
-    centers = torch.arange(num_segments, device=device, dtype=torch.float32) * step + action_len / 2.0
-
-    half = hidden_dim // 2
-    freqs = torch.exp(
-        -math.log(10000.0) * torch.arange(0, half, device=device, dtype=torch.float32) / max(half, 1)
+    positions = torch.arange(num_segments, device=device).float()  # [P]
+    pe = torch.zeros(num_segments, hidden_dim, device=device)
+    div_term = torch.exp(
+        torch.arange(0, hidden_dim, 2, device=device).float() * 
+        (-math.log(10000.0) / hidden_dim)
     )
-    args = centers[:, None] * freqs[None, :] # [P, H/2]
-    pe = torch.cat([torch.cos(args), torch.sin(args)], dim=-1) # [P, H]
-
-    if hidden_dim % 2 == 1:
-        pe = torch.cat([pe, torch.zeros(num_segments, 1, device=device, dtype=pe.dtype)], dim=-1)
-
+    pe[:, 0::2] = torch.sin(positions[:, None] * div_term)
+    pe[:, 1::2] = torch.cos(positions[:, None] * div_term)
     return pe.unsqueeze(0)  # [1, P, H]
 
 
-def assemble_segments_linear(
-    segments: torch.Tensor,
-    future_len: int,
-    starts,
-    action_overlap: int,
-) -> torch.Tensor:
+def assemble_segments(pred_segments: torch.Tensor, future_len: int, starts: list) -> torch.Tensor:
     """
-    Linear weighted assembling for overlap smoothing.
-
-    Args:
-        segments: [B, P, L, D]
-        future_len: int
-        starts: list[int]
-        action_overlap: int
-
-    Returns:
-        out: [B, T, D]
+    输入: [B, P, L, D]   batch 维已包含所有样本（例如 B*M）。
+    输出: [B, future_len, D]
     """
-    B, P, L, D = segments.shape
-    device = segments.device
-    dtype = segments.dtype
-
-    out = torch.zeros(B, future_len, D, device=device, dtype=dtype)
-    wsum = torch.zeros(B, future_len, 1, device=device, dtype=dtype)
+    B, P, L, D = pred_segments.shape
+    full_traj = torch.zeros(B, future_len, D, device=pred_segments.device, dtype=pred_segments.dtype)
+    weight = torch.zeros(B, future_len, device=pred_segments.device, dtype=pred_segments.dtype)
 
     for i, s in enumerate(starts):
-        e = min(s + L, future_len)
-        valid_len = e - s
-        seg = segments[:, i, :valid_len, :]  # [B, valid_len, D]
+        end = s + L
+        full_traj[:, s:end] += pred_segments[:, i]
+        weight[:, s:end] += 1.0
 
-        w = torch.ones(valid_len, device=device, dtype=dtype)
-
-        if action_overlap > 0:
-            # left overlap: ramp up
-            if i > 0:
-                left = min(action_overlap, valid_len)
-                if left > 1:
-                    w[:left] = torch.linspace(0.0, 1.0, left, device=device, dtype=dtype)
-                else:
-                    w[:left] = 1.0
-
-            # right overlap: ramp down
-            if i < P - 1:
-                right = min(action_overlap, valid_len)
-                if right > 1:
-                    tail = torch.linspace(1.0, 0.0, right, device=device, dtype=dtype)
-                else:
-                    tail = torch.ones(right, device=device, dtype=dtype)
-                w[-right:] = torch.minimum(w[-right:], tail)
-
-        out[:, s:e, :] += seg * w[None, :, None]
-        wsum[:, s:e, :] += w[None, :, None]
-
-    out = out / wsum.clamp_min(1e-6)
-    return out
+    weight = weight.clamp_min(1e-8)
+    full_traj = full_traj / weight.unsqueeze(-1)
+    return full_traj
 
 
-ego_size = [EGO_LEHGTH, EGO_WIDTH]
-
-COG_TO_REAR = 1.67
-CLIP_DISTANCE = 1.0
-INFLATION = 1.0
-
-RERANK_WEIGHT = {"rerank_dt":0.1,
-                "rerank_route_weight":1.0,
-                "rerank_final_route_weight":1.0,
-                "rerank_collision_inflation":0.2,
-                "rerank_collision_overlap_weight":2.0,
-                "rerank_acc_weight":0.2,
-                "rerank_jerk_weight":0.05,
-                "rerank_collision_weight":2.0,
-                "rerank_progress_weight":0.05,
-                "rerank_collision_margin":0.5}
-
-def batch_signed_distance_rect(rect1, rect2):
-    '''
-    rect1: [B, 4, 2]
-    rect2: [B, 4, 2]
-    
-    return [B] (signed distance between two rectangles)
-    '''
-    B, _, _ = rect1.shape
-    norm_vec = torch.stack([rect1[:, 0] - rect1[:, 1], 
-                             rect1[:, 1] - rect1[:, 2], 
-                             rect2[:, 0] - rect2[:, 1], 
-                             rect2[:, 1] - rect2[:, 2]], dim=1) # [B, 4, 2]
-    norm_vec = norm_vec / torch.norm(norm_vec, dim=2, keepdim=True)
-    
-    proj1 = torch.einsum('bij,bkj->bik', norm_vec, rect1) # [B, 4, 2] * [B, 4, 2] -> [B, 4, 4]
-    proj1_min, proj1_max = proj1.min(dim=2)[0], proj1.max(dim=2)[0] # [B, 4] [B, 4]
-    
-    proj2 = torch.einsum('bij,bkj->bik', norm_vec, rect2) # [B, 4, 2] * [B, 4, 2] -> [B, 4, 4]
-    proj2_min, proj2_max = proj2.min(dim=2)[0], proj2.max(dim=2)[0] # [B, 4] [B, 4]
-    
-    overlap = torch.cat([proj1_min - proj2_max, proj2_min - proj1_max], dim=1) # [B, 8]
-    
-    positive_distance = torch.where(overlap < 0, 1e5, overlap)
-    
-    is_overlap = (overlap < 0).all(dim=1)
-    distance = torch.where(is_overlap, overlap.max(dim=1).values, positive_distance.min(dim=1).values)   
-    
-    return distance
-
-def center_rect_to_points(rect):
-    '''
-    rect: [B, 6] (x, y, cos_h, sin_h, l, w)
-    
-    return [B, 4, 2] (4 points of the rectangle)
-    '''
-    
-    B, _ = rect.shape
-    xy, cos_h, sin_h, lw = rect[:, :2], rect[:, 2], rect[:, 3], rect[:, 4:]
-    
-    rot = torch.stack([cos_h, -sin_h, sin_h, cos_h], dim=1).reshape(-1, 2, 2) # [B, 2, 2]
-    lw = torch.einsum('bj,ij->bij', lw, torch.tensor([[1., 1], [-1, 1], [-1, -1], [1, -1]], device=lw.device) / 2) # [B, 2] * [4, 2] -> [B, 4, 2]
-    lw = torch.einsum('bij,bkj->bik', lw, rot) # [B, 4, 2] * [B, 2, 2] -> [B, 4, 2]
-    
-    rect = xy[:, None, :] + lw # [B, 4, 2]
-    
-    return rect
-
-
-def route_scores(pred_world: torch.Tensor, route_lanes: torch.Tensor):
+def assemble_segments_linear(pred_segments: torch.Tensor, future_len: int, starts: list, action_overlap: int) -> torch.Tensor:
     """
-    pred_world: [B, K, T, 4]
-    route_lanes: [B, P, V, D]
-    returns:
-        route_mean_score: [B, K]
-        route_final_score: [B, K]
+    输入: [B, P, L, D]   batch 维已包含所有样本。
+    输出: [B, future_len, D]
     """
-    B, K, T, _ = pred_world.shape
-    route_pts = route_lanes[..., :2]                              # [B, P, V, 2]
-    route_valid = torch.any(route_lanes[..., :4] != 0, dim=-1)   # [B, P, V]
+    B, P, L, D = pred_segments.shape
+    full_traj = torch.zeros(B, future_len, D, device=pred_segments.device, dtype=pred_segments.dtype)
+    weight = torch.zeros(B, future_len, device=pred_segments.device, dtype=pred_segments.dtype)
 
-    route_mean_score = pred_world.new_zeros(B, K)
-    route_final_score = pred_world.new_zeros(B, K)
+    for i, s in enumerate(starts):
+        end = s + L
+        # 生成本段权重：1，但两端 overlap 部分线性淡入淡出
+        seg_weight = torch.ones(1, L, 1, device=pred_segments.device, dtype=pred_segments.dtype)
+        if i > 0:
+            seg_weight[:, :action_overlap] *= torch.linspace(0, 1, action_overlap, device=pred_segments.device).view(1, -1, 1)
+        if i < P - 1:
+            seg_weight[:, -action_overlap:] *= torch.linspace(1, 0, action_overlap, device=pred_segments.device).view(1, -1, 1)
 
-    for b in range(B):
-        pts_b = route_pts[b][route_valid[b]]   # [M, 2]
-        if pts_b.numel() == 0:
-            continue
+        full_traj[:, s:end] += pred_segments[:, i] * seg_weight
+        weight[:, s:end] += seg_weight.squeeze(-1)
 
-        traj_xy = pred_world[b, :, :, :2].reshape(K * T, 2)      # [K*T, 2]
-        dist = torch.cdist(traj_xy, pts_b)                       # [K*T, M]
-        min_dist = dist.min(dim=-1).values.reshape(K, T)         # [K, T]
-
-        route_mean_score[b] = min_dist.mean(dim=-1)
-        route_final_score[b] = min_dist[:, -1]
-
-    return route_mean_score, route_final_score
-
-def smoothness_scores(pred_world: torch.Tensor):
-    """
-    pred_world: [B, K, T, 4]
-    returns:
-        acc_score: [B, K]
-        jerk_score: [B, K]
-        progress_score: [B, K]
-    """
-    xy = pred_world[..., :2]  # [B, K, T, 2]
-
-    d1 = xy[:, :, 1:] - xy[:, :, :-1]                      # velocity proxy
-    progress_score = d1.norm(dim=-1).sum(dim=-1)          # [B, K]
-
-    if d1.shape[2] < 2:
-        acc_score = progress_score.new_zeros(progress_score.shape)
-        jerk_score = progress_score.new_zeros(progress_score.shape)
-        return acc_score, jerk_score, progress_score
-
-    d2 = d1[:, :, 1:] - d1[:, :, :-1]                     # acceleration proxy
-    acc_score = d2.norm(dim=-1).mean(dim=-1)
-
-    if d2.shape[2] < 2:
-        jerk_score = acc_score.new_zeros(acc_score.shape)
-        return acc_score, jerk_score, progress_score
-
-    d3 = d2[:, :, 1:] - d2[:, :, :-1]                     # jerk proxy
-    jerk_score = d3.norm(dim=-1).mean(dim=-1)
-
-    return acc_score, jerk_score, progress_score
-
-def collision_scores_center_proxy(pred_world: torch.Tensor, inputs: Dict[str, torch.Tensor]) -> torch.Tensor:
-    """
-    Fast center-distance collision proxy.
-    pred_world: [B, K, T, 4]
-    return:    [B, K], lower is better
-    """
-    B, K, T, _ = pred_world.shape
-    device = pred_world.device
-    dtype = pred_world.dtype
-
-    T_collision = min(T, int(50))
-    if T_collision <= 0:
-        return pred_world.new_zeros(B, K)
-
-    neighbors = inputs["neighbor_agents_past"][:, :10, -1]  # [B, N, D]self._predicted_neighbor_num
-    if neighbors.numel() == 0:
-        return pred_world.new_zeros(B, K)
-
-    nbr_valid = torch.any(neighbors[..., :4] != 0, dim=-1)   # [B, N]
-    if not nbr_valid.any():
-        return pred_world.new_zeros(B, K)
-
-    nbr_xy = neighbors[..., :2]                              # [B, N, 2]
-    nbr_vel = neighbors[..., 4:6]                            # [B, N, 2]
-    nbr_lw = neighbors[..., [7, 6]].clamp_min(0.1)           # [B, N, 2]
-    nbr_radius = torch.sqrt((nbr_lw[..., 0] / 2) ** 2 + (nbr_lw[..., 1] / 2) ** 2)
-
-    t_vec = (
-        torch.arange(1, T_collision + 1, device=device, dtype=dtype) * RERANK_WEIGHT['rerank_dt']
-    )  # [Tc]
-
-    nbr_future_xy = nbr_xy[:, :, None, :] + nbr_vel[:, :, None, :] * t_vec[None, None, :, None]  # [B, N, Tc, 2]
-    ego_xy = pred_world[:, :, :T_collision, :2][:, :, None, :, :]                                  # [B, K, 1, Tc, 2]
-
-    dist = torch.norm(ego_xy - nbr_future_xy[:, None], dim=-1)                                     # [B, K, N, Tc]
-    safe_dist = ego_radius + nbr_radius[:, None, :, None] + RERANK_WEIGHT['rerank_collision_margin']
-
-    penalty = F.relu(safe_dist - dist) / max(RERANK_WEIGHT['rerank_collision_margin'], 1e-6)                   # [B, K, N, Tc]
-    valid_mask = nbr_valid[:, None, :, None].expand_as(penalty)
-    penalty = penalty.masked_fill(~valid_mask, 0.0)
-
-    time_weights = torch.exp(
-        -torch.arange(T_collision, device=device, dtype=dtype) / max(T_collision / 3.0, 1.0)
-    )  # [Tc]
-    penalty = penalty * time_weights.view(1, 1, 1, T_collision)
-
-    return penalty.max(dim=2).values.mean(dim=-1)   # [B, K]
-
-def collision_scores_rect(pred_world: torch.Tensor, inputs: Dict[str, torch.Tensor]) -> torch.Tensor:
-    """
-    Rectangle-based collision score.
-    pred_world: [B, K, T, 4]
-    return:    [B, K], lower is better
-    """
-    B, K, T, _ = pred_world.shape
-    device = pred_world.device
-    dtype = pred_world.dtype
-
-    T_collision = min(T, int(30))
-    if T_collision <= 0:
-        return pred_world.new_zeros(B, K)
-
-    neighbors = inputs["neighbor_agents_past"][:, :10, -1]  # [B, N, D]
-    if neighbors.numel() == 0:
-        return pred_world.new_zeros(B, K)
-
-    N = neighbors.shape[1]
-    neighbor_valid = torch.any(neighbors[..., :4] != 0, dim=-1)  # [B, N]
-    if not neighbor_valid.any():
-        return pred_world.new_zeros(B, K)
-
-    ego_pred = pred_world[:, :, :T_collision, :].clone()  # [B, K, Tc, 4]
-    ego_heading = ego_pred[..., 2:4]
-    ego_heading = ego_heading / ego_heading.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    ego_pred[..., 2:4] = ego_heading
-
-    ego_pred[..., 0] = ego_pred[..., 0] + ego_pred[..., 2] * COG_TO_REAR
-    ego_pred[..., 1] = ego_pred[..., 1] + ego_pred[..., 3] * COG_TO_REAR
-
-    ego_lw = torch.tensor(
-        [EGO_LEHGTH, EGO_WIDTH],
-        device=device, dtype=dtype
-    ).view(1, 1, 1, 2).expand(B, K, T_collision, 2)
-    ego_lw = ego_lw + RERANK_WEIGHT['rerank_collision_inflation']
-    ego_rect_center = torch.cat([ego_pred, ego_lw], dim=-1)  # [B, K, Tc, 6]
-
-    nbr_xy = neighbors[..., :2]
-    nbr_cs = neighbors[..., 2:4]
-    nbr_cs = nbr_cs / nbr_cs.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    nbr_vel = neighbors[..., 4:6]
-    nbr_lw = neighbors[..., [7, 6]].clamp_min(0.1) + RERANK_WEIGHT['rerank_collision_inflation']
-
-    t_vec = (
-        torch.arange(1, T_collision + 1, device=device, dtype=dtype) * RERANK_WEIGHT['rerank_dt']
-    )
-
-    nbr_future_xy = nbr_xy[:, :, None, :] + nbr_vel[:, :, None, :] * t_vec[None, None, :, None]
-    nbr_future_cs = nbr_cs[:, :, None, :].expand(B, N, T_collision, 2)
-    nbr_future_lw = nbr_lw[:, :, None, :].expand(B, N, T_collision, 2)
-    nbr_rect_center = torch.cat([nbr_future_xy, nbr_future_cs, nbr_future_lw], dim=-1)  # [B, N, Tc, 6]
-
-    ego_rect_expand = ego_rect_center[:, :, None, :, :].expand(B, K, N, T_collision, 6)
-    nbr_rect_expand = nbr_rect_center[:, None, :, :, :].expand(B, K, N, T_collision, 6)
-
-    valid_mask = neighbor_valid[:, None, :, None].expand(B, K, N, T_collision)
-    if not valid_mask.any():
-        return pred_world.new_zeros(B, K)
-
-    ego_rect_valid = ego_rect_expand[valid_mask].reshape(-1, 6)
-    nbr_rect_valid = nbr_rect_expand[valid_mask].reshape(-1, 6)
-
-    ego_pts = center_rect_to_points(ego_rect_valid)
-    nbr_pts = center_rect_to_points(nbr_rect_valid)
-
-    signed_dist = batch_signed_distance_rect(ego_pts, nbr_pts)
-
-    dist_full = pred_world.new_full((B, K, N, T_collision), 1e3)
-    dist_full[valid_mask] = signed_dist
-
-    margin = float(RERANK_WEIGHT['rerank_collision_margin'])
-    near_penalty = F.relu(margin - dist_full) / max(margin, 1e-6)
-    overlap_penalty = F.relu(-dist_full) / max(margin, 1e-6)
-
-    penalty = near_penalty + RERANK_WEIGHT['rerank_collision_overlap_weight'] * overlap_penalty
-
-    time_weights = torch.exp(
-        -torch.arange(T_collision, device=device, dtype=dtype) / max(T_collision / 3.0, 1.0)
-    )
-    penalty = penalty * time_weights.view(1, 1, 1, T_collision)
-
-    per_t = penalty.max(dim=2).values
-    return per_t.mean(dim=-1)  # [B, K]
-
-
-def rerank_candidates(pred_world_all: torch.Tensor, inputs: Dict[str, torch.Tensor]):
-    """
-    Two-stage rerank:
-      1) cheap center-proxy collision for all K
-      2) precise rectangle collision only for top-M candidates
-
-    pred_world_all: [B, K, T, 4]
-    return:
-      scores: [B, K], lower is better
-      aux:    dict of score terms
-    """
-    B, K, T, _ = pred_world_all.shape
-    device = pred_world_all.device
-
-    # base scores shared by all candidates
-    route_mean, route_final = route_scores(pred_world_all, inputs["route_lanes"])
-    acc_score, jerk_score, progress_score = smoothness_scores(pred_world_all)
-
-    # ------------------------------------------------------------------
-    # Stage 1: cheap collision proxy for all K
-    # ------------------------------------------------------------------
-    collision_proxy = collision_scores_center_proxy(pred_world_all, inputs)  # [B, K]
-
-    stage1_scores = (
-        RERANK_WEIGHT['rerank_route_weight'] * route_mean
-        + RERANK_WEIGHT['rerank_final_route_weight']  * route_final
-        + RERANK_WEIGHT['rerank_acc_weight']  * acc_score
-        + RERANK_WEIGHT['rerank_jerk_weight']  * jerk_score
-        + RERANK_WEIGHT['rerank_collision_weight']  * collision_proxy
-        - RERANK_WEIGHT['rerank_progress_weight']  * progress_score
-    )  # [B, K]
-
-    M = min(3, K)
-    topm_idx = torch.topk(stage1_scores, k=M, dim=1, largest=False).indices  # [B, M]
-
-    # gather top-M candidates
-    gather_idx = topm_idx[:, :, None, None].expand(B, M, T, 4)
-    pred_topm = torch.gather(pred_world_all, dim=1, index=gather_idx)          # [B, M, T, 4]
-
-    # ------------------------------------------------------------------
-    # Stage 2: precise rectangle collision only on top-M
-    # ------------------------------------------------------------------
-    collision_rect_topm = collision_scores_rect(pred_topm, inputs)        # [B, M]
-
-    route_mean_topm = torch.gather(route_mean, 1, topm_idx)
-    route_final_topm = torch.gather(route_final, 1, topm_idx)
-    acc_topm = torch.gather(acc_score, 1, topm_idx)
-    jerk_topm = torch.gather(jerk_score, 1, topm_idx)
-    progress_topm = torch.gather(progress_score, 1, topm_idx)
-
-    stage2_scores_topm = (
-        RERANK_WEIGHT['rerank_route_weight'] * route_mean_topm
-        + RERANK_WEIGHT['rerank_final_route_weight']  * route_final_topm
-        + RERANK_WEIGHT['rerank_acc_weight']  * acc_topm
-        + RERANK_WEIGHT['rerank_jerk_weight']  * jerk_topm
-        + RERANK_WEIGHT['rerank_collision_weight']  * collision_rect_topm
-        - RERANK_WEIGHT['rerank_progress_weight']  * progress_topm
-    )  # [B, M]
-
-    # final scores:
-    # keep stage1 score for non-topM, replace topM by stage2 refined score
-    final_scores = stage1_scores.clone()
-    final_scores.scatter_(1, topm_idx, stage2_scores_topm)
-
-    aux = {
-        "route_mean": route_mean,
-        "route_final": route_final,
-        "acc_score": acc_score,
-        "jerk_score": jerk_score,
-        "progress_score": progress_score,
-        "collision_proxy": collision_proxy,
-        "topm_idx": topm_idx,
-        "stage1_scores": stage1_scores,
-        "stage2_scores_topm": stage2_scores_topm,
-    }
-    return final_scores, aux
+    weight = weight.clamp_min(1e-8)
+    full_traj = full_traj / weight.unsqueeze(-1)
+    return full_traj

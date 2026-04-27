@@ -273,33 +273,189 @@ class JointAttention(Module):
 
 
 class AdaptiveLayerNorm(nn.Module):
-    def __init__(self, dim, dim_cond):
+    def __init__(self, dim: int, dim_cond: int = None):
         super().__init__()
-        self.norm = nn.LayerNorm(dim)
-        self.to_gamma_beta = nn.Sequential(
-            nn.SiLU(),
-            nn.Linear(dim_cond, dim * 2)
-        )
+        has_cond = dim_cond is not None
+        self.has_cond = has_cond
 
-    def forward(self, x, cond):
-        gamma, beta = self.to_gamma_beta(cond).chunk(2, dim=-1)
-        return self.norm(x) * (1 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+        self.ln = nn.LayerNorm(dim, elementwise_affine=not has_cond)
+
+        if has_cond:
+            cond_linear = nn.Linear(dim_cond, dim * 2)
+            self.to_cond = nn.Sequential(
+                nn.SiLU(),
+                cond_linear,
+            )
+
+            nn.init.zeros_(cond_linear.weight)
+            nn.init.constant_(cond_linear.bias[:dim], 1.0)
+            nn.init.zeros_(cond_linear.bias[dim:])
+
+    def forward(self, x, cond=None):
+        assert not ((cond is not None) ^ self.has_cond), \
+            "cond must be passed iff dim_cond is set"
+
+        x = self.ln(x)
+
+        if self.has_cond:
+            gamma, beta = self.to_cond(cond).chunk(2, dim=-1)
+            x = x * gamma + beta
+
+        return x
 
 
 class FeedForward(nn.Module):
-    def __init__(self, dim, mult=4, dropout=0.1):
+    def __init__(
+        self,
+        dim: int,
+        dim_out: int = None,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        activation=None,
+        bias: bool = True,
+    ):
         super().__init__()
-        hidden = int(dim * mult)
-        self.net = nn.Sequential(
-            nn.Linear(dim, hidden),
-            nn.GELU(),
+        inner_dim = int(dim * mlp_ratio)
+        dim_out = dim if dim_out is None else dim_out
+        activation = nn.GELU() if activation is None else activation
+
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, inner_dim, bias=bias),
+            activation,
             nn.Dropout(dropout),
-            nn.Linear(hidden, dim),
-            nn.Dropout(dropout),
+            nn.Linear(inner_dim, dim_out, bias=bias),
         )
 
     def forward(self, x):
-        return self.net(x)
+        return self.ffn(x)
+# RMSNorm from https://github.com/lucidrains/x-transformers/blob/main/x_transformers/x_transformers.py
+class RMSNorm(nn.Module):
+    def __init__(
+        self,
+        dim,
+        unit_offset = False
+    ):
+        super().__init__()
+        self.unit_offset = unit_offset
+        self.scale = dim ** 0.5
+
+        self.g = nn.Parameter(torch.zeros(dim))
+        nn.init.constant_(self.g, 1. - float(unit_offset))
+
+    def forward(self, x):
+        gamma = self.g + float(self.unit_offset)
+        return F.normalize(x, dim = -1) * self.scale * gamma
+
+class DriftInteractionBlock(nn.Module):
+    """
+    Flow-style interaction block for:
+      Eq.(4): separate adaLN per modality before fusion
+      Eq.(5): joint attention with distance bias
+      Eq.(6): separate adaLN + FFN per modality after fusion
+    """
+
+    def __init__(
+        self,
+        *,
+        dim_modalities,
+        dim_cond: int,
+        dim_head: int = 64,
+        heads: int = 8,
+        mlp_ratio: float = 4.0,
+        dropout: float = 0.0,
+        enable_attn_dist: bool = True,
+        token_num: int = 256,
+    ):
+        super().__init__()
+        self.num_modalities = len(dim_modalities)
+
+        self.attn_layernorms = nn.ModuleList([
+            AdaptiveLayerNorm(dim, dim_cond=dim_cond) for dim in dim_modalities
+        ])
+        self.ff_layernorms = nn.ModuleList([
+            AdaptiveLayerNorm(dim, dim_cond=dim_cond) for dim in dim_modalities
+        ])
+
+        self.modalities_gate_proj = nn.ModuleList([
+            nn.Sequential(
+                nn.SiLU(),
+                nn.Linear(dim_cond, dim * 2)
+            )
+            for dim in dim_modalities
+        ])
+        for proj in self.modalities_gate_proj:
+            nn.init.zeros_(proj[-1].weight)
+            nn.init.constant_(proj[-1].bias, 1.0)
+
+        self.joint_attn = JointAttention(
+            dim_inputs=tuple(dim_modalities),
+            dim_head=dim_head,
+            heads=heads,
+            enable_attn_dist=enable_attn_dist,
+            token_num=token_num,
+        )
+
+        self.feedforwards = nn.ModuleList([
+            FeedForward(dim, mlp_ratio=mlp_ratio, dropout=dropout)
+            for dim in dim_modalities
+        ])
+
+    def forward(
+        self,
+        *,
+        modality_tokens,
+        modality_masks,
+        modality_conds,
+        attn_dist=None,
+    ):
+        """
+        modality_tokens:
+            tuple of [B, N_i, D]
+        modality_conds:
+            tuple of [B, 1, D] or [B, N_i, D]
+        """
+        attn_gates = []
+        ffn_gates = []
+
+        for gate_proj, cond in zip(self.modalities_gate_proj, modality_conds):
+            # support both [B,1,D] and [B,N,D]
+            gate = gate_proj(cond)                    # [B,1,2D] or [B,N,2D]
+            gate_attn, gate_ffn = gate.chunk(2, dim=-1)
+            attn_gates.append(gate_attn)             # keep original shape
+            ffn_gates.append(gate_ffn)
+
+        # Eq.(4) + Eq.(5)
+        residual_tokens = [x for x in modality_tokens]
+        normed_tokens = [
+            ln(x, cond=c) for ln, x, c in zip(self.attn_layernorms, modality_tokens, modality_conds)
+        ]
+
+        fused_tokens = self.joint_attn(
+            inputs=tuple(normed_tokens),
+            masks=modality_masks,
+            attn_dist=attn_dist,
+        )
+
+        fused_tokens = [
+            res + out * gate
+            for res, out, gate in zip(residual_tokens, fused_tokens, attn_gates)
+        ]
+
+        # Eq.(6)
+        residual_tokens = [x for x in fused_tokens]
+        normed_tokens = [
+            ln(x, cond=c) for ln, x, c in zip(self.ff_layernorms, fused_tokens, modality_conds)
+        ]
+        ff_tokens = [
+            ff(x) for ff, x in zip(self.feedforwards, normed_tokens)
+        ]
+        out_tokens = [
+            res + out * gate
+            for res, out, gate in zip(residual_tokens, ff_tokens, ffn_gates)
+        ]
+
+        return tuple(out_tokens)
+
 
 class SelfAttentionBlock(nn.Module):
     def __init__(self, dim=192, heads=6, dropout=0.1, mlp_ratio=4.0):
@@ -452,3 +608,137 @@ class RouteEncoder(nn.Module):
         x_result = torch.zeros((B, x.shape[-1]), device=x.device)
         x_result[valid_indices] = x
         return x_result.view(B, -1)
+    
+
+class AnchorEncoder(nn.Module):
+    """
+    Encode anchor trajectory [K, T, 4] -> [K, D]
+    """
+    def __init__(self, future_len: int, in_dim: int = 4, hidden_dim: int = 192):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(future_len * in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+
+    def forward(self, anchor_bank: torch.Tensor) -> torch.Tensor:
+        """
+        anchor_bank: [K, T, 4]
+        return:      [K, D]
+        """
+        K = anchor_bank.shape[0]
+        x = anchor_bank.reshape(K, -1)
+        return self.net(x)
+
+class AnchorScorer(nn.Module):
+    """
+    Score all anchors conditioned on scene context.
+    scene_ctx:  [B, D]
+    anchor_emb: [K, D]
+    output:     [B, K]
+    """
+    def __init__(self, hidden_dim: int = 192):
+        super().__init__()
+        self.scene_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.anchor_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.score_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(self, scene_ctx: torch.Tensor, anchor_emb: torch.Tensor) -> torch.Tensor:
+        """
+        scene_ctx:  [B, D]
+        anchor_emb: [K, D]
+        return:     [B, K]
+        """
+        B, D = scene_ctx.shape
+        K = anchor_emb.shape[0]
+
+        s = self.scene_proj(scene_ctx)[:, None, :].expand(B, K, D)
+        a = self.anchor_proj(anchor_emb)[None, :, :].expand(B, K, D)
+
+        fused = s + a
+        logits = self.score_head(fused).squeeze(-1)  # [B, K]
+        return logits
+
+class AnchorScorerV2(nn.Module):
+    """
+    Score anchors / modes conditioned on scene context.
+
+    scene_ctx:
+        [B, D]
+    anchor_emb:
+        [M, D]      (scene-independent bank embedding)
+        or
+        [B, M, D]   (scene-conditioned candidate embedding)
+
+    output:
+        [B, M]
+    """
+    def __init__(self, hidden_dim: int = 192):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+
+        self.scene_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.anchor_proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.score_head = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(
+        self,
+        scene_ctx: torch.Tensor,
+        anchor_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        scene_ctx:  [B, D]
+        anchor_emb: [M, D] or [B, M, D]
+        return:     [B, M]
+        """
+        B, D = scene_ctx.shape
+        s = self.scene_proj(scene_ctx)[:, None, :]  # [B, 1, D]
+
+        if anchor_emb.dim() == 2:
+            M = anchor_emb.shape[0]
+            a = self.anchor_proj(anchor_emb)[None, :, :].expand(B, M, D)
+        elif anchor_emb.dim() == 3:
+            B2, M, D2 = anchor_emb.shape
+            if B2 != B or D2 != D:
+                raise ValueError(
+                    f"anchor_emb shape mismatch: got {anchor_emb.shape}, expected [B, M, D] with B={B}, D={D}"
+                )
+            a = self.anchor_proj(anchor_emb.reshape(B * M, D)).reshape(B, M, D)
+        else:
+            raise ValueError(f"anchor_emb must be [M,D] or [B,M,D], got {anchor_emb.shape}")
+
+        fused = s + a
+        logits = self.score_head(fused).squeeze(-1)  # [B, M]
+        return logits

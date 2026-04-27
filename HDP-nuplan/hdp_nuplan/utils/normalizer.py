@@ -7,6 +7,7 @@ class StateNormalizer:
     def __init__(self, mean, std):
         self.mean = torch.as_tensor(mean)
         self.std = torch.as_tensor(std)
+        self._cache = {}
 
     @classmethod
     def from_json(cls, args):
@@ -14,12 +15,23 @@ class StateNormalizer:
         mean = [data["ego"]["mean"]]
         std = [data["ego"]["std"]]
         return cls(mean, std)
-    
+
+    def _get_stats(self, data: torch.Tensor):
+        key = (data.device.type, data.device.index, data.dtype)
+        if key not in self._cache:
+            self._cache[key] = (
+                self.mean.to(device=data.device, dtype=data.dtype, non_blocking=True),
+                self.std.to(device=data.device, dtype=data.dtype, non_blocking=True),
+            )
+        return self._cache[key]
+
     def __call__(self, data):
-        return (data - self.mean.to(data.device)) / self.std.to(data.device)
+        mean, std = self._get_stats(data)
+        return (data - mean) / std
 
     def inverse(self, data):
-        return data * self.std.to(data.device) + self.mean.to(data.device)
+        mean, std = self._get_stats(data)
+        return data * std + mean
 
     def to_dict(self):
         return {
