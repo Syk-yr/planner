@@ -109,11 +109,15 @@ def get_args():
     
     parser.add_argument('--anchor_path', type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_mini.pt',)
     parser.add_argument('--num_modes', type=int, default=20)
-    parser.add_argument('--gen_per_label', type=int, default=4)
-   
+    parser.add_argument('--gen_per_label', type=int, default=-1)
+    parser.add_argument('--use_cfg_cond', type=boolean, default=False)
+    
+    parser.add_argument('--enable_attn_dist', type=boolean, default=True)
+    parser.add_argument('--enable_anchor_dist', type=boolean, default=True)
+    
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
     parser.add_argument('--residual_drift_loss', type=boolean, default=True)
-    parser.add_argument('--mode_cls_weight', type=float, default=0.1)
+    parser.add_argument('--mode_cls_weight', type=float, default=0.01)
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
     parser.add_argument('--mode_uniform_weight', type=float, default=0.4)
     parser.add_argument('--mode_infer_cls_weight', type=float, default=0.25)
@@ -126,7 +130,7 @@ def get_args():
     parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
     parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=True)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
     parser.add_argument('--consistency_weight', type=float, default=0.1)
@@ -147,16 +151,17 @@ def get_args():
     parser.add_argument('--samples_per_anchor', type=int, default=2)
     parser.add_argument('--num_anchors', type=int, default=8)
 
-    parser.add_argument('--use_ja', type=boolean, default=True)
-    parser.add_argument('--neighbor_pred_num', type=int, default=10)
-    parser.add_argument('--enable_attn_dist', type=boolean, default=True)
-    parser.add_argument('--use_cfg_cond', type=boolean, default=False)
-    parser.add_argument('--use_post_fusion', type=boolean, default=False)
+    parser.add_argument('--use_ja', type=boolean, default=False)
+    parser.add_argument('--use_post_fusion', type=boolean, default=True)
     parser.add_argument('--epoch', type=int, default=0)
 
     # distributed training parameters
     parser.add_argument('--ddp', default=True, type=boolean, help='use ddp or not')
     parser.add_argument('--port', default='22323', type=str, help='port')
+    parser.add_argument('--attn_dist_source', type=str, default="anchor")
+    parser.add_argument('--attn_dist_scale', type=float, default=20.0)
+    parser.add_argument('--attn_dist_clip', type=float, default=5.0)
+    parser.add_argument('--neighbor_pred_num', type=int, default=10)
 
     args = parser.parse_args()
 
@@ -271,8 +276,6 @@ def model_training(args):
             train_loss, train_total_loss = train_epoch(train_loader, planner, optimizer, args, model_ema, aug)
         else:
             train_loss, train_total_loss = train_drift_epoch(train_loader, planner, optimizer, args, model_ema, aug)
-        
-
 
         if global_rank == 0:
             lr_dict = {'lr': optimizer.param_groups[0]['lr']}

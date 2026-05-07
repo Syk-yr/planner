@@ -927,3 +927,95 @@ def assemble_segments_linear(pred_segments: torch.Tensor, future_len: int, start
     weight = weight.clamp_min(1e-8)
     full_traj = full_traj / weight.unsqueeze(-1)
     return full_traj
+
+
+# ------------------------------------------------------------------
+# segment utils
+# ------------------------------------------------------------------
+def segment_starts(future_len, action_len: int, action_overlap:int):
+    stride = action_len - action_overlap
+    num_segments = (future_len - action_len) // stride + 1
+    return [i * stride for i in range(num_segments)]
+
+def segmentize_full_modes(traj: torch.Tensor, starts, action_len) -> torch.Tensor:
+    segs = [traj[..., s:s + action_len, :] for s in starts]
+    return torch.stack(segs, dim=-3)
+
+
+def average_assemble_segments(
+    seg: torch.Tensor,
+    future_len: int,
+    action_len,
+    action_overlap
+) -> torch.Tensor:
+    B, M, P, L, D = seg.shape
+    starts = segment_starts(future_len, action_len, action_overlap)
+
+    out = seg.new_zeros(B, M, future_len, D)
+    cnt = seg.new_zeros(B, M, future_len, 1)
+
+    for p, s in enumerate(starts):
+        out[:, :, s:s + L, :] += seg[:, :, p]
+        cnt[:, :, s:s + L, :] += 1.0
+
+    return out / cnt.clamp_min(1.0)
+
+
+def linear_assemble_segments(
+    seg: torch.Tensor, # [B, M, P, L, 4]
+    future_len: int,
+    action_len,
+    action_overlap
+) -> torch.Tensor:
+    B, M, P, L, D = seg.shape
+    stride = action_len - action_overlap
+
+    if action_overlap == 0:
+        out = seg.new_zeros(B, M, future_len, D)
+        for p in range(P):
+            s = p * stride
+            out[:, :, s:s + action_len, :] = seg[:, :, p]
+        return out
+
+    out = seg.new_zeros(B, M, future_len, D)
+
+    weights_up = torch.linspace(
+        0.0, 1.0, action_overlap,
+        device=seg.device,
+        dtype=seg.dtype,
+    )
+    weights_down = torch.linspace(
+        1.0, 0.0, action_overlap,
+        device=seg.device,
+        dtype=seg.dtype,
+    )
+
+    weights = seg.new_ones(P, action_len)
+
+    if P > 1:
+        weights[0, -action_overlap:] = weights_down
+        weights[-1, :action_overlap] = weights_up
+
+        if P > 2:
+            weights[1:-1, :action_overlap] = weights_up
+            weights[1:-1, -action_overlap:] = weights_down
+
+    for p in range(P):
+        s = p * stride
+        w = weights[p].view(1, 1, action_len, 1)
+        out[:, :, s:s + action_len, :] += seg[:, :, p] * w
+
+    return out # [B, M, T, 4]
+
+def assemble_segments(
+    seg: torch.Tensor,
+    future_len: int,
+    action_len,
+    action_overlap,
+    method="linear",
+) -> torch.Tensor:
+    if method == "linear":
+        return linear_assemble_segments(seg, future_len,action_len, action_overlap)
+    else:
+        return average_assemble_segments(seg, future_len, action_len, action_overlap)
+

@@ -12,6 +12,8 @@ class Encoder(nn.Module):
         super().__init__()
 
         self.hidden_dim = config.hidden_dim
+        self.neighbor_pred_num = int(getattr(config, "neighbor_pred_num", 0))
+        self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
 
         self.token_num = config.agent_num + config.static_objects_num + config.lane_num
 
@@ -26,6 +28,8 @@ class Encoder(nn.Module):
             depth=config.encoder_depth, 
             device=config.device
         )
+        self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
+        self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
 
         # position embedding encode x, y, cos, sin, type
         self.pos_emb = nn.Linear(7, config.hidden_dim)
@@ -58,6 +62,28 @@ class Encoder(nn.Module):
         encoding_pos = self.pos_emb(encoding_pos[~encoding_mask])
         encoding_pos_result = torch.zeros((B * self.token_num, self.hidden_dim), device=encoding_pos.device)
         encoding_pos_result[~encoding_mask] = encoding_pos  # Fill in valid parts
+        
+        if self.enable_attn_dist:
+            encoding_mask_2d = torch.cat([neighbors_mask, static_mask, lanes_mask],dim=1,)  # [B, N_scene], True means invalid
+            scene_loc_raw = inputs.get("_scene_loc_raw", None)
+            if scene_loc_raw is not None:
+                scene_loc = scene_loc_raw.to(device=neighbors.device, dtype=neighbors.dtype)
+            else:
+                lanes_loc = lanes[:, :, int(self.lane_encoder._lane_len / 2), :2].clone()
+                static_loc = static[:, :, :2].clone()
+                neighbors_loc = neighbors[:, :, -1, :2].clone()
+                scene_loc = torch.cat([neighbors_loc, static_loc, lanes_loc], dim=1)
+
+            encoder_outputs["scene_loc"] = scene_loc
+            encoder_outputs["encoding_mask"] = encoding_mask_2d
+            ego_loc = torch.tensor([-0.5, 0.0],device=neighbors.device, dtype=scene_loc.dtype,).view(1, 1, 2).expand(B, 1, 2)
+            cross_attn_dist = torch.cdist(ego_loc, scene_loc, p=2,)  # [B, 1, N_scene]
+            if self.attn_dist_scale > 0:
+                cross_attn_dist = cross_attn_dist / self.attn_dist_scale
+            if self.attn_dist_clip > 0:
+                cross_attn_dist = cross_attn_dist.clamp(max=self.attn_dist_clip)
+            cross_attn_dist = cross_attn_dist.masked_fill(encoding_mask_2d[:, None, :], self.attn_dist_clip,)
+            encoder_outputs["cross_attn_dist"] = cross_attn_dist
 
         encoding_input = encoding_input + encoding_pos_result.view(B, self.token_num, -1)
 

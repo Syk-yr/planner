@@ -99,6 +99,50 @@ class DiTBlock(nn.Module):
         x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm3(x), shift_mlp, scale_mlp))
         return x
 
+class DistBiasCrossAttn(nn.Module):
+    def __init__(
+        self,
+        hidden_dim: int,
+        heads: int,
+        key_token_num: int,
+    ):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.heads = heads
+        self.key_token_num = int(key_token_num)
+        self.gen_taus = nn.Linear(
+            hidden_dim,
+            self.key_token_num * heads,
+        )
+        nn.init.zeros_(self.gen_taus.weight)
+
+        tau_init = 0.05
+        bias_init = math.log(math.exp(tau_init) - 1.0)
+        nn.init.constant_(self.gen_taus.bias, bias_init)
+
+    def forward(
+        self,
+        q: torch.Tensor,              # [B, Q, H]
+        attn_dist: torch.Tensor,      # [B, 1, K] or [B, Q, K]
+    ) -> torch.Tensor:
+        B, Q, H = q.shape
+        Bd, Qd, K = attn_dist.shape
+        if Bd != B:
+            raise ValueError(f"attn_dist batch mismatch: q batch={B}, attn_dist batch={Bd}, "f"q shape={q.shape}, attn_dist shape={attn_dist.shape}")
+        if K != self.key_token_num:
+            raise ValueError(f"attn_dist key dim mismatch: expected K={self.key_token_num}, got {K}")
+        if Qd == 1:
+            attn_dist = attn_dist.expand(B, Q, K)
+        elif Qd != Q:
+            raise ValueError(f"attn_dist query dim mismatch: expected Q=1 or {Q}, got {Qd}")
+
+        raw_taus = self.gen_taus(q).view(B, Q, K, self.heads)# [B, Q, K * heads] -> [B, Q, K, heads]
+        taus = F.softplus(raw_taus)
+        dist = attn_dist.unsqueeze(-1).to(dtype=q.dtype)
+        bias = -taus * dist  # [B, Q, K, heads]
+        bias = bias.permute(0, 3, 1, 2).reshape(B * self.heads, Q, K) # [B * heads, Q, K]
+
+        return bias
     
 class FinalLayer(nn.Module):
     """

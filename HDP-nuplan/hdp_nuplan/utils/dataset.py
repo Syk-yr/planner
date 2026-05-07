@@ -18,7 +18,7 @@ class DiffusionPlannerData(Dataset):
 
         data = opendata(os.path.join(self.data_dir, self.data_list[idx]))
 
-        ego_current_state = data['ego_current_state']
+        ego_current_state = data['ego_current_state'][..., :10]
         ego_agent_future = data['ego_agent_future']
 
         neighbor_agents_past = data['neighbor_agents_past'][:self._past_neighbor_num]

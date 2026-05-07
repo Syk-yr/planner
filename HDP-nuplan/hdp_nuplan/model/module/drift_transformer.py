@@ -1,3 +1,4 @@
+from timm.layers.mlp import GatedMlp
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -25,6 +26,10 @@ class DriftTransformer(nn.Module):
         mlp_ratio: float = 4.0,
         future_length: int = 80,
         latent_dim: int = 4,
+        use_cfg_embedding: bool = False,
+        enable_attn_dist: bool = False,
+        attn_key_token_num: int = 0,
+        enable_anchor_dist: bool = False,
     ):
         super().__init__()
 
@@ -58,6 +63,71 @@ class DriftTransformer(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
         )
+        self.use_cfg_embedding = bool(use_cfg_embedding)
+        self.cfg_embedding = (
+            nn.Embedding(2, hidden_dim) if self.use_cfg_embedding else None
+        )
+        self.enable_attn_dist = bool(enable_attn_dist)
+        self.enable_anchor_dist = bool(enable_anchor_dist)
+        if self.enable_attn_dist:
+            self.cross_attn_dist_bias = nn.ModuleList([
+                DistBiasCrossAttn(
+                    hidden_dim=hidden_dim,
+                    heads=heads,
+                    key_token_num=int(attn_key_token_num),
+                )
+                for _ in range(depth)
+            ])
+        else:
+            self.cross_attn_dist_bias = None
+    
+    def _flatten_cross_attn_dist(self,cross_attn_dist: torch.Tensor,B: int,G: int,T: int,) -> torch.Tensor:
+        if cross_attn_dist is None:
+            return None
+        if cross_attn_dist.dim() == 3:
+            B0, Qd, N = cross_attn_dist.shape
+            if B0 != B:
+                raise ValueError(f"cross_attn_dist batch mismatch: expected B={B}, got B0={B0}, " f"shape={cross_attn_dist.shape}" )
+            if Qd == 1:# [B, 1, N] -> [B, G, T, N] -> [B, G*T, N]
+                return (cross_attn_dist[:, None, :, :].expand(B, G, T, N).reshape(B, G * T, N))
+            if Qd == G:# [B, G, N] -> [B, G, T, N] -> [B, G*T, N]
+                return (cross_attn_dist[:, :, None, :].expand(B, G, T, N).reshape(B, G * T, N))
+            if Qd == G * T:# already [B, G*T, N]
+                return cross_attn_dist 
+            raise ValueError(f"Unsupported 3D cross_attn_dist shape {cross_attn_dist.shape}; "f"expected [B,1,N], [B,G,N], or [B,G*T,N], "f"with B={B}, G={G}, T={T}.")
+
+        if cross_attn_dist.dim() == 4:
+            B0, G0, T0, N = cross_attn_dist.shape
+            if B0 != B or G0 != G:
+                raise ValueError(f"cross_attn_dist shape mismatch: got {cross_attn_dist.shape}, "f"expected B={B}, G={G}.")
+            if T0 == 1:
+                cross_attn_dist = cross_attn_dist.expand(B, G, T, N)
+            elif T0 != T:
+                raise ValueError(f"cross_attn_dist T mismatch: got T0={T0}, expected 1 or {T}.")
+            return cross_attn_dist.reshape(B, G * T, N)
+
+        raise ValueError(f"Unsupported cross_attn_dist dim={cross_attn_dist.dim()}, "f"shape={cross_attn_dist.shape}")
+
+    def _build_cond_y(self, route_encoding: torch.Tensor, cfg_flags: torch.Tensor = None,) -> torch.Tensor:
+        """
+        route_encoding: [B, H]
+        cfg_flags:
+            None or [B]
+            1: conditioned
+            0: unconditioned
+        """
+        B = route_encoding.shape[0]
+        y = self.cond_proj(route_encoding)
+
+        if self.cfg_embedding is not None:
+            if cfg_flags is None:
+                cfg_flags = torch.ones(B, device=route_encoding.device, dtype=torch.long,)
+            else:
+                cfg_flags = cfg_flags.view(B).to(device=route_encoding.device, dtype=torch.long,)
+                cfg_flags = cfg_flags.clamp(0, 1)
+
+            y = y + self.cfg_embedding(cfg_flags)
+        return y
 
     def _forward_block_modes(
         self,
@@ -66,6 +136,8 @@ class DriftTransformer(nn.Module):
         cond: torch.Tensor,               # [B, N, H]
         y: torch.Tensor,                  # [B, H]
         cond_padding_mask: torch.Tensor = None,
+        cross_attn_dist: torch.Tensor = None,
+        dist_bias_layer: nn.Module = None,
     ) -> torch.Tensor:
         """
         A-scheme:
@@ -73,6 +145,8 @@ class DriftTransformer(nn.Module):
         - scene cross-attention is shared across all anchors
         """
         B, G, T, H = x.shape
+        if self.enable_anchor_dist:
+            cross_attn_dist = self._flatten_cross_attn_dist(cross_attn_dist=cross_attn_dist, B=B, G=G, T=T,)
 
         # -------------------------------------------------
         # 1) adaLN parameters
@@ -106,13 +180,20 @@ class DriftTransformer(nn.Module):
         x_cross = x.reshape(B, G * T, H)
 
         q_cross = modulate(block.norm2(x_cross), shift_mca, scale_mca)
-        x_cross = x_cross + gate_mca.unsqueeze(1) * block.cross_attn(
+        attn_mask = None
+        if (self.enable_attn_dist and dist_bias_layer is not None and cross_attn_dist is not None):
+            attn_mask = dist_bias_layer(q=q_cross, attn_dist=cross_attn_dist,)
+
+        cross_out = block.cross_attn(
             q_cross,
             cond,
             cond,
             key_padding_mask=cond_padding_mask,
+            attn_mask=attn_mask,
             need_weights=False,
         )[0]
+
+        x_cross = x_cross + gate_mca.unsqueeze(1) * cross_out
 
         # -------------------------------------------------
         # 4) shared-condition MLP
@@ -126,45 +207,47 @@ class DriftTransformer(nn.Module):
     
     def forward_modes(
         self,
-        z: torch.Tensor,                  # [B, G, T, 4]
+        z: torch.Tensor,                   # [B, G, T, 4]
         cross_c: torch.Tensor,             # [B, N, H]
         route_encoding: torch.Tensor,      # [B, H]
         cond_padding_mask: torch.Tensor = None,
+        cfg_flags: torch.Tensor = None,
+        cross_attn_dist=None,
     ):
         """
         Mode-aware forward without repeating scene condition.
         """
         B, G, T, _ = z.shape
 
-        # [B, G, T, 4] -> [B, G, T, H]
         x = self.preproj(z)
 
         traj_pe = self.agent_embedding.weight[None, None, :T, :]  # [1, 1, T, H]
         x = x + traj_pe
 
-        # route condition remains [B, H], not [B*G, H]
-        y = self.cond_proj(route_encoding)
+        # y = self.cond_proj(route_encoding)
+        y = self._build_cond_y(route_encoding, cfg_flags=cfg_flags)
 
-        for block in self.blocks:
+        for i, block in enumerate(self.blocks):
+            dist_bias_layer = None
+            if self.enable_attn_dist and self.cross_attn_dist_bias is not None:
+                dist_bias_layer = self.cross_attn_dist_bias[i]
+
             x = self._forward_block_modes(
                 block=block,
                 x=x,
                 cond=cross_c,
                 y=y,
                 cond_padding_mask=cond_padding_mask,
+                cross_attn_dist=cross_attn_dist,
+                dist_bias_layer=dist_bias_layer,
             )
 
-        # final layer still expects [B', T, H], so flatten only here
         x_flat = x.reshape(B * G, T, -1)
         y_flat = y[:, None].expand(B, G, -1).reshape(B * G, -1)
+
         return self.final_layer(x_flat, y_flat)
 
-
-    def forward_features(self, z, cross_c, route_encoding, ego_current_states=None):
-        """
-        z:       [B, T, 4]
-        cross_c: [B, N, D]
-        """
+    def forward_features(self, z, cross_c, route_encoding, ego_current_states=None, cfg_flags: torch.Tensor = None,):
         B, T, _ = z.shape
 
         x = self.preproj(z)
@@ -173,18 +256,15 @@ class DriftTransformer(nn.Module):
         # ego_state_embedding = ego_state_embedding[:, None, :]
         x = x + x_embedding #+ ego_state_embedding
 
-        # route_encoding = self.route_encoder(route_lanes)   # [B, D]
-        y = self.cond_proj(route_encoding)                 # [B, D]
-        # ego_cond = self.ego_state_proj(ego_current_states)
-        # y = self.cond_proj(route_encoding) + 0.1 * ego_cond
+        y = self._build_cond_y(route_encoding, cfg_flags=cfg_flags)
 
         for block in self.blocks:
             x = block(x, cross_c, y)
         return x, y
-    
-    def forward(self, z, cross_c, route_lanes, ego_current_states=None):
-        x, y = self.forward_features(z, cross_c, route_lanes, ego_current_states)
-        return self.final_layer(x, y)                         # [B, T, 4]
+
+    def forward(self, z, cross_c, route_lanes, ego_current_states=None, cfg_flags: torch.Tensor = None,):
+        x, y = self.forward_features(z, cross_c, route_lanes, ego_current_states, cfg_flags=cfg_flags,)
+        return self.final_layer(x, y)                # [B, T, 4]
 
 
 
@@ -207,6 +287,9 @@ class DriftTransformerSeg2(nn.Module):
         dropout: float = 0.1,
         mlp_ratio: float = 4.0,
         use_ego_cond: bool = False,
+        enable_attn_dist: bool = False,
+        attn_key_token_num: int = 0,
+        enable_anchor_dist: bool = False,
     ):
         super().__init__()
 
@@ -218,6 +301,9 @@ class DriftTransformerSeg2(nn.Module):
         self.hidden_dim = hidden_dim
         self.output_dim = action_len * state_dim
         self.use_ego_cond = use_ego_cond
+
+        self.enable_attn_dist = bool(enable_attn_dist)
+        self.enable_anchor_dist = bool(enable_anchor_dist)
 
         self.preproj = Mlp(
             in_features=self.output_dim,
@@ -250,6 +336,20 @@ class DriftTransformerSeg2(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
         )
+
+        if self.enable_attn_dist:
+            self.cross_attn_dist_bias = nn.ModuleList([
+                DistBiasCrossAttn(
+                    hidden_dim=hidden_dim,
+                    heads=heads,
+                    key_token_num=int(attn_key_token_num),
+                )
+                for _ in range(depth)
+            ])
+            self.dist_bias_gate = nn.Parameter(torch.zeros(depth))
+        else:
+            self.cross_attn_dist_bias = None
+            self.dist_bias_gate = None
 
         pe = build_segment_center_sincos_pe(
             num_segments=num_segments,
@@ -316,6 +416,178 @@ class DriftTransformerSeg2(nn.Module):
         pred = self.decode_from_features(x, y)
         return pred
 
+class DriftTransformerSegMode(DriftTransformerSeg2):
+    def _flatten_cross_attn_dist_segments(
+        self, cross_attn_dist: torch.Tensor, B: int, M: int, P: int,
+    ) -> torch.Tensor:
+        """
+        Convert cross_attn_dist to match q_cross = [B, M*P, H].
+
+        Supported input:
+            [B, 1, N]       scene-level distance
+            [B, M, N]       candidate-level distance
+            [B, M, P, N]    segment-specific candidate distance
+            [B, M*P, N]     already flattened
+
+        Return:
+            [B, M*P, N]
+        """
+        if cross_attn_dist is None:
+            return None
+
+        if cross_attn_dist.dim() == 3:
+            B0, Qd, N = cross_attn_dist.shape
+
+            if B0 != B:
+                raise ValueError(f"cross_attn_dist batch mismatch: expected B={B}, got B0={B0}, " f"shape={cross_attn_dist.shape}")
+            if Qd == 1:# [B, 1, N] -> [B, M, P, N] -> [B, M*P, N]
+                return (cross_attn_dist[:, None, :, :].expand(B, M, P, N).reshape(B, M * P, N))
+            if Qd == M:# [B, M, N] -> [B, M, P, N] -> [B, M*P, N]
+                return (cross_attn_dist[:, :, None, :].expand(B, M, P, N).reshape(B, M * P, N))
+            if Qd == M * P:# already [B, M*P, N]
+                return cross_attn_dist
+
+            raise ValueError(f"Unsupported 3D cross_attn_dist shape={cross_attn_dist.shape}; "f"expected [B,1,N], [B,M,N], or [B,M*P,N], "f"with B={B}, M={M}, P={P}.")
+
+        if cross_attn_dist.dim() == 4:
+            B0, M0, P0, N = cross_attn_dist.shape
+
+            if B0 != B or M0 != M:
+                raise ValueError(f"cross_attn_dist shape mismatch: got {cross_attn_dist.shape}, "f"expected B={B}, M={M}.")
+
+            if P0 == 1: # [B, M, 1, N] -> [B, M, P, N]
+                cross_attn_dist = cross_attn_dist.expand(B, M, P, N)
+            elif P0 != P:
+                raise ValueError(f"cross_attn_dist P mismatch: got P0={P0}, expected 1 or {P}.")
+            return cross_attn_dist.reshape(B, M * P, N)
+
+        raise ValueError(f"Unsupported cross_attn_dist dim={cross_attn_dist.dim()}, "f"shape={cross_attn_dist.shape}")
+
+    def _forward_block_modes(
+        self,
+        block,
+        x: torch.Tensor,                   # [B, M, P, H]
+        cond: torch.Tensor,                # [B, N, H]
+        y: torch.Tensor,                   # [B, H]
+        cond_padding_mask: torch.Tensor = None,
+        cross_attn_dist: torch.Tensor = None,
+        dist_bias_layer: nn.Module = None,
+        layer_idx: int = None,
+    ) -> torch.Tensor:
+        B, M, P, H = x.shape
+
+        if cross_attn_dist is not None:
+            cross_attn_dist = self._flatten_cross_attn_dist_segments(
+                cross_attn_dist=cross_attn_dist, B=B, M=M, P=P,
+            )
+
+        shift_msa, scale_msa, gate_msa, \
+        shift_mca, scale_mca, gate_mca, \
+        shift_mlp, scale_mlp, gate_mlp = block.adaLN_modulation(y).chunk(9, dim=-1)
+
+        # -------------------------------------------------
+        # 1) per-mode segment self-attention
+        #    [B, M, P, H] -> [B*M, P, H]
+        # -------------------------------------------------
+        x_self = x.reshape(B * M, P, H)
+
+        shift_msa_m = shift_msa[:, None].expand(B, M, H).reshape(B * M, H)
+        scale_msa_m = scale_msa[:, None].expand(B, M, H).reshape(B * M, H)
+        gate_msa_m = gate_msa[:, None].expand(B, M, H).reshape(B * M, H)
+
+        q_self = modulate(block.norm1(x_self), shift_msa_m, scale_msa_m)
+        x_self = x_self + gate_msa_m.unsqueeze(1) * block.attn(
+            q_self, q_self, q_self, need_weights=False
+        )[0]
+
+        x = x_self.reshape(B, M, P, H)
+
+        # -------------------------------------------------
+        # 2) shared scene cross-attention
+        #    query:     [B, M*P, H]
+        #    key/value: [B, N, H]
+        # -------------------------------------------------
+        x_cross = x.reshape(B, M * P, H)
+
+        q_cross = modulate(block.norm2(x_cross), shift_mca, scale_mca)
+
+        attn_mask = None
+        if (self.enable_attn_dist and dist_bias_layer is not None and cross_attn_dist is not None):
+            attn_mask = dist_bias_layer(q=q_cross, attn_dist=cross_attn_dist,)
+
+            if self.dist_bias_gate is not None and layer_idx is not None:
+                gate = self.dist_bias_gate[layer_idx].to(dtype=attn_mask.dtype)
+                attn_mask = gate * attn_mask
+        cross_out = block.cross_attn(
+            q_cross,
+            cond,
+            cond,
+            key_padding_mask=cond_padding_mask,
+            attn_mask=attn_mask,
+            need_weights=False,
+        )[0]
+
+        x_cross = x_cross + gate_mca.unsqueeze(1) * cross_out
+
+        # -------------------------------------------------
+        # 3) MLP
+        # -------------------------------------------------
+        x_cross = x_cross + gate_mlp.unsqueeze(1) * block.mlp(
+            modulate(block.norm3(x_cross), shift_mlp, scale_mlp)
+        )
+
+        return x_cross.reshape(B, M, P, H)
+
+    def forward_modes(
+        self,
+        z_seg: torch.Tensor,               # [B, M, P, L, 4]
+        cross_c: torch.Tensor,             # [B, N, H]
+        route_encoding: torch.Tensor,      # [B, H]
+        cond_padding_mask: torch.Tensor = None,
+        ego_current_states: torch.Tensor = None,
+        cross_attn_dist: torch.Tensor = None,
+    ) -> torch.Tensor:
+        B, M, P, L, D = z_seg.shape
+
+        # [B, M, P, L, 4] -> [B, M, P, L*4] -> [B, M, P, H]
+        z_flat = z_seg.reshape(B, M, P, L * D)
+        x = self.preproj(z_flat)
+
+        seg_pe = self._get_segment_pe(P, x.device, x.dtype)  # [1, P, H]
+        x = x + seg_pe[:, None, :, :]
+
+        if self.use_ego_cond:
+            assert ego_current_states is not None, \
+                "ego_current_states is required when use_ego_cond=True"
+            ego_cond = self.ego_state_proj(ego_current_states)
+            y = self.cond_proj(route_encoding + 0.1 * ego_cond)
+        else:
+            y = self.cond_proj(route_encoding)
+
+        for i, block in enumerate(self.blocks):
+            dist_bias_layer = None
+            if self.enable_attn_dist and self.cross_attn_dist_bias is not None:
+                dist_bias_layer = self.cross_attn_dist_bias[i]
+
+            x = self._forward_block_modes(
+                block=block,
+                x=x,
+                cond=cross_c,
+                y=y,
+                cond_padding_mask=cond_padding_mask,
+                cross_attn_dist=cross_attn_dist,
+                dist_bias_layer=dist_bias_layer,
+                layer_idx=i,
+            )
+
+        # final layer: [B*M, P, H] -> [B*M, P, L*4]
+        x_flat = x.reshape(B * M, P, -1)
+        y_flat = y[:, None].expand(B, M, -1).reshape(B * M, -1)
+
+        delta_seg = self.final_layer(x_flat, y_flat)
+        delta_seg = delta_seg.reshape(B, M, P, self.action_len, self.state_dim)
+
+        return delta_seg
 
 
 class DriftTransformerSegJA(nn.Module):

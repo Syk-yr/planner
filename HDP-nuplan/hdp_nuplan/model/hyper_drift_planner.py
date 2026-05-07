@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 
 from hdp_nuplan.model.module.encoder import Encoder,JAEncoder,JASegEncoder
-from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder, ModeSegDecoder2,ModeDecoder,JAModeDecoder,ModeDecoder3
+from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder, ModeSegDecoder2,ModeDecoder,JAModeDecoder,ModeDecoder3,SegModeDecoder3
 
 
 class Hyper_Drift_Planner(nn.Module):
@@ -25,15 +25,9 @@ class Hyper_Drift_Planner(nn.Module):
         cfg_flags:
             1: conditioned, keep condition inputs
             0: unconditioned, mask condition inputs
-
-        training:
-            [B]
-
-        inference + use_cfg:
-            [2B] = [1...1, 0...0]
-
-        inference + no cfg:
-            [B] = [1...1]
+        training:[B]
+        inference + use_cfg: [2B] = [1...1, 0...0]
+        inference + no cfg: [B] = [1...1]
         """
 
         ref = inputs["neighbor_agents_past"]
@@ -58,7 +52,6 @@ class Hyper_Drift_Planner(nn.Module):
                 )
             else:
                 cfg_flags = torch.ones(B, device=device, dtype=torch.long)
-
         return cfg_flags
 
     # --------------------------------------------------
@@ -67,14 +60,9 @@ class Hyper_Drift_Planner(nn.Module):
     def _expand_inputs_for_cfg(self, inputs, cfg_flags):
         """
         推理 CFG 时需要把输入从 B 扩展到 2B。
-
-        注意：
-        cfg_flags = [1...1, 0...0]
-        因此输入必须扩展成：
-            [x1, x2, ..., xB, x1, x2, ..., xB]
-
-        不能使用 repeat_interleave(2)，否则会变成：
-            [x1, x1, x2, x2, ...]
+        注意： cfg_flags = [1...1, 0...0]
+        因此输入必须扩展成： [x1, x2, ..., xB, x1, x2, ..., xB]
+        不能使用 repeat_interleave(2)，否则会变成： [x1, x1, x2, x2, ...]
         这会和 cfg_flags 的顺序错位。
         """
         ref = inputs["neighbor_agents_past"]
@@ -90,18 +78,14 @@ class Hyper_Drift_Planner(nn.Module):
                 f"cfg_flags should have shape [B] or [2B], "
                 f"but got {tuple(cfg_flags.shape)}, B={B}"
             )
-
         cfg_inputs = {}
-
         for k, v in inputs.items():
             if k == "cfg_flags":
                 continue
-
             if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == B:
                 cfg_inputs[k] = torch.cat([v, v], dim=0)
             else:
                 cfg_inputs[k] = v
-
         cfg_inputs["cfg_flags"] = cfg_flags
         return cfg_inputs
 
@@ -274,7 +258,10 @@ class Hyper_Drift_Planner_Decoder(nn.Module):
         gen_per_label = getattr(config, "gen_per_label", 1)
 
         if is_mode_decoder:
-            if is_seg_decoder:
+            if is_seg_decoder and gen_per_label < 0:
+                self.decoder = SegModeDecoder3(config)
+                print("Decoder: SegModeDecoder3")
+            elif is_seg_decoder:
                 self.decoder = ModeSegDecoder2(config)
                 print("Decoder: ModeSegDecoder2")
             elif use_ja:

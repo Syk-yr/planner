@@ -54,6 +54,10 @@ class BaseDecoder(nn.Module):
         self.gen_per_label = int(getattr(config, "gen_per_label", 8))
         self.soft_bog_tau = float(getattr(config, "soft_bog_tau", 0.2))
         self.multi_rec_mode = getattr(config, "multi_rec_mode", "soft_bog")
+        
+        self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
+        self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
+        self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
 
         # time-weighted reconstruction
         self.use_time_weight_rec = bool(getattr(config, "use_time_weight_rec", False))
@@ -116,6 +120,30 @@ class BaseDecoder(nn.Module):
     
     def add_epoch(self):
         self.epoch += 1
+    
+    def _segment_consistency_matrix(self, pred_segments: torch.Tensor) -> torch.Tensor:
+        squeeze_g = False
+        if pred_segments.dim() == 4:
+            pred_segments = pred_segments[:, None]
+            squeeze_g = True
+
+        B, G, P, L, D = pred_segments.shape
+        losses = []
+
+        for i in range(P - 1):
+            s0 = self.segment_starts[i]
+            s1 = self.segment_starts[i + 1]
+            overlap = s0 + self.action_len - s1
+            if overlap <= 0:
+                continue
+
+            left = pred_segments[:, :, i, -overlap:, :]
+            right = pred_segments[:, :, i + 1, :overlap, :]
+            losses.append((left - right).abs().mean(dim=(-1, -2)))
+
+        out = pred_segments.new_zeros(B, G) if len(losses) == 0 else torch.stack(losses, dim=0).mean(dim=0)
+        return out[:, 0] if squeeze_g else out
+    
 
     def _select_active_idx_from_gt(
         self,
@@ -646,13 +674,11 @@ class BaseDecoder(nn.Module):
             target_ratio = float(self.drift_rec_ratio)
             base_weight = float(self.drift_weight)
 
-            if self.epoch > 25:
-                target_ratio += min((self.epoch - 22) // 3 * 0.1, 0.7)
 
             dynamic_weight = target_ratio * (
                 loss_ego_rec.detach() / (raw_drift.detach() + 1e-8)
             )
-            drift_weight = max(min(base_weight, float(dynamic_weight)), 0.005)
+            drift_weight = max(min(base_weight, float(dynamic_weight)), 0.002)
             loss_drift = raw_drift * drift_weight
 
         # extra_info = {
@@ -1195,6 +1221,16 @@ class ModeDecoder3(ModeDecoder):
 
     def __init__(self, config):
         super().__init__(config)
+        self.use_cfg_cond = bool(getattr(config, "use_cfg_cond", False))
+        self.cfg_weight = float(getattr(config, "cfg_weight", 1.0))
+        self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
+        self.enable_anchor_dist = bool(getattr(config, "enable_anchor_dist", False))
+        self.attn_dist_source = str(getattr(config, "attn_dist_source", "anchor"))
+        self.scene_token_num = (int(config.agent_num) + int(config.static_objects_num) + int(config.lane_num))
+        # distance normalization
+        self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
+        self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
+
 
         self.drift_net = DriftTransformer(
             route_encoder=self.build_route_encoder(config),
@@ -1205,11 +1241,109 @@ class ModeDecoder3(ModeDecoder):
             dropout=config.decoder_drop_path_rate,
             future_length=config.future_len,
             latent_dim=4,
+            use_cfg_embedding=self.use_cfg_cond,
+            enable_attn_dist=self.enable_attn_dist,
+            attn_key_token_num=self.scene_token_num,
+            enable_anchor_dist=self.enable_anchor_dist,
         )
 
         self.mode_scorer = None
 
         self._load_mode_bank(is_seg_decoder=False)
+    
+    def _get_cfg_flags(self, inputs, B: int, device):
+        # Return cfg_flags with shape [B]. 1: conditioned 0: unconditioned
+        cfg_flags = inputs.get("cfg_flags", None)
+        if cfg_flags is None:
+            cfg_flags = torch.ones(B, device=device, dtype=torch.long)
+        else:
+            cfg_flags = cfg_flags.view(-1).to(device=device, dtype=torch.long)
+        return cfg_flags
+
+    def _is_cfg_inference_pair(self, cfg_flags: torch.Tensor, B: int) -> bool:
+        """
+        判断当前 batch 是否是 CFG 推理结构:
+            [cond batch, uncond batch]
+            cfg_flags = [1...1, 0...0]
+        """
+        if self.training or not self.use_cfg_cond or cfg_flags is None or B % 2 != 0 or cfg_flags.numel() != B:
+            return False
+
+        B0 = B // 2
+        is_cond_first = torch.all(cfg_flags[:B0] == 1).item()
+        is_uncond_second = torch.all(cfg_flags[B0:] == 0).item()
+
+        return bool(is_cond_first and is_uncond_second)
+
+
+    def _slice_inputs_for_cfg_score(self, inputs: dict, B0: int) -> dict:
+        # CFG 推理时 inputs 已经被扩展成 2B.PDM 评分应该只用前 B 个 conditioned inputs。
+        out = {}
+        for k, v in inputs.items():
+            if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == 2 * B0:
+                out[k] = v[:B0]
+            else:
+                out[k] = v
+
+        if "cfg_flags" in out and torch.is_tensor(out["cfg_flags"]):
+            out["cfg_flags"] = torch.ones(
+                B0,
+                device=out["cfg_flags"].device,
+                dtype=out["cfg_flags"].dtype,
+            )
+
+        return out
+
+    def _build_candidate_cross_attn_dist(
+        self,
+        traj: torch.Tensor,              # [B, M, T, 4], same coordinate frame as scene_loc
+        scene_loc: torch.Tensor,         # [B, N_scene, 2]
+        scene_mask: torch.Tensor = None, # [B, N_scene], True means invalid
+    ) -> torch.Tensor:
+        """
+        Build candidate-specific distance from each mode trajectory to each scene token.
+        Return:
+            [B, M, N_scene] if reduce over time
+            or [B, M, T', N_scene] if cand_attn_dist_reduce == "none"
+        Recommended first version:
+            reduce = "min"
+            source = "anchor"
+        """
+        traj = traj.detach()
+        scene_loc = scene_loc.detach()
+
+        B, M, T, D = traj.shape
+        _, N_scene, _ = scene_loc.shape
+
+        traj_xy = traj[..., :2]  # [B, M, T, 2]
+
+        # Optional temporal downsample to reduce memory.
+        traj_xy = traj_xy[:, :, ::2, :]  # [B, M, T', 2]
+        T_sub = traj_xy.shape[2]
+
+        dist = torch.cdist(traj_xy.reshape(B, M * T_sub, 2), scene_loc,p=2,)# [B, M*T', N_scene]
+        dist = dist.view(B, M, T_sub, N_scene)# [B, M, T', N_scene]
+
+        # Normalize and clip.
+        if self.attn_dist_scale > 0:
+            dist = dist / self.attn_dist_scale
+
+        if self.attn_dist_clip > 0:
+            dist = dist.clamp(max=self.attn_dist_clip)
+
+        if scene_mask is not None:
+            scene_mask = scene_mask.bool()
+            dist = dist.masked_fill(scene_mask[:, None, None, :],self.attn_dist_clip,)
+
+        reduce_mode = "min"
+        if reduce_mode == "min":
+            # A scene token is important if it is close to any point of this candidate trajectory.
+            dist = dist.min(dim=2).values  # [B, M, N_scene]
+        elif reduce_mode == "mean":
+            dist = dist.mean(dim=2)        # [B, M, N_scene]
+        elif reduce_mode == "last":
+            dist = dist[:, :, -1, :]       # [B, M, N_scene]
+        return dist
     # ------------------------------------------------------------------
     # train loss
     # ------------------------------------------------------------------
@@ -1218,6 +1352,7 @@ class ModeDecoder3(ModeDecoder):
         mode_all: torch.Tensor,      # [B, M, T, 4]
         delta_all: torch.Tensor,     # [B, M, T, 4]
         gt_norm: torch.Tensor,       # [B, T, 4]
+        pred_segments=None
     ) -> dict:
         """
         Train loss when all anchors are refined directly.
@@ -1294,6 +1429,9 @@ class ModeDecoder3(ModeDecoder):
             cand_w=feas_cand_w,
         )
 
+        loss_consistency = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
+        if getattr(self, "is_seg_decoder", False):
+            loss_consistency = self.consistency_weight * self._segment_consistency_matrix(pred_segments).sum(dim=1).mean()  # [B, M]
         # -------------------------------------------------
         # 6) best candidate for training output
         # -------------------------------------------------
@@ -1303,7 +1441,7 @@ class ModeDecoder3(ModeDecoder):
         best_mode_rec = mode_rec_all.min(dim=1)[0]
         best_pred_rec = pred_rec_all.min(dim=1)[0]
 
-        loss = loss_ego_rec + loss_drift + loss_res_reg + loss_feas
+        loss = loss_ego_rec + loss_drift + loss_res_reg + loss_feas + loss_consistency
 
         out = {
             "loss": loss,
@@ -1311,6 +1449,7 @@ class ModeDecoder3(ModeDecoder):
             "loss_drift": loss_drift,
             "loss_res_reg": loss_res_reg,
             "loss_feas": loss_feas,
+            "loss_consistency": loss_consistency / 0.1,
             "drift_weight": torch.tensor(drift_weight, device=gt_norm.device),
 
             "mode_rec_mean": mode_rec_all.mean(),
@@ -1326,12 +1465,6 @@ class ModeDecoder3(ModeDecoder):
             "mode_all": mode_all,
             "delta_all": delta_all,
         }
-        print({
-            "loss": loss,
-            "loss_ego_rec": loss_ego_rec,
-            "loss_drift": loss_drift,
-            "loss_res_reg": loss_res_reg,
-            "loss_feas": loss_feas,})
         out.update(feas_logs)
         out = self._append_drift_info(out, drift_info, device=gt_norm.device)
         return out
@@ -1340,32 +1473,56 @@ class ModeDecoder3(ModeDecoder):
     # forward
     # ------------------------------------------------------------------
     def forward(self, encoder_outputs, inputs):
-        ego_neighbor_encoding, route_lanes, _ = self._extract_common_inputs(
-            encoder_outputs, inputs
-        )
-
+        ego_neighbor_encoding, route_lanes, _ = self._extract_common_inputs(encoder_outputs, inputs)
+        cond_padding_mask = encoder_outputs.get("encoding_mask", None)
+        cross_attn_dist = encoder_outputs.get("cross_attn_dist", None)
+        scene_loc = encoder_outputs.get("scene_loc", None)
         self.epoch = inputs["epoch"] if "epoch" in inputs else 0
 
         B = ego_neighbor_encoding.shape[0]
         T = self._future_len
         M = self.full_num_modes
+        device = ego_neighbor_encoding.device
+
+        cfg_flags = self._get_cfg_flags(inputs, B=B, device=device)
+        is_cfg_pair = self._is_cfg_inference_pair(cfg_flags, B)
 
         mode_all = self._expand_mode_bank_full(B, world=False)   # [B, M, T, 4]
 
         # route encoding computed once
         route_ctx = self.drift_net.route_encoder(route_lanes)    # [B, H]
 
-        noise = self.noise_std * torch.randn_like(mode_all)
-        z_noisy = mode_all + noise                               # [B, M, T, 4]
+        if is_cfg_pair:
+            B0 = B // 2
+            noise_base = self.noise_std * torch.randn_like(mode_all[:B0])
+            noise = torch.cat([noise_base, noise_base], dim=0)
+        else:
+            noise = self.noise_std * torch.randn_like(mode_all)
+
+        z_noisy = mode_all + noise
+        if (self.enable_attn_dist and self.enable_anchor_dist and scene_loc is not None and cond_padding_mask is not None):
+            if self.attn_dist_source == "anchor":
+                dist_traj = mode_all
+            else:
+                dist_traj = z_noisy
+
+            cross_attn_dist = self._build_candidate_cross_attn_dist(
+                traj=dist_traj,
+                scene_loc=scene_loc,
+                scene_mask=cond_padding_mask,
+            )
 
         delta_all = self.drift_net.forward_modes(
-                z=z_noisy,
-                cross_c=ego_neighbor_encoding,   # [B, N, H], not repeated
-                route_encoding=route_ctx,        # [B, H], not repeated
-            ).reshape(B, M, T, 4)                # [B, M, T, 4]
+            z=z_noisy,
+            cross_c=ego_neighbor_encoding,
+            route_encoding=route_ctx,
+            cond_padding_mask=cond_padding_mask,
+            cfg_flags=cfg_flags if self.use_cfg_cond else None,
+            cross_attn_dist=cross_attn_dist,
+        ).reshape(B, M, T, 4)
 
         # -------------------------------------------------
-        # 4) train
+        # train
         # -------------------------------------------------
         if self.training:
             gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
@@ -1384,17 +1541,38 @@ class ModeDecoder3(ModeDecoder):
                 "mode_all": loss_dict["mode_all"],
                 "delta_all": loss_dict["delta_all"],
                 "target": gt_traj,
+                "cfg_flags": cfg_flags,
                 **loss_dict,
             }
 
         # -------------------------------------------------
-        # 5) inference
+        # inference
         # -------------------------------------------------
+        score_inputs = inputs
+
+        if is_cfg_pair:
+            B0 = B // 2
+
+            mode_cond = mode_all[:B0]
+            delta_cond = delta_all[:B0]
+            delta_uncond = delta_all[B0:]
+
+            cfg_weight = float(inputs.get("cfg_weight", self.cfg_weight))
+            delta_guided = delta_uncond + cfg_weight * (delta_cond - delta_uncond)
+
+            mode_all = mode_cond
+            delta_all = delta_guided
+            B = B0
+
+            score_inputs = self._slice_inputs_for_cfg_score(inputs, B0)
+
         pred_all = mode_all + delta_all
         pred_world_all = self._postprocess_prediction(pred_all)
 
-        # 如果仍然使用 PDM 选候选
-        planner_scores, score_dict = rerank_candidates_pdm(pred_world_all, inputs)
+        planner_scores, score_dict = rerank_candidates_pdm(
+            pred_world_all,
+            score_inputs,
+        )
 
         best_idx = planner_scores.argmin(dim=1)
         batch_idx = torch.arange(B, device=pred_world_all.device)
@@ -1404,12 +1582,243 @@ class ModeDecoder3(ModeDecoder):
             "prediction": pred_best,
             "prediction_all": pred_world_all,
             "mode_all": self._postprocess_prediction(mode_all),
-            # "delta_all": delta_all,
             "candidate_scores": planner_scores,
             "best_idx": best_idx,
+            "cfg_used": torch.tensor(is_cfg_pair, device=pred_world_all.device),
+            "cfg_weight": torch.tensor(self.cfg_weight, device=pred_world_all.device),
             **score_dict,
         }
-        # self.idx = draw(inputs,outputs,self.idx)
+
+        return outputs
+
+class SegModeDecoder3(ModeDecoder3):
+
+    def __init__(self, config):
+        super().__init__(config)
+        stride = self.action_len - self.action_overlap
+        future_len = int(config.future_len)
+        self.num_segments = (future_len - self.action_len) // stride + 1
+        
+        self.drift_net = DriftTransformerSegMode(
+            route_encoder=self.build_route_encoder(config),
+            depth=config.decoder_depth,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+            num_segments=self.num_segments,
+            state_dim=4,
+            hidden_dim=config.hidden_dim,
+            heads=config.num_heads,
+            dropout=config.decoder_drop_path_rate,
+            mlp_ratio=getattr(config, "mlp_ratio", 4.0),
+            use_ego_cond=False,
+            enable_attn_dist=self.enable_attn_dist,
+            attn_key_token_num=self.scene_token_num,
+            enable_anchor_dist=self.enable_anchor_dist,
+        )
+
+        self.mode_scorer = None
+        self.segment_starts = segment_starts(future_len, self.action_len, self.action_overlap)
+
+        mode_bank_segments_full = segmentize_full_modes(
+            self.mode_bank_full,
+            self.segment_starts,
+            self.action_len
+        )  # [M, P, L, 4]
+
+        self.register_buffer(
+            "mode_bank_segments_full",
+            mode_bank_segments_full.contiguous(),
+            persistent=False,
+        )
+        mode_bank_world_segments_full = segmentize_full_modes(
+            self.mode_bank_world_full,
+            self.segment_starts,
+            self.action_len,
+        )  # [M, P, L, 4], cumulative meter xy
+
+        self.register_buffer(
+            "mode_bank_world_segments_full",
+            mode_bank_world_segments_full.contiguous(),
+            persistent=False,
+        )
+    
+    def _expand_mode_bank_world_segments_full(self, batch_size: int) -> torch.Tensor:
+        return self.mode_bank_world_segments_full[None].expand(
+            batch_size, -1, -1, -1, -1
+        )
+
+    def _build_candidate_segment_cross_attn_dist(
+        self,
+        traj_seg: torch.Tensor,           # [B, M, P, L, 4]
+        scene_loc: torch.Tensor,          # [B, N_scene, 2]
+        scene_mask: torch.Tensor = None,  # [B, N_scene], True means invalid
+    ) -> torch.Tensor:
+        """
+        Build segment-specific candidate-to-scene distance.
+        Compared with ModeDecoder3:
+            old: [B, M, T, 4]    -> [B, M, N]
+            new: [B, M, P, L, 4] -> [B, M, P, N]
+        Return: [B, M, P, N_scene]
+        """
+        traj_seg = traj_seg.detach()
+        scene_loc = scene_loc.detach()
+
+        B, M, P, L, D = traj_seg.shape
+        B2, N_scene, C = scene_loc.shape
+
+        if B2 != B or C != 2:
+            raise ValueError(f"scene_loc shape mismatch: got {scene_loc.shape}, "f"expected [B={B}, N_scene, 2]")
+        traj_xy = traj_seg[..., :2]  # [B, M, P, L, 2]
+        dist_list = []
+        for p in range(P):
+            seg_xy = traj_xy[:, :, p, :, :].contiguous() # [B, M, L, 2]
+            # Optional but consistent with ModeDecoder3 temporal downsampling.
+            seg_xy = seg_xy[:, :, ::2, :].contiguous()
+            L_sub = seg_xy.shape[2]
+            # [B, M*L_sub, 2] x [B, N_scene, 2] -> [B, M*L_sub, N_scene]
+            dist_p = torch.cdist(seg_xy.reshape(B, M * L_sub, 2), scene_loc, p=2,)
+            # [B, M, L_sub, N_scene] -> [B, M, N_scene]
+            dist_p = dist_p.view(B, M, L_sub, N_scene).min(dim=2).values
+            dist_list.append(dist_p)
+
+        # [B, M, P, N_scene]
+        dist = torch.stack(dist_list, dim=2)
+
+        # Normalize and clip: reuse existing ModeDecoder3 config
+        if self.attn_dist_scale > 0:
+            dist = dist / self.attn_dist_scale
+
+        if self.attn_dist_clip > 0:
+            dist = dist.clamp(max=self.attn_dist_clip)
+
+        if scene_mask is not None:
+            scene_mask = scene_mask.bool()
+            dist = dist.masked_fill(scene_mask[:, None, None, :], self.attn_dist_clip,)
+
+        return dist
+
+    def forward(self, encoder_outputs, inputs):
+        ego_neighbor_encoding, route_lanes, _ = self._extract_common_inputs(
+            encoder_outputs, inputs
+        )
+        cond_padding_mask = encoder_outputs.get("encoding_mask", None)
+        cross_attn_dist = encoder_outputs.get("cross_attn_dist", None)
+        scene_loc = encoder_outputs.get("scene_loc", None)
+
+        self.epoch = inputs["epoch"] if "epoch" in inputs else 0
+
+        B = ego_neighbor_encoding.shape[0]
+        T = self._future_len
+        M = self.full_num_modes
+
+        mode_all = self._expand_mode_bank_full(B, world=False)          # normalized [B, M, T, 4]
+        mode_seg_all = self._expand_mode_bank_segments_full(B)          # normalized [B, M, P, L, 4]
+        mode_world_seg_all = self._expand_mode_bank_world_segments_full(B)  # meter [B, M, P, L, 4]
+
+        route_ctx = self.drift_net.route_encoder(route_lanes)
+
+        noise_all = self.noise_std * torch.randn_like(mode_all)
+
+        noise_seg = segmentize_full_modes(
+            noise_all,
+            self.segment_starts,
+            self.action_len,
+        )
+
+        z_seg_noisy = mode_seg_all + noise_seg
+
+        if (
+            self.enable_attn_dist
+            and self.enable_anchor_dist
+            and scene_loc is not None
+        ):
+            if self.attn_dist_source == "anchor":
+                dist_seg = mode_world_seg_all
+            else:
+                z_noisy_world = self._postprocess_prediction(mode_all + noise_all)
+                dist_seg = segmentize_full_modes(
+                    z_noisy_world,
+                    self.segment_starts,
+                    self.action_len,
+                )
+
+            cross_attn_dist = self._build_candidate_segment_cross_attn_dist(
+                traj_seg=dist_seg,
+                scene_loc=scene_loc,
+                scene_mask=cond_padding_mask,
+            )
+
+        # -------------------------------------------------
+        # segment residual refinement
+        # -------------------------------------------------
+        delta_seg = self.drift_net.forward_modes(
+            z_seg=z_seg_noisy,
+            cross_c=ego_neighbor_encoding,
+            route_encoding=route_ctx,
+            cond_padding_mask=cond_padding_mask,
+            cross_attn_dist=cross_attn_dist,
+        )                                                              # [B, M, P, L, 4]
+
+        # final segment prediction for consistency
+        pred_seg_all = mode_seg_all + delta_seg                        # [B, M, P, L, 4]
+
+        delta_all = assemble_segments(
+            delta_seg,
+            future_len=T,
+            action_len=self.action_len,
+            action_overlap=self.action_overlap,
+            method=self.assemble_method,
+        ).reshape(B, M, T, 4)
+
+        # -------------------------
+        # train
+        # -------------------------
+        if self.training:
+            gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
+
+            loss_dict = self._compute_train_loss_all_modes(
+                mode_all=mode_all,
+                delta_all=delta_all,
+                gt_norm=gt_traj,
+                pred_segments=pred_seg_all,
+            )
+
+            pred_best = loss_dict.pop("prediction_best")
+
+            return {
+                "prediction": pred_best,
+                "prediction_all": loss_dict["prediction_all"],
+                "mode_all": loss_dict["mode_all"],
+                "delta_all": loss_dict["delta_all"],
+                "delta_seg": delta_seg,
+                "pred_segments": pred_seg_all,
+                "target": gt_traj,
+                **loss_dict,
+            }
+
+        pred_all = mode_all + delta_all
+        pred_world_all = self._postprocess_prediction(pred_all)
+
+        planner_scores, score_dict = rerank_candidates_pdm(
+            pred_world_all,
+            inputs,
+        )
+
+        best_idx = planner_scores.argmin(dim=1)
+        batch_idx = torch.arange(B, device=pred_world_all.device)
+        pred_best = pred_world_all[batch_idx, best_idx]
+
+        outputs = {
+            "prediction": pred_best,
+            "prediction_all": pred_world_all,
+            "mode_all": self._postprocess_prediction(mode_all),
+            "candidate_scores": planner_scores,
+            "best_idx": best_idx,
+            "delta_seg": delta_seg,
+            "pred_segments": pred_seg_all,
+            **score_dict,
+        }
+        # self.idx = draw(inputs, outputs, self.idx)
         return outputs
 
 class JAModeDecoder(ModeDecoder):
@@ -1608,28 +2017,6 @@ class SegDecoder2(BaseDecoder):
             starts=self.segment_starts,
         )
 
-    def _segment_consistency_matrix(self, pred_segments: torch.Tensor) -> torch.Tensor:
-        squeeze_g = False
-        if pred_segments.dim() == 4:
-            pred_segments = pred_segments[:, None]
-            squeeze_g = True
-
-        B, G, P, L, D = pred_segments.shape
-        losses = []
-
-        for i in range(P - 1):
-            s0 = self.segment_starts[i]
-            s1 = self.segment_starts[i + 1]
-            overlap = s0 + self.action_len - s1
-            if overlap <= 0:
-                continue
-
-            left = pred_segments[:, :, i, -overlap:, :]
-            right = pred_segments[:, :, i + 1, :overlap, :]
-            losses.append((left - right).abs().mean(dim=(-1, -2)))
-
-        out = pred_segments.new_zeros(B, G) if len(losses) == 0 else torch.stack(losses, dim=0).mean(dim=0)
-        return out[:, 0] if squeeze_g else out
 
     def _build_time_weights(self, P: int, L: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         starts = torch.as_tensor(self.segment_starts[:P], device=device, dtype=torch.long)
@@ -2371,7 +2758,7 @@ class SegJADecoder(nn.Module):
             )
 
         # overlap consistency
-        loss_consistency = segment_consistency_loss(pred_segments, self.segment_starts)
+        loss_consistency = self._segment_consistency_loss(pred_segments, self.segment_starts)
 
         loss = loss_ego_rec + loss_drift + self.consistency_weight * loss_consistency
         return {

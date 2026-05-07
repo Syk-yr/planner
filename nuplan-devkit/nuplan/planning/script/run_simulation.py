@@ -43,6 +43,7 @@ def run_simulation(cfg: DictConfig, planners: Optional[Union[AbstractPlanner, Li
     :param planners: Pre-built planner(s) to run in simulation. Can either be a single planner or list of planners.
     """
     # Fix random seed
+    cfg.seed = 3407
     pl.seed_everything(cfg.seed, workers=True)
 
     profiler_name = 'building_simulation'

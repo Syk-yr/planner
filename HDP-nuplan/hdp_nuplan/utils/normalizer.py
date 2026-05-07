@@ -60,12 +60,18 @@ class ObservationNormalizer:
 
     def __call__(self, data):
         norm_data = copy(data)
+        scene_loc_raw = self._build_raw_scene_loc(data)
+        if scene_loc_raw is not None:
+            norm_data["_scene_loc_raw"] = scene_loc_raw
+
         for k, v in self._normalization_dict.items():
             if k not in data:  # Check if key `k` exists in `data`
                 continue
             mask = torch.sum(torch.ne(data[k], 0), dim=-1) == 0
             try:
-                norm_data[k] = (data[k] - torch.tensor(v["mean"]).to(data[k].device)) / torch.tensor(v["std"]).to(data[k].device)
+                mean = v["mean"].to(device=data[k].device, dtype=data[k].dtype)
+                std = v["std"].to(device=data[k].device, dtype=data[k].dtype)
+                norm_data[k] = (data[k] - mean) / std
             except Exception as e:
                 raise RuntimeError(f"Error processing key '{k}': {str(e)}") from e
             norm_data[k][mask] = 0
@@ -83,3 +89,28 @@ class ObservationNormalizer:
 
     def to_dict(self):
         return {k: {kk: vv.detach().cpu().numpy().tolist() for kk, vv in v.items()} for k, v in self._normalization_dict.items()}
+    
+    @staticmethod
+    def _build_raw_scene_loc(data):
+        """
+        Build raw meter scene locations before observation normalization.
+
+        Return:
+            scene_loc_raw: [B, N_scene, 2]
+                order = neighbors, static_objects, lanes
+        """
+        required = ["neighbor_agents_past", "static_objects", "lanes"]
+        if not all(k in data for k in required):
+            return None
+
+        neighbors = data["neighbor_agents_past"]   # [B, A, T, D]
+        static = data["static_objects"]            # [B, S, D]
+        lanes = data["lanes"]                      # [B, L, V, D]
+
+        lanes_mid_idx = lanes.shape[2] // 2
+
+        neighbors_loc = neighbors[:, :, -1, :2].clone()          # [B, A, 2]
+        static_loc = static[:, :, :2].clone()                    # [B, S, 2]
+        lanes_loc = lanes[:, :, lanes_mid_idx, :2].clone()       # [B, L, 2]
+
+        return torch.cat([neighbors_loc, static_loc, lanes_loc], dim=1)
