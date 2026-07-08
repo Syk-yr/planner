@@ -13,7 +13,7 @@ from hdp_nuplan.model.module.utils import *
 from hdp_nuplan.model.drift_utils.draw import *
 from hdp_nuplan.model.module.dit import *
 from hdp_nuplan.model.module.drift_transformer import *
-from hdp_nuplan.model.module.score_head import AnchorScorerCrossAttn, AnchorScorerJACrossAttn
+from hdp_nuplan.model.score_head import AnchorScorerCrossAttn, AnchorScorerJACrossAttn, ModeARMReconstructionHead
 
 
 class BaseDecoder(nn.Module):
@@ -267,11 +267,16 @@ class BaseDecoder(nn.Module):
         mode_bank_full = mode_bank_full[:, :self._future_len]
         mode_bank_world_full = mode_bank_world_full[:, :self._future_len]
 
-        # optional sanity check for full bank size
+        # optional bank truncation for single-/few-mode ablations
         if self.full_num_modes is not None and mode_bank_full.shape[0] != int(self.full_num_modes):
-            raise ValueError(
-                f"Full mode bank size mismatch: got {mode_bank_full.shape[0]}, expected {self.full_num_modes}"
-            )
+            requested_modes = int(self.full_num_modes)
+            if 0 < requested_modes <= mode_bank_full.shape[0]:
+                mode_bank_full = mode_bank_full[:requested_modes]
+                mode_bank_world_full = mode_bank_world_full[:requested_modes]
+            else:
+                raise ValueError(
+                    f"Full mode bank size mismatch: got {mode_bank_full.shape[0]}, expected {self.full_num_modes}"
+                )
 
         self.full_num_modes = int(mode_bank_full.shape[0])
 
@@ -1591,6 +1596,8 @@ class ModeDecoder3(ModeDecoder):
 
         return outputs
 
+
+
 class SegModeDecoder3(ModeDecoder3):
 
     def __init__(self, config):
@@ -1799,24 +1806,16 @@ class SegModeDecoder3(ModeDecoder3):
         pred_all = mode_all + delta_all
         pred_world_all = self._postprocess_prediction(pred_all)
 
-        planner_scores, score_dict = rerank_candidates_pdm(
-            pred_world_all,
-            inputs,
-        )
-
-        best_idx = planner_scores.argmin(dim=1)
-        batch_idx = torch.arange(B, device=pred_world_all.device)
-        pred_best = pred_world_all[batch_idx, best_idx]
 
         outputs = {
-            "prediction": pred_best,
+            "prediction": None, # pred_best,
             "prediction_all": pred_world_all,
             "mode_all": self._postprocess_prediction(mode_all),
-            "candidate_scores": planner_scores,
-            "best_idx": best_idx,
+            "candidate_scores": None, # planner_scores,
+            "best_idx": None, # best_idx,
             "delta_seg": delta_seg,
             "pred_segments": pred_seg_all,
-            **score_dict,
+            # **score_dict,
         }
         # self.idx = draw(inputs, outputs, self.idx)
         return outputs

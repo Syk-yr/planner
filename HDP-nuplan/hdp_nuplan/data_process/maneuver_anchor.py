@@ -347,12 +347,12 @@ def visualize_all_anchors(
 # =========================================================
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--vis_path", type=str, default="/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/maneuver_anchor_vis_20_2.png")
+    parser.add_argument("--vis_path", type=str, default="/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/maneuver_anchor_vis_20_2_2.png")
     parser.add_argument("--max_files", type=int, default=None)
     parser.add_argument("--max_samples_per_bucket", type=int, default=100000)
     parser.add_argument("--data_root", type=str, default='/home/syk/workspace/Planner/dataset/nuplan/preprocess2')
     parser.add_argument("--list_json", type=str, default='/home/syk/workspace/Planner/HDP-nuplan/preprocess2.json')
-    parser.add_argument("--save_path", type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2.pt')
+    parser.add_argument("--save_path", type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2_2.pt')
     parser.add_argument("--seed", type=int, default=3407)
 
     parser.add_argument("--anchor_mode", type=str, default="k20", choices=["k32", "k64", "custom"])

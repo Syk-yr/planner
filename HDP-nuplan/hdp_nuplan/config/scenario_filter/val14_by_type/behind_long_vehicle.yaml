@@ -1,0 +1,34 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+scenario_types:
+  - behind_long_vehicle
+
+scenario_tokens:
+  - "137c4a602d535d1c"
+  - "081cc4dd40c559cc"
+  - "dadb50dd16e7550f"
+  - "a173bab5c7b9548c"
+  - "ac83bb7914fa5c49"
+  - "15416947b62a540e"
+  - "b1a7fccf043a542c"
+  - "470cb336d24754b4"
+  - "a81d831747125494"
+  - "63ef5aab300c5f09"
+  - "157d4bcf09955c0f"
+  - "3e4742ac900d5ecf"
+  - "eb93ad568896524c"
+  - "680e1ce48b255213"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

@@ -3,13 +3,18 @@ import torch.nn as nn
 
 from hdp_nuplan.model.module.encoder import Encoder,JAEncoder,JASegEncoder
 from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder, ModeSegDecoder2,ModeDecoder,JAModeDecoder,ModeDecoder3,SegModeDecoder3
+from hdp_nuplan.model.module.drift_decoder2 import ModeDecoder23, SegModeDecoder23, TimeSegModeDecoder23
 
 
 class Hyper_Drift_Planner(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.encoder = Hyper_Drift_Planner_Encoder(config)
-        self.decoder = Hyper_Drift_Planner_Decoder(config)
+        DECODER2 = getattr(config, "DECODER2", False)
+        if DECODER2:
+            self.decoder = Hyper_Drift_Planner_Decoder2(config)
+        else:
+            self.decoder = Hyper_Drift_Planner_Decoder(config)
 
         # CFG settings
         self.cfg_prob = float(getattr(config, "cfg_prob", 0.3))
@@ -281,6 +286,26 @@ class Hyper_Drift_Planner_Decoder(nn.Module):
         else:
             self.decoder = Decoder(config)
             print("Decoder: Decoder")
+
+    def forward(self, encoder_outputs, inputs):
+        return self.decoder(encoder_outputs, inputs)
+
+
+class Hyper_Drift_Planner_Decoder2(nn.Module):
+    def __init__(self, config):
+        super().__init__()
+
+        is_seg_decoder = getattr(config, "is_seg_decoder", False)
+        
+        if is_seg_decoder:
+            if getattr(config, "seg_tokenization", "vector") == "time":
+                self.decoder = TimeSegModeDecoder23(config)
+                print("Decoder: TimeSegModeDecoder23")
+            else:
+                self.decoder = SegModeDecoder23(config)
+                print("Decoder: SegModeDecoder23")
+        else:
+            self.decoder = ModeDecoder23(config)
 
     def forward(self, encoder_outputs, inputs):
         return self.decoder(encoder_outputs, inputs)

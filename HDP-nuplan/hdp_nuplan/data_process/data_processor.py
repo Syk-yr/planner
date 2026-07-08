@@ -13,7 +13,7 @@ agent_future_process
 from hdp_nuplan.data_process.map_process import get_neighbor_vector_set_map, map_process
 from hdp_nuplan.data_process.ego_process import get_ego_past_array_from_scenario, get_ego_future_array_from_scenario, calculate_additional_ego_states,sampled_past_ego_states_to_array
 from hdp_nuplan.data_process.utils import convert_to_model_inputs
-
+from hdp_nuplan.data_process.pdm_label_builder import PDMLabelBuilder
 import os
 from typing import Optional, List
 
@@ -201,6 +201,16 @@ class DataProcessor2(object):
             'ROUTE_LANES': config.route_len
         }
 
+        self.enable_pdm_gt_label = getattr(config, "enable_pdm_gt_label", False)
+        self.pdm_label_builder = None
+        # if self.enable_pdm_gt_label:
+        #     self.pdm_label_builder = PDMLabelBuilder(
+        #         proposal_num_poses=getattr(config, "pdm_num_poses", 40),
+        #         proposal_interval=getattr(config, "pdm_interval", 0.1),
+        #         trajectory_num_poses=self.num_future_poses,
+        #         map_radius=getattr(config, "pdm_map_radius", 50.0),
+        #     )
+
     # Use for inference
     def observation_adapter(self, history_buffer, traffic_light_data, map_api, route_roadblock_ids, device='cpu'):
         ego_state_buffer = history_buffer.ego_state_buffer
@@ -316,15 +326,21 @@ class DataProcessor2(object):
 
             # Map
             route_roadblock_ids = scenario.get_route_roadblock_ids()
-            traffic_light_data = list(scenario.get_traffic_light_status_at_iteration(0))
+            raw_traffic_light_data = list(scenario.get_traffic_light_status_at_iteration(0))
 
-            if route_roadblock_ids != ['']:
+            has_valid_route = (
+                route_roadblock_ids is not None
+                and len(route_roadblock_ids) > 0
+                and route_roadblock_ids != ['']
+            )
+
+            if has_valid_route:
                 route_roadblock_ids = route_roadblock_correction(
                     ego_state, map_api, route_roadblock_ids
                 )
 
             coords, traffic_light_data, speed_limit, lane_route = get_neighbor_vector_set_map(
-                map_api, self._map_features, ego_coords, self._radius, traffic_light_data
+                map_api, self._map_features, ego_coords, self._radius, raw_traffic_light_data
             )
 
             vector_map = map_process(
@@ -339,6 +355,19 @@ class DataProcessor2(object):
                 self._max_points,
             )
 
+            pdm_gt_label = {}
+
+            if self.enable_pdm_gt_label and self.pdm_label_builder is not None and has_valid_route:
+                try:
+                    pdm_gt_label = self.pdm_label_builder.build_gt_label(
+                        scenario=scenario,
+                        route_roadblock_ids=route_roadblock_ids,
+                        traffic_light_data=raw_traffic_light_data,
+                    )
+                except Exception as e:
+                    pdm_gt_label = self.pdm_label_builder._empty_pdm_gt_label(str(e))
+            else:
+                pdm_gt_label = self.pdm_label_builder._empty_pdm_gt_label("pdm_disabled_or_empty_route")
             # ego & agents future
             ego_agent_future = get_ego_future_array_from_scenario(
                 scenario, ego_state, self.num_future_poses, self.future_time_horizon
@@ -379,6 +408,7 @@ class DataProcessor2(object):
                 "ego_past": ego_agent_past,
             }
             data.update(vector_map)
+            data.update(pdm_gt_label)
 
             saved_name = self.save_to_disk(self._save_dir, data)
             return saved_name

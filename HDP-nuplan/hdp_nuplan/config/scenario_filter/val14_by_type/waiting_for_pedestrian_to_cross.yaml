@@ -1,0 +1,73 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+scenario_types:
+  - waiting_for_pedestrian_to_cross
+
+scenario_tokens:
+  - "a657d9c0c5ac5d86"
+  - "b4e45738e3f85601"
+  - "8680af9e56b05175"
+  - "6d4ba74aba6d5722"
+  - "71d9e22cea3f5469"
+  - "28fc8dad42a25713"
+  - "88eb75d4ebc856d3"
+  - "cd94f6071141524f"
+  - "d145b19c2d0b541a"
+  - "94486171a0d0586a"
+  - "e1ee5cc0316a5b9d"
+  - "88b1d0e3a0f85a97"
+  - "d76bf6cad6775ab9"
+  - "4ed00530dda15620"
+  - "7f16af19af0f555c"
+  - "cbff64d4a3275eb2"
+  - "b20f8849949a5781"
+  - "b8ae3eb400ba5752"
+  - "f545b79ff3d553a0"
+  - "82317508dea55b9d"
+  - "ae126678b4a65269"
+  - "4064de4004385810"
+  - "2965e4c9734152d9"
+  - "2315ca6fdcf65ce0"
+  - "d1a170aad6bd527a"
+  - "993b14add9b3537a"
+  - "b43bd580ef6d5873"
+  - "a6177e5e80515a6f"
+  - "870683ea3c405397"
+  - "b3e8728bd5ce5340"
+  - "ef4fd9e246ca563f"
+  - "790824a2df935497"
+  - "e42b7a4f6bef538a"
+  - "0be4b33676df518b"
+  - "dc71315766a458aa"
+  - "aa729da77b7a5900"
+  - "7a578b7981a1532c"
+  - "a7be49306f3a511e"
+  - "23618ef975b35da4"
+  - "157675dfe46d564b"
+  - "6bd725d8fb4e569f"
+  - "d8258821fbf4567e"
+  - "f75ab608bc2d53c0"
+  - "1e5876a1d8045e46"
+  - "9ba46464c5d05ba4"
+  - "d02abcb2b018515d"
+  - "346f60e6d90b59bd"
+  - "3b8ed6209db55bce"
+  - "c7468120b03a56e7"
+  - "a9773766c9ac51b8"
+  - "2ddf1d019e4b560e"
+  - "1fc135287cce5f74"
+  - "37d66f4b3d735297"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

@@ -5,10 +5,10 @@ export HYDRA_FULL_ERROR=1
 # User Configuration Section
 ###################################
 # Set environment variables
-export NUPLAN_DEVKIT_ROOT="/root/HDP/nuplan-devkit"  # nuplan-devkit absolute path (e.g., "/home/user/nuplan-devkit")
-export NUPLAN_DATA_ROOT="/root/autodl-tmp/dataset"  # nuplan dataset absolute path (e.g. "/data")
-export NUPLAN_MAPS_ROOT="/root/autodl-tmp/dataset/maps" # nuplan maps absolute path (e.g. "/data/nuplan-v1.1/maps")
-export NUPLAN_EXP_ROOT="/root/autodl-tmp/dataset/exp" # nuplan experiment absolute path (e.g. "/data/nuplan-v1.1/exp")
+export NUPLAN_DEVKIT_ROOT="/root/planner/nuplan-devkit"  # nuplan-devkit absolute path (e.g., "/home/user/nuplan-devkit")
+export NUPLAN_DATA_ROOT="/root/autodl-tmp"  # nuplan dataset absolute path (e.g. "/data")
+export NUPLAN_MAPS_ROOT="/root/maps" # nuplan maps absolute path (e.g. "/data/nuplan-v1.1/maps")
+export NUPLAN_EXP_ROOT="/root/autodl-tmp/exp" # nuplan experiment absolute path (e.g. "/data/nuplan-v1.1/exp")
 
 # Dataset split to use
 # Options: 
@@ -25,27 +25,28 @@ CHALLENGE="closed_loop_reactive_agents"  # e.g., "closed_loop_nonreactive_agents
 ###################################
 
 
-BRANCH_NAME=hyper_diffusion_planner_nuplan
-ARGS_FILE=/root/HDP/HDP-nuplan/training_log/hyper-diffusion-planner-training/2026-03-14-00:02:22/args.json
-CKPT_FILE=/root/HDP/HDP-nuplan/training_log/hyper-diffusion-planner-training/2026-03-14-00:02:22/model_epoch_60_trainloss_0.0062.pth
+PLANNER=hyper_drift_planner # hyper_diffusion_planner # 
+BRANCH_NAME=${PLANNER}_nuplan
+PACK=/root/planner/training_log/2026-04-27-segmode3_mini
+ARGS_FILE=${PACK}/args.json
+CKPT_FILE=${PACK}/model_epoch_40_trainloss_0.0510.pth
 
 if [ "$SPLIT" == "val14" ]; then
     SCENARIO_BUILDER="nuplan"
 else
     SCENARIO_BUILDER="nuplan_challenge"
 fi
-SCENARIO_BUILDER="nuplan"
+
 echo "Processing $CKPT_FILE..."
 FILENAME=$(basename "$CKPT_FILE")
 FILENAME_WITHOUT_EXTENSION="${FILENAME%.*}"
 
-PLANNER=hyper_diffusion_planner
 
 python $NUPLAN_DEVKIT_ROOT/nuplan/planning/script/run_simulation.py \
     +simulation=$CHALLENGE \
     planner=$PLANNER \
-    planner.hyper_diffusion_planner.config.args_file=$ARGS_FILE \
-    planner.hyper_diffusion_planner.ckpt_path=$CKPT_FILE \
+    planner.${PLANNER}.config.args_file=$ARGS_FILE \
+    planner.${PLANNER}.ckpt_path=$CKPT_FILE \
     scenario_builder=$SCENARIO_BUILDER \
     scenario_filter=$SPLIT \
     experiment_uid=$PLANNER/$SPLIT/$BRANCH_NAME/${FILENAME_WITHOUT_EXTENSION}_$(date "+%Y-%m-%d-%H-%M-%S") \

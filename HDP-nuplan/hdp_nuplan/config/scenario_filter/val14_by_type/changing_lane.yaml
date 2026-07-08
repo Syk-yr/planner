@@ -1,0 +1,90 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+scenario_types:
+  - changing_lane
+
+scenario_tokens:
+  - "9dde07ed9e5455d3"
+  - "15455c755f3d5f8e"
+  - "dbbd1fdecb775d9d"
+  - "1d68dfeb693b526b"
+  - "c11cf83340ef57cf"
+  - "2d4fa9eb37155845"
+  - "9731e046e0425cdc"
+  - "a1c2c3c522b7573b"
+  - "9be7b4ef51ad537b"
+  - "c0a9f2a2cfd357c5"
+  - "b4199a4f019e5984"
+  - "457238fe173052e9"
+  - "08efd2bdb91d5b60"
+  - "bc9cc5644a0454b0"
+  - "b01531a0a9da5ec3"
+  - "b0ab4efe7be45584"
+  - "ba53f4f8b3f95f9e"
+  - "c1e1aa49ca6d5f5b"
+  - "e5030ab7fbc65617"
+  - "e52a507151b45124"
+  - "8bdf19ef1ae35709"
+  - "6c3c40f8dd8e5f5e"
+  - "363a2433837659dd"
+  - "0317b5f6ca155438"
+  - "4b3b50a9f58b5d79"
+  - "1bc4a5a636f7539a"
+  - "8d1cc9933b715e6c"
+  - "c0f1326b41465187"
+  - "fb7742eb940853b5"
+  - "95ab9a07a8f55760"
+  - "4146a5366b6c5248"
+  - "f958ec121f5a5287"
+  - "b145ce43a53b5d7b"
+  - "fee0a0e2c7f35b57"
+  - "b567e21dec475d16"
+  - "9ff7afcfadad597e"
+  - "b7e5b7dc41d95bf4"
+  - "53ebedd520395ec4"
+  - "984ee441b9cf51ea"
+  - "a3aca140c0bf5735"
+  - "1c06e56cf14a5066"
+  - "d7dce1fd382b5ae4"
+  - "f7b8320599e7561d"
+  - "8fc9474f19a35ab8"
+  - "30e0f8ea46375f52"
+  - "cb1fe18bace45263"
+  - "6786d11321ff5a38"
+  - "57b1c8e3ba6a5768"
+  - "99822c6ea67c5cb2"
+  - "b2ed684a0dd1594e"
+  - "c556f4bc6f165a76"
+  - "e9b30fc73b785460"
+  - "f5f241207ac8528c"
+  - "caaab29c36ef5bee"
+  - "a997150843765f15"
+  - "cd63e5191fb854c4"
+  - "bd4a927480be5f40"
+  - "b2ab7d150c1f5fa4"
+  - "48303bdf88815d47"
+  - "3bbe2bed3f6957ea"
+  - "42c42020703a5556"
+  - "8ac5e0919877529a"
+  - "7f8f161607df5291"
+  - "ed66148010795fd5"
+  - "504019ae3310580a"
+  - "36c985d6cfeb5ba6"
+  - "0dc096721b925852"
+  - "f40b8ada03b151e3"
+  - "49e45364d9d55b37"
+  - "d7f65016a6795d4e"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

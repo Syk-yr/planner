@@ -99,11 +99,16 @@ class DriftConfig:
     trajectory_reg_weight: float = 8.0
     diff_loss_weight: float = 0.0
 
-    # drifting-specific trajectory sub-losses
-    trajectory_smooth_xy_weight: float = 0.1
-    trajectory_smooth_heading_weight: float = 0.05
-    trajectory_velocity_weight: float = 0.2
-    drift_residual_weight: float = 0.05
+    planning_hybrid_loss: float = 0.1
+    hybrid_detach_window_size: int = 10
+    rec_weight: float = 1.0
+    drift_weight: float = 1.0
+    drift_temp: float = 0.05
+    use_feature_drift: bool = False
+    drift_feature_hidden_dim: int = 256
+    drift_feature_dim: int = 256
+    trajectory_mean: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    trajectory_std: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
 
     # =========================
     # EMA / training misc

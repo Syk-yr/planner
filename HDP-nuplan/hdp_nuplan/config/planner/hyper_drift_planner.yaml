@@ -7,9 +7,40 @@ hyper_drift_planner:
     _convert_: "all"
 
     args_file: ???
+    refine_trajectory_num_poses: 80
+    refine_trajectory_interval: 0.1
+    refine_proposal_num_poses: 40
+    refine_proposal_interval: 0.1
+    refine_speed_limit_fraction: [0.2, 0.4, 0.6, 0.8, 1.0]
+    refine_str_speed_limit_fraction: null
+    refine_fallback_target_velocity: 15.0
+    refine_str_fallback_target_velocity: 15.0
+    refine_min_gap_to_lead_agent: 1.0
+    refine_str_min_gap_to_lead_agent: 1.0
+    refine_headway_time: 1.5
+    refine_str_headway_time: 1.5
+    refine_accel_max: 1.5
+    refine_str_accel_max: 1.5
+    refine_decel_max: 3.0
+    refine_str_decel_max: 3.0
+    refine_pdm_lateral_offsets: null
+    refine_str_lateral_offsets: [-1.0, 1.0]
+    refine_lateral_offsets: null
+    refine_map_radius: 50.0
+    refine_debug_candidate_trajectories: false
+    refine_always_emergency_brake: true
+    refine_conservative_factor: 0.8
+    refine_comfort_weight: 10.0
+    refine_initstable_time: 8
+    refine_fail_fast: false
+    refine_log_interval: 50
 
     # guidance_fn: null
   ckpt_path: ???
+  scorer_ckpt_path: ???
+  enable_refine: False
+  render: False
+  save_dir: null
 
   past_trajectory_sampling:
     _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling

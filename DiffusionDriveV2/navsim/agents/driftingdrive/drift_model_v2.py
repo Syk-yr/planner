@@ -5,10 +5,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hdp_nuplan.model.diffusion_utils.drift import (
+    drifting_loss,
+    drifting_loss_in_feature_space,
+    TrajectoryFeatureEncoder,
+)
 from navsim.agents.driftingdrive.drift_config import DriftConfig
 from navsim.agents.driftingdrive.drift_backbone import TransfuserBackbone
 from navsim.agents.driftingdrive.drift_features import BoundingBox2DIndex
-from navsim.common.enums import StateSE2Index
 from navsim.agents.driftingdrive.modules.blocks import (
     linear_relu_ln,
     GridSampleCrossBEVAttention,
@@ -273,12 +277,12 @@ class DriftingTransformerDecoderLayer(nn.Module):
         self.base_head = nn.Sequential(
             nn.Linear(config.tf_d_model, config.tf_d_ffn),
             nn.ReLU(),
-            nn.Linear(config.tf_d_ffn, 3),
+            nn.Linear(config.tf_d_ffn, 4),
         )
         self.drift_head = nn.Sequential(
             nn.Linear(config.tf_d_model, config.tf_d_ffn),
             nn.ReLU(),
-            nn.Linear(config.tf_d_ffn, 3),
+            nn.Linear(config.tf_d_ffn, 4),
         )
 
     def forward(
@@ -355,6 +359,7 @@ class DriftingTransformerDecoder(nn.Module):
         scene_tokens: torch.Tensor,
         agents_query: torch.Tensor,
         ego_query: torch.Tensor,
+        traj_points_fn,
     ):
         traj_points = init_traj_points
         all_traj = []
@@ -369,8 +374,9 @@ class DriftingTransformerDecoder(nn.Module):
                 agents_query=agents_query,
                 ego_query=ego_query,
             )
+            traj_out[..., 2:4] = F.normalize(traj_out[..., 2:4], dim=-1)
             all_traj.append(traj_out)
-            traj_points = traj_out[..., :2].detach()
+            traj_points = traj_points_fn(traj_out).detach()
 
         return traj_feature, all_traj
 
@@ -415,7 +421,7 @@ class DriftingTrajectoryHead(nn.Module):
         self._init_traj_head = nn.Sequential(
             nn.Linear(d_model, d_ffn),
             nn.ReLU(),
-            nn.Linear(d_ffn, 3),
+            nn.Linear(d_ffn, 4),
         )
 
         decoder_layer = DriftingTransformerDecoderLayer(
@@ -426,11 +432,57 @@ class DriftingTrajectoryHead(nn.Module):
         )
         self._decoder = DriftingTransformerDecoder(decoder_layer, num_layers=3)
 
-        self._vel_head = nn.Sequential(
-            nn.Linear(d_model, d_ffn),
-            nn.ReLU(),
-            nn.Linear(d_ffn, 2),
-        )
+        mean = torch.tensor(config.trajectory_mean, dtype=torch.float32).view(1, 1, 4)
+        std = torch.tensor(config.trajectory_std, dtype=torch.float32).view(1, 1, 4)
+        self.register_buffer("_traj_mean", mean)
+        self.register_buffer("_traj_std", std)
+        self._hybrid_detach_window_size = config.hybrid_detach_window_size
+        self._rec_weight = config.rec_weight
+        self._drift_weight = config.drift_weight
+        self._drift_temp = config.drift_temp
+        self._use_feature_drift = config.use_feature_drift
+        if self._use_feature_drift:
+            self._traj_feature_encoder = TrajectoryFeatureEncoder(
+                future_len=num_poses,
+                input_dim=4,
+                hidden_dim=config.drift_feature_hidden_dim,
+                out_dim=config.drift_feature_dim,
+            )
+        else:
+            self._traj_feature_encoder = None
+
+    def _normalize_traj(self, traj: torch.Tensor) -> torch.Tensor:
+        return (traj - self._traj_mean.to(traj.device)) / self._traj_std.to(traj.device)
+
+    def _inverse_normalize_traj(self, traj: torch.Tensor) -> torch.Tensor:
+        return traj * self._traj_std.to(traj.device) + self._traj_mean.to(traj.device)
+
+    def _trajectory_to_increment(self, trajectory: torch.Tensor) -> torch.Tensor:
+        delta_xy = torch.cat([trajectory[:, :1, :2], trajectory[:, 1:, :2] - trajectory[:, :-1, :2]], dim=1)
+        heading = trajectory[..., 2]
+        return torch.cat([delta_xy, torch.cos(heading)[..., None], torch.sin(heading)[..., None]], dim=-1)
+
+    def _increment_to_trajectory(self, increments: torch.Tensor) -> torch.Tensor:
+        increments = self._inverse_normalize_traj(increments)
+        position = torch.cumsum(increments[..., :2], dim=1)
+        heading = torch.atan2(increments[..., 3], increments[..., 2])[..., None]
+        return torch.cat([position, heading], dim=-1)
+
+    def _points_from_increment(self, increments: torch.Tensor) -> torch.Tensor:
+        increments = self._inverse_normalize_traj(increments)
+        return torch.cumsum(increments[..., :2], dim=1)
+
+    def _detached_integral(self, delta_xy: torch.Tensor) -> torch.Tensor:
+        if self._hybrid_detach_window_size <= 0:
+            return torch.cumsum(delta_xy, dim=1)
+        outputs = []
+        running = torch.zeros_like(delta_xy[:, 0])
+        for step in range(delta_xy.shape[1]):
+            running = running + delta_xy[:, step]
+            outputs.append(running)
+            if (step + 1) % self._hybrid_detach_window_size == 0:
+                running = running.detach()
+        return torch.stack(outputs, dim=1)
 
     def _build_scene_tokens(
         self,
@@ -470,30 +522,25 @@ class DriftingTrajectoryHead(nn.Module):
         scene_tokens = self._build_scene_tokens(keyval, bev_feature, status_encoding)
 
         init_traj = self._init_traj_head(traj_tokens)
-        init_traj[..., StateSE2Index.X] = init_traj[..., StateSE2Index.X].tanh() * 32.0
-        init_traj[..., StateSE2Index.Y] = init_traj[..., StateSE2Index.Y].tanh() * 32.0
-        init_traj[..., StateSE2Index.HEADING] = init_traj[..., StateSE2Index.HEADING].tanh() * np.pi
+        init_traj[..., 2:4] = F.normalize(init_traj[..., 2:4], dim=-1)
 
         traj_feature, traj_list = self._decoder(
             traj_feature=traj_tokens,
-            init_traj_points=init_traj[..., :2],
+            init_traj_points=self._points_from_increment(init_traj),
             bev_feature=bev_feature,
             bev_spatial_shape=bev_spatial_shape,
             scene_tokens=scene_tokens,
             agents_query=agents_query,
             ego_query=ego_query,
+            traj_points_fn=self._points_from_increment,
         )
 
-        traj = traj_list[-1]
-        traj[..., StateSE2Index.X] = traj[..., StateSE2Index.X].tanh() * 32.0
-        traj[..., StateSE2Index.Y] = traj[..., StateSE2Index.Y].tanh() * 32.0
-        traj[..., StateSE2Index.HEADING] = traj[..., StateSE2Index.HEADING].tanh() * np.pi
-
-        vel = self._vel_head(traj_feature)
+        traj_norm = traj_list[-1]
+        traj = self._increment_to_trajectory(traj_norm)
 
         return {
             "trajectory": traj,
-            "trajectory_velocity": vel,
+            "trajectory_norm": traj_norm,
             "trajectory_latent": traj_feature,
             "trajectory_all_layers": traj_list,
         }
@@ -503,37 +550,39 @@ class DriftingTrajectoryHead(nn.Module):
         predictions: Dict[str, torch.Tensor],
         targets: Dict[str, torch.Tensor],
     ) -> Dict[str, torch.Tensor]:
-        pred_traj = predictions["trajectory"]
         gt_traj = targets["trajectory"]
+        gt_norm = self._normalize_traj(self._trajectory_to_increment(gt_traj))
+        pred_norm = predictions["trajectory_norm"]
 
-        loss_traj = F.l1_loss(pred_traj, gt_traj)
-
-        if pred_traj.shape[1] > 1:
-            pred_delta_xy = pred_traj[:, 1:, :2] - pred_traj[:, :-1, :2]
-            loss_smooth_xy = pred_delta_xy.abs().mean()
-
-            pred_delta_heading = pred_traj[:, 1:, 2] - pred_traj[:, :-1, 2]
-            loss_smooth_heading = pred_delta_heading.abs().mean()
+        loss_ego_rec = F.l1_loss(pred_norm, gt_norm) * self._rec_weight
+        if self._use_feature_drift:
+            loss_drift = drifting_loss_in_feature_space(
+                pred_norm,
+                gt_norm,
+                self._traj_feature_encoder,
+                temp=self._drift_temp,
+                drift_weight=self._drift_weight,
+            )
         else:
-            loss_smooth_xy = pred_traj.new_tensor(0.0)
-            loss_smooth_heading = pred_traj.new_tensor(0.0)
+            loss_drift = drifting_loss(
+                pred_norm,
+                gt_norm,
+                temp=self._drift_temp,
+                drift_weight=self._drift_weight,
+            )
 
-        if gt_traj.shape[1] > 1:
-            gt_vel = gt_traj[:, 1:, :2] - gt_traj[:, :-1, :2]
-            pred_vel = predictions["trajectory_velocity"][:, :-1, :]
-            loss_vel = F.l1_loss(pred_vel, gt_vel)
-        else:
-            loss_vel = pred_traj.new_tensor(0.0)
-
-        total_loss = loss_traj + 0.1 * loss_smooth_xy + 0.05 * loss_smooth_heading + 0.2 * loss_vel
+        pred_increment = self._inverse_normalize_traj(pred_norm)
+        pred_xy = self._detached_integral(pred_increment[..., :2])
+        loss_hybrid = torch.sum((pred_xy - gt_traj[..., :2]) ** 2, dim=-1).mean()
+        total_loss = loss_ego_rec + loss_drift
 
         return {
             "trajectory_loss": total_loss,
+            "trajectory_hybrid_loss": loss_hybrid,
             "trajectory_loss_dict": {
-                "trajectory_loss_reg": loss_traj,
-                "trajectory_loss_smooth_xy": loss_smooth_xy,
-                "trajectory_loss_smooth_heading": loss_smooth_heading,
-                "trajectory_loss_velocity": loss_vel,
+                "trajectory_loss_rec": loss_ego_rec,
+                "trajectory_loss_drift": loss_drift,
+                "trajectory_loss_hybrid": loss_hybrid,
             },
         }
 
@@ -558,6 +607,7 @@ class DriftingTrajectoryHead(nn.Module):
 
         output = {
             "trajectory": pred["trajectory"],
+            "trajectory_norm": pred["trajectory_norm"],
         }
 
         if self.training and targets is not None:

@@ -148,7 +148,7 @@ def _official_cdist(x: torch.Tensor, y: torch.Tensor, eps: float = 1e-8) -> torc
     return torch.sqrt(torch.clamp(sq_dist, min=eps))
 
 
-def official_drift_loss(
+def official_drift_target(
     gen: torch.Tensor,
     fixed_pos: torch.Tensor,
     fixed_neg: Optional[torch.Tensor] = None,
@@ -156,9 +156,9 @@ def official_drift_loss(
     weight_pos: Optional[torch.Tensor] = None,
     weight_neg: Optional[torch.Tensor] = None,
     R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
-) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
     """
-    Official-style drifting loss.
+    Build the frozen official-style drifting target.
 
     Args:
         gen:        [B, C_g, S]
@@ -168,7 +168,8 @@ def official_drift_loss(
         R_list:     multiple temperatures
 
     Returns:
-        loss_per_batch: [B]
+        target:       [B, C_g, S], in the same unscaled space as gen
+        scale_inputs: scalar tensor used by the official normalized loss
         info: dict of scalar tensors, including scale and per-temperature force norms
     """
     assert gen.dim() == 3, f"gen must be [B, C_g, S], got {tuple(gen.shape)}"
@@ -259,14 +260,54 @@ def official_drift_loss(
 
         goal_scaled = old_gen_scaled + force_across_R
 
-    # optimize toward the frozen drifted target
-    gen_scaled = gen / scale_inputs.detach()
-    diff = gen_scaled - goal_scaled.detach()
-    loss_per_batch = (diff ** 2).mean(dim=(-1, -2))  # [B]
+        target = goal_scaled * scale_inputs
 
-    # return scalar logs
     info = {
         k: (v.mean() if isinstance(v, torch.Tensor) else torch.tensor(float(v), device=gen.device))
         for k, v in info.items()
     }
+    return target.detach(), scale_inputs.detach(), info
+
+
+def official_drift_loss(
+    gen: torch.Tensor,
+    fixed_pos: torch.Tensor,
+    fixed_neg: Optional[torch.Tensor] = None,
+    weight_gen: Optional[torch.Tensor] = None,
+    weight_pos: Optional[torch.Tensor] = None,
+    weight_neg: Optional[torch.Tensor] = None,
+    R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """
+    Official-style drifting loss.
+
+    Args:
+        gen:        [B, C_g, S]
+        fixed_pos:  [B, C_p, S]
+        fixed_neg:  [B, C_n, S] or None
+        weight_*:   [B, C_*] or None
+        R_list:     multiple temperatures
+
+    Returns:
+        loss_per_batch: [B]
+        info: dict of scalar tensors, including scale and per-temperature force norms
+    """
+    assert gen.dim() == 3, f"gen must be [B, C_g, S], got {tuple(gen.shape)}"
+
+    target, scale_inputs, info = official_drift_target(
+        gen=gen,
+        fixed_pos=fixed_pos,
+        fixed_neg=fixed_neg,
+        weight_gen=weight_gen,
+        weight_pos=weight_pos,
+        weight_neg=weight_neg,
+        R_list=R_list,
+    )
+
+    # optimize toward the frozen drifted target
+    gen = gen.float()
+    gen_scaled = gen / scale_inputs.detach()
+    diff = gen_scaled - (target / scale_inputs.detach()).detach()
+    loss_per_batch = (diff ** 2).mean(dim=(-1, -2))  # [B]
+
     return loss_per_batch, info

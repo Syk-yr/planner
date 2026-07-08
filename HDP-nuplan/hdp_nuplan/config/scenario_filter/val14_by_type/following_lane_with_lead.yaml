@@ -1,0 +1,35 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: "all"
+
+scenario_types:
+  - following_lane_with_lead
+
+scenario_tokens:
+  - "1a9aa434305b551b"
+  - "7f52eb0df56b536d"
+  - "53e9d4fd576f5955"
+  - "7426524f502552e0"
+  - "8bd63e2b025d5e38"
+  - "d4dab678b1f4542d"
+  - "ceade829ae42587d"
+  - "9f97c852a33c5df5"
+  - "1f463bd4f9a85923"
+  - "5d91ff45ef9d568f"
+  - "7c59b23242215b68"
+  - "179eadc7228f54ed"
+  - "bdbec8db87c05b88"
+  - "401700a7aa2d5afd"
+  - "89f3b2c5f2755984"
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: 15
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

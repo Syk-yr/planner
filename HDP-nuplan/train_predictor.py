@@ -1,4 +1,5 @@
 import os
+from numpy import True_
 import torch
 import argparse
 from torch import optim
@@ -8,8 +9,9 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from hdp_nuplan.model.hyper_diffusion_planner import Hyper_Diffusion_Planner
 from hdp_nuplan.model.hyper_drift_planner import Hyper_Drift_Planner
+from hdp_nuplan.model.score_head import Mode_Scorer, PDM_Mode_Scorer, Safety_Gated_Mode_Scorer
 
-from hdp_nuplan.utils.train_utils import set_seed, save_model, resume_model
+from hdp_nuplan.utils.train_utils import set_seed, save_model, resume_model, resume_for_scorer_training, get_ckpt_dir
 from hdp_nuplan.utils.normalizer import ObservationNormalizer, StateNormalizer
 from hdp_nuplan.utils.lr_schedule import CosineAnnealingWarmUpRestarts
 from hdp_nuplan.utils.tb_log import TensorBoardLogger as Logger
@@ -102,37 +104,49 @@ def get_args():
     parser.add_argument('--rec_weight', type=float, default=1.0)
     parser.add_argument('--drift_weight', type=float, default=0.05)
     parser.add_argument('--drift_rec_ratio', type=float, default=0.3)
-    parser.add_argument('--temperatures', type=float, nargs='+', default=[0.1, 0.5, 1.0])
+    parser.add_argument('--temperatures', type=float, nargs='+', default=[0.02, 0.05, 0.2])
     parser.add_argument('--use_feature_drift', default=False, type=boolean)
     parser.add_argument('--soft_bog_tau', type=float, default=0.2)
     parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
+    parser.add_argument('--DECODER2', type=boolean, default=True)
+    parser.add_argument('--use_drift_obj', type=boolean, default=True)
+    parser.add_argument('--use_bridge_prior', type=boolean, default=True)
+    parser.add_argument('--prior_type', type=str, default='anchor_gaussian', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
     
-    parser.add_argument('--anchor_path', type=str, default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_mini.pt',)
+    
+    parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2_astd.pt',)
     parser.add_argument('--num_modes', type=int, default=20)
     parser.add_argument('--gen_per_label', type=int, default=-1)
     parser.add_argument('--use_cfg_cond', type=boolean, default=False)
+    parser.add_argument('--pred_neighbor_weight', type=float, default=0.05)
+    parser.add_argument('--use_pred_neighbor', type=boolean, default=False)
+    parser.add_argument('--mode_cls_weight', type=float, default=0.1)
     
-    parser.add_argument('--enable_attn_dist', type=boolean, default=True)
-    parser.add_argument('--enable_anchor_dist', type=boolean, default=True)
+    parser.add_argument('--enable_attn_dist', type=boolean, default=False)
+    parser.add_argument('--enable_anchor_dist', type=boolean, default=False)
+    parser.add_argument('--ARM', type=boolean, default=False)
+    parser.add_argument('--arm_rec_weight', type=float, default=0.1)
+    parser.add_argument('--use_top_supervision', type=boolean, default=True)
     
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
     parser.add_argument('--residual_drift_loss', type=boolean, default=True)
-    parser.add_argument('--mode_cls_weight', type=float, default=0.01)
+    
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
-    parser.add_argument('--mode_uniform_weight', type=float, default=0.4)
+    parser.add_argument('--mode_uniform_weight', type=float, default=0.1)
     parser.add_argument('--mode_infer_cls_weight', type=float, default=0.25)
     parser.add_argument('--use_scence', type=boolean, default=True)
-    parser.add_argument('--res_reg_weight', type=float, default=0.01)
+    parser.add_argument('--res_reg_weight', type=float, default=0.0)
     parser.add_argument('--detach_dit_for_score', type=boolean, default=True)
     parser.add_argument('--noise_std', type=float, default=0.1)
-    parser.add_argument('--feasibility_weight', type=float, default=0.05)
+    parser.add_argument('--feasibility_weight', type=float, default=0.0)
     parser.add_argument('--feasibility_smooth_weight', type=float, default=1.0)
     parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
     parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--is_seg_decoder', type=boolean, default=True)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
+    parser.add_argument("--seg_tokenization",type=str,default="vector",choices=["vector", "time"],)
     parser.add_argument('--consistency_weight', type=float, default=0.1)
     parser.add_argument('--assemble_method', type=str, default="linear")
     parser.add_argument('--use_ego_cond', type=boolean, default=False)
@@ -154,6 +168,9 @@ def get_args():
     parser.add_argument('--use_ja', type=boolean, default=False)
     parser.add_argument('--use_post_fusion', type=boolean, default=True)
     parser.add_argument('--epoch', type=int, default=0)
+    parser.add_argument('--train_scorer', type=boolean, default=False)
+    parser.add_argument("--scorer_type",type=str,default="safety",choices=["gt", "pdm", "safety"],)
+    parser.add_argument("--pdm_hybrid_gt_weight", type=float, default=0.0)
 
     # distributed training parameters
     parser.add_argument('--ddp', default=True, type=boolean, help='use ddp or not')
@@ -189,13 +206,17 @@ def model_training(args):
         print("Use device: {}".format(args.device))
 
         if args.resume_model_path is not None:
-            save_path = args.resume_model_path
+            save_path = get_ckpt_dir(args.resume_model_path)
         else:
             from datetime import datetime
-            time = datetime.now()
-            time = time.strftime("%Y-%m-%d-%H:%M:%S")
+            time = datetime.now().strftime("%Y-%m-%d-%H:%M:%S")
+
+            if args.train_scorer:
+                args.name = args.name + "-scorer"
 
             save_path = f"{args.save_dir}/training_log/{args.name}/{time}/"
+
+        if global_rank == 0:
             os.makedirs(save_path, exist_ok=True)
 
         # Save args
@@ -229,37 +250,54 @@ def model_training(args):
     # set up model
     planner = Hyper_Diffusion_Planner(args) if args.planner_type == 'diffusion' else Hyper_Drift_Planner(args)
     planner = planner.to(rank if args.device == 'cuda' else args.device)
-    if global_rank == 0:
-        print("Encoder Model Params: {}".format(sum(p.numel() for p in planner.encoder.parameters())))
-        print("Decoder Model Params: {}".format(sum(p.numel() for p in planner.decoder.parameters())))
-        print("drift_net Model Params: {}".format(sum(p.numel() for p in planner.decoder.decoder.drift_net.blocks.parameters())))
-    if args.ddp:
-        planner = DDP(planner, device_ids=[rank])
+    mode_scorer = None
+    if args.train_scorer:
+        has_scorer = False
+        if args.scorer_type == "pdm":
+            mode_scorer = PDM_Mode_Scorer(args).to(rank if args.device == "cuda" else args.device)
+        elif args.scorer_type == "safety":
+            mode_scorer = Safety_Gated_Mode_Scorer(args).to(rank if args.device == "cuda" else args.device)
+        else:
+            mode_scorer = Mode_Scorer(args).to(rank if args.device == "cuda" else args.device)
+        planner, mode_scorer, _, _, init_epoch, wandb_id, _, has_scorer = \
+            resume_for_scorer_training(args.resume_model_path, planner, mode_scorer,None,None,None,args.device,True)
+        for p in planner.parameters():
+            p.requires_grad_(False)
+        planner.eval()
+        if not has_scorer:
+            init_epoch = 0
+            wandb_id = None
+        if args.ddp:
+            mode_scorer = DDP(mode_scorer, device_ids=[rank])
 
-    if args.use_ema:
-        model_ema = ModelEma(
-            planner,
-            decay=0.999,
-            device=args.device,
-        )
-    
-    if global_rank == 0:
-        print("Model Params: {}".format(sum(p.numel() for p in ddp.get_model(planner, args.ddp).parameters())))
-        
-
-    # optimizer
-    params = [{'params': ddp.get_model(planner, args.ddp).parameters(), 'lr': args.learning_rate}]
-
-    optimizer = optim.AdamW(params)
-    scheduler = CosineAnnealingWarmUpRestarts(optimizer, train_epochs, args.warm_up_epoch)
-
-    if args.resume_model_path is not None:
-        print(f"Model loaded from {args.resume_model_path}")
-        planner, optimizer, scheduler, init_epoch, wandb_id, model_ema = resume_model(args.resume_model_path, planner, optimizer, scheduler, model_ema, args.device)
+        optimizer = optim.AdamW([{"params": ddp.get_model(mode_scorer, args.ddp).parameters(), "lr": args.learning_rate}])
+        model_ema = ModelEma(mode_scorer, decay=0.999, device=args.device) if args.use_ema else None
+        scheduler = CosineAnnealingWarmUpRestarts(optimizer, train_epochs, args.warm_up_epoch)
     else:
-        init_epoch = 0
-        wandb_id = None
+        if args.ddp:
+            planner = DDP(planner, device_ids=[rank])
+        optimizer = optim.AdamW([{'params': ddp.get_model(planner, args.ddp).parameters(), 'lr': args.learning_rate}])
+        if global_rank == 0:
+            print("Model Params: {}".format(sum(p.numel() for p in ddp.get_model(planner, args.ddp).parameters())))
+        scheduler = CosineAnnealingWarmUpRestarts(optimizer, train_epochs, args.warm_up_epoch)
+        model_ema = ModelEma(planner,decay=0.999,device=args.device,) if args.use_ema else None
+        if args.resume_model_path is not None:
+            print(f"Model loaded from {args.resume_model_path}")
+            planner, optimizer, scheduler, init_epoch, wandb_id, model_ema = resume_model(args.resume_model_path, planner, optimizer, scheduler, model_ema, args.device)
+        else:
+            init_epoch = 0
+            wandb_id = None
+    
 
+    if global_rank == 0:
+        planner_is_ddp = args.ddp and (not args.train_scorer)
+        raw_planner = ddp.get_model(planner, planner_is_ddp)
+
+        print("Encoder Model Params: {}".format(sum(p.numel() for p in raw_planner.encoder.parameters())))
+        print("Decoder Model Params: {}".format(sum(p.numel() for p in raw_planner.decoder.parameters())))
+        if hasattr(raw_planner.decoder.decoder, "drift_net"):
+            print("drift_net Model Params: {}".format(sum(p.numel() for p in raw_planner.decoder.decoder.drift_net.blocks.parameters())))     
+        
     # logger
     wandb_logger = Logger(args.name, args.notes, args, wandb_resume_id=wandb_id, save_path=save_path, rank=global_rank) 
 
@@ -275,17 +313,20 @@ def model_training(args):
         if args.planner_type == 'diffusion':
             train_loss, train_total_loss = train_epoch(train_loader, planner, optimizer, args, model_ema, aug)
         else:
-            train_loss, train_total_loss = train_drift_epoch(train_loader, planner, optimizer, args, model_ema, aug)
+            train_loss, train_total_loss = train_drift_epoch(train_loader, planner, optimizer, args, model_ema, aug, mode_scorer)
 
         if global_rank == 0:
             lr_dict = {'lr': optimizer.param_groups[0]['lr']}
             wandb_logger.log_metrics({f"train_loss/{k}": v for k, v in train_loss.items()}, step=epoch+1)
             wandb_logger.log_metrics({f"lr/{k}": v for k, v in lr_dict.items()}, step=epoch+1)
-
             if (epoch+1) % args.save_utd == 0:
                 # save model at the end of epoch
-                save_model(planner, optimizer, scheduler, save_path, epoch, train_total_loss, wandb_logger.id, model_ema.ema)
-                print(f"Model saved in {save_path}\n")
+                if args.train_scorer:
+                    save_model(planner, optimizer, scheduler, save_path, epoch, train_total_loss, wandb_logger.id, ema=None, scorer=mode_scorer, scorer_ema=model_ema.ema)
+                else:
+                    save_model(planner, optimizer, scheduler, save_path, epoch, train_total_loss, wandb_logger.id, model_ema.ema)
+                    print(f"Model saved in {save_path}\n")
+                
 
         scheduler.step()
         train_sampler.set_epoch(epoch + 1)

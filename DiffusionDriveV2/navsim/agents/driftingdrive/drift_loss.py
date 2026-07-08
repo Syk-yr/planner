@@ -23,6 +23,11 @@ def drift_loss(
     else:
         trajectory_loss = F.l1_loss(predictions["trajectory"], targets["trajectory"])
 
+    trajectory_hybrid_loss = predictions.get(
+        "trajectory_hybrid_loss",
+        torch.tensor(0.0, device=trajectory_loss.device),
+    )
+
     if "agent_states" in predictions and "agent_labels" in predictions:
         agent_class_loss, agent_box_loss = _agent_loss(targets, predictions, config)
     else:
@@ -40,8 +45,10 @@ def drift_loss(
     # compatibility: keep diffusion_loss key if some trainer/logger expects it
     diffusion_loss = predictions.get("diffusion_loss", torch.tensor(0.0, device=trajectory_loss.device))
 
+    planner_loss = trajectory_loss + config.planning_hybrid_loss * trajectory_hybrid_loss
+
     total_loss = (
-        config.trajectory_weight * trajectory_loss
+        config.trajectory_weight * planner_loss
         + config.diff_loss_weight * diffusion_loss
         + config.agent_class_weight * agent_class_loss
         + config.agent_box_weight * agent_box_loss
@@ -51,6 +58,7 @@ def drift_loss(
     loss_dict = {
         "loss": total_loss,
         "trajectory_loss": config.trajectory_weight * trajectory_loss,
+        "trajectory_hybrid_loss": config.trajectory_weight * config.planning_hybrid_loss * trajectory_hybrid_loss,
         "diffusion_loss": config.diff_loss_weight * diffusion_loss,
         "agent_class_loss": config.agent_class_weight * agent_class_loss,
         "agent_box_loss": config.agent_box_weight * agent_box_loss,

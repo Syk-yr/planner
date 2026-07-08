@@ -95,6 +95,7 @@ def shuffle_json_list(input_path: str, output_path: str = None) -> None:
 
     # 打乱顺序
     random.shuffle(data)
+    data=data[:100000]
 
     # 确定输出路径
     if output_path is None:
@@ -109,6 +110,7 @@ def shuffle_json_list(input_path: str, output_path: str = None) -> None:
     print(f"打乱后的列表已保存到: {output_path}")
     print(f"原列表长度: {len(data)}")
 
+
 if __name__ == "__main__":
     # 请根据实际情况修改文件路径
     # input_files = ["/home/syk/workspace/Planner/dataset/nuplan/preprocess_boston.json", \
@@ -121,8 +123,8 @@ if __name__ == "__main__":
 
 
     # 使用示例
-    folder = '/home/syk/workspace/Planner/dataset/nuplan/preprocess_1'  # 例如：./myfolder 或 /home/user/docs
-    output = "/home/syk/workspace/Planner/GSSM/RawData/preprocess_1.json"  # 输出的JSON文件名
+    folder = '/home/syk/workspace/preprocess_mini'  # 例如：./myfolder 或 /home/user/docs
+    output = "/home/syk/workspace/Planner/HDP-nuplan/preprocess_mini.json"  # 输出的JSON文件名
 
     # 获取文件名（可根据需要修改参数）
     files = get_filenames(folder, recursive=True, full_path=False)

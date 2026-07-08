@@ -111,6 +111,7 @@ def drift_loss_func(
     norm: StateNormalizer,
     loss: Dict[str, Any],
     epoch = 0,
+    scorer = None,
 ):
     """
     Drift-based one-step trajectory generation loss.
@@ -129,7 +130,7 @@ def drift_loss_func(
             dict to be filled and returned
     """
     ego_future, neighbors_future, neighbor_future_mask = futures
-    del neighbors_future, neighbor_future_mask  # reserved for future extensions
+    # del neighbors_future, neighbor_future_mask  # reserved for future extensions
     ego_future_norm = build_normalized_ego_future(ego_future, norm)  # [B, T, 4]
     
     gt_traj = ego_future_norm
@@ -139,9 +140,27 @@ def drift_loss_func(
         **inputs,
         "sampled_trajectories": gt_traj,
         "joint_actor_valid_mask": joint_actor_valid_mask,
-        "epoch":epoch
+        "epoch": epoch,
+        "ego_future_gt": ego_future.detach(),
+        "neighbors_future_gt": neighbors_future.detach(),
+        "neighbors_future_mask": neighbor_future_mask.detach(),
     }
-    # with VizTracer(output_file="my_report.json"):
+
+    if scorer is not None:
+        with torch.no_grad():
+            _, decoder_output = model(merged_inputs)
+
+        raw_inputs_for_pdm = inputs.get("raw_inputs_for_pdm", None)
+
+        scorer_output = scorer(decoder_output, gt_traj, raw_inputs_for_pdm)
+
+        loss.update(scorer_output)
+        zero = torch.tensor(0.0, device=gt_traj.device)
+        loss["loss"] = scorer_output["loss"]
+        loss["ego_planning_scorer_loss"] = scorer_output["loss"]
+        return loss, decoder_output
+    
+    
     _, decoder_output = model(merged_inputs)
     device = decoder_output["loss"].device
     def zero():
@@ -163,12 +182,18 @@ def drift_loss_func(
     loss["ego_planning_resreg_loss"] = get_metric("loss_res_reg")
     loss["ego_planning_feas_loss"] = get_metric("loss_feas")
     loss["ego_planning_cls_loss"] = get_metric("loss_mode_cls")
+    loss["pred_neighbor_loss"] = get_metric("pred_neighbor_loss")
+    loss["loss_neighbor_future"] = get_metric("loss_neighbor_future")
+    loss["loss_neighbor_future_traj"] = get_metric("loss_neighbor_future_traj")
+    loss["loss_neighbor_future_risk"] = get_metric("loss_neighbor_future_risk")
+    loss["loss_neighbor_future_min_dist"] = get_metric("loss_neighbor_future_min_dist")
+    loss["neighbor_future_valid_num"] = get_metric("neighbor_future_valid_num")
 
     # ------------------------------------------------------------
     # refinement quality supervision / monitoring
     # ------------------------------------------------------------
     loss["mode_rec_mean"] = get_metric("mode_rec_mean")
-    loss["pred_rec_mean"] = get_metric("pred_rec_mean")
+    loss["pred_rec_mean"] = get_metric("pred_rec_mean") # 所有候选轨迹 pred_all 与 GT 轨迹之间 reconstruction error 的平均值。
     loss["best_mode_rec_mean"] = get_metric("best_mode_rec_mean")
     loss["best_pred_rec_mean"] = get_metric("best_pred_rec_mean")
     loss["mean_refine_improve"] = get_metric("mean_refine_improve")
@@ -185,6 +210,10 @@ def drift_loss_func(
     loss["candidate_residual_gen_norm"] = get_metric("candidate_residual_gen_norm")
     loss["candidate_residual_gap"] = get_metric("candidate_residual_gap")
     loss["candidate_residual_loss_std"] = get_metric("candidate_residual_loss_std")
+
+    for key, value in decoder_output.items():
+        if key.startswith("drift_"):
+            loss[key] = value if torch.is_tensor(value) else torch.tensor(float(value), device=device)
     
 
     if "mode_logits" in decoder_output:
@@ -217,7 +246,7 @@ def drift_loss_func(
         eye = torch.eye(M, device=device, dtype=torch.bool).unsqueeze(0)
 
         valid_pair_dist = traj_pair_dist.masked_select(~eye)
-        if valid_pair_dist.numel() > 0:
+        if valid_pair_dist.numel() > 0: # 所有不同候选轨迹之间的平均距离。
             loss["mode_traj_pairwise_dist_mean"] = valid_pair_dist.mean()
             loss["mode_traj_pairwise_dist_min"] = traj_pair_dist.masked_fill(eye, float("inf")).min(dim=-1).values.mean()
         else:
