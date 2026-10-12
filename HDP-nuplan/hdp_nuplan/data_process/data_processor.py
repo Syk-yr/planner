@@ -59,7 +59,7 @@ class DataProcessor(object):
         observation_buffer = history_buffer.observation_buffer # Past observations including the current
         neighbor_agents_past, neighbor_agents_types = sampled_tracked_objects_to_array_list(observation_buffer)
         static_objects, static_objects_types = sampled_static_objects_to_array_list(observation_buffer[-1])
-        _, neighbor_agents_past, _, static_objects = \
+        ego_agent_past, neighbor_agents_past, _, static_objects = \
             agent_past_process(ego_agent_past, neighbor_agents_past, neighbor_agents_types, self.num_agents, static_objects, static_objects_types, self.num_static, self.max_ped_bike, anchor_ego_state)
 
         '''
@@ -80,7 +80,10 @@ class DataProcessor(object):
 
         
         data = {"neighbor_agents_past": neighbor_agents_past[:, -21:],
-                "ego_current_state": np.array([0., 0., 1. ,0., 0, 0, 0., 0., 0., 0.], dtype=np.float32), # ego centric x, y, cos, sin, vx, vy, ax, ay, steering angle, yaw rate, we only use x, y, cos, sin during inference
+                # Keep online inference identical to preprocessing/training.  In
+                # particular, SegModeDecoder25 conditions on all ten values,
+                # including velocity, acceleration, steering and yaw rate.
+                "ego_current_state": ego_current_state,
                 "static_objects": static_objects}
         data.update(vector_map)
         data = convert_to_model_inputs(data, device)

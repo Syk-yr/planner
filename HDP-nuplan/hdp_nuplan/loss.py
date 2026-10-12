@@ -166,8 +166,11 @@ def drift_loss_func(
     def zero():
         return torch.tensor(0.0, device=device)
 
-    def get_metric(name: str):
-        return decoder_output[name] if name in decoder_output else zero()
+    def get_metric(*names: str):
+        for name in names:
+            if name in decoder_output:
+                return decoder_output[name]
+        return zero()
 
     pred_ego_norm = decoder_output["prediction"]      # [B, T, 4] during training
     # gt_norm = decoder_output["target"]            # [B, T, 4]

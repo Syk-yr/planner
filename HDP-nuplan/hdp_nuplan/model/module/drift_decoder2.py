@@ -1,6 +1,6 @@
 import torch
 import torch.nn.functional as F
-from hdp_nuplan.model.drift_utils.drift import official_drift_loss
+from hdp_nuplan.model.drift_utils.drift import official_drift_loss, official_drift_target
 from hdp_nuplan.model.module.utils import rerank_candidates_pdm, segment_starts, segmentize_full_modes, assemble_segments
 from hdp_nuplan.model.module.drift_transformer import DriftTransformer, DriftTransformerSegMode
 from hdp_nuplan.model.score_head import ModeARMReconstructionHead
@@ -27,6 +27,7 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
+        self.abs_drift_gate_strength = float(getattr(config, "abs_drift_gate_strength", 0.25))
         # -------------------------------------------------
         # Bridge residual drifting configs
         # -------------------------------------------------
@@ -464,26 +465,24 @@ class ModeDecoder23(ModeDecoder):
 
     def _compute_absolute_joint_drift_loss(
         self,
-        pred_all: torch.Tensor,      # [B, M, T, 4]
+        pred_all: torch.Tensor,      # [B, M, T, 4], final predicted trajectories
         gt_norm: torch.Tensor,       # [B, T, 4]
         loss_ego_rec: torch.Tensor,
+        mode_weight: torch.Tensor = None,  # [B, M], detached GT responsibility
     ):
-        """
-        Absolute trajectory joint drifting.
+        """Official drifting field in prediction space, with soft gradient gating.
 
-        gen       = pred trajectories
-        fixed_pos = GT trajectory
-
-        This is closer to the original Drifting Model formulation,
-        but with single-GT imitation data it may collapse multimodality.
+        All M modes remain in the attraction-repulsion field. Only the
+        *per-mode regression toward the frozen drift target* is reweighted.
+        This prevents one GT from supervising unrelated modes equally.
         """
         B, M, T, D = pred_all.shape
         S = T * D
+        gen = pred_all.reshape(B, M, S)
+        fixed_pos = gt_norm[:, None].reshape(B, 1, S)
 
-        gen = pred_all.reshape(B, M, S)               # [B, M, S]
-        fixed_pos = gt_norm[:, None].reshape(B, 1, S) # [B, 1, S]
-
-        loss_drift_vec, drift_info = official_drift_loss(
+        # Keep the original official force and stop-gradient target unchanged.
+        target, scale_inputs, drift_info = official_drift_target(
             gen=gen,
             fixed_pos=fixed_pos,
             fixed_neg=None,
@@ -492,31 +491,41 @@ class ModeDecoder23(ModeDecoder):
             weight_neg=None,
             R_list=self.temperatures,
         )
+        scale_inputs = scale_inputs.detach()
+        per_mode_loss = (gen.float() / scale_inputs - (target / scale_inputs).detach()).square().mean(dim=-1)  # [B, M]
 
-        raw_drift = loss_drift_vec.mean()
+        # Default: identical to official_drift_loss() under uniform weights.
+        weight = torch.full_like(per_mode_loss, 1.0 / M)
+        if mode_weight is not None:
+            if mode_weight.shape != (B, M):
+                raise ValueError(f"mode_weight must be [B={B}, M={M}], got {tuple(mode_weight.shape)}")
+            responsibility = mode_weight.detach().float().clamp_min(0.0)
+            responsibility = responsibility / responsibility.sum(dim=1, keepdim=True).clamp_min(1e-8)
+            gate = self.abs_drift_gate_strength
+            if not (0.0 <= gate <= 1.0):
+                raise ValueError("abs_drift_gate_strength must be within [0, 1]")
+            # 75% uniform + 25% responsibility by default; all modes retain
+            # a nonzero gradient, limiting single-GT mode collapse pressure.
+            weight = (1.0 - gate) * weight + gate * responsibility
+
+        raw_drift = (per_mode_loss * weight).sum(dim=1).mean()
 
         if self.drift_rec_ratio is None:
             drift_weight = self.drift_weight
         else:
-            target_ratio = float(self.drift_rec_ratio)
-            base_weight = float(self.drift_weight)
-            dynamic_weight = target_ratio * (
-                loss_ego_rec.detach() / (raw_drift.detach() + 1e-8)
-            )
-            drift_weight = max(min(base_weight, float(dynamic_weight.item())), 0.002)
-
+            dynamic_weight = float(self.drift_rec_ratio) * (loss_ego_rec.detach() / (raw_drift.detach() + 1e-8))
+            drift_weight = max(min(float(self.drift_weight), float(dynamic_weight.item())), 0.002)
         loss_drift = raw_drift * drift_weight
 
         if isinstance(drift_info, dict):
-            drift_info.update(
-                {
-                    "absolute_joint_raw": raw_drift.detach(),
-                    "absolute_gen_norm": gen.norm(dim=-1).mean().detach(),
-                }
-            )
-
+            drift_info.update({
+                "absolute_joint_raw": raw_drift.detach(),
+                "absolute_gen_norm": gen.detach().norm(dim=-1).mean(),
+                "absolute_gate_max": weight.max(dim=1).values.mean().detach(),
+                "absolute_gate_neff": (1.0 / weight.square().sum(dim=1)).mean().detach(),
+            })
         return loss_drift, drift_weight, drift_info
-        
+
     def _init_anchor_gaussian_std(self):
         std = None
 
@@ -588,6 +597,67 @@ class ModeDecoder23(ModeDecoder):
     def _expand_mode_bank_std_full(self, batch_size: int) -> torch.Tensor:
         return self.mode_bank_std_full[None].expand(batch_size, -1, -1, -1)
 
+    def _sample_bridge_lowfreq_noise(self, ref, sigma):
+        """Low-frequency Gaussian Bridge noise on incremental states [B, M, T, 4].
+
+        XY increments have zero temporal sum, preventing a random terminal
+        position drift. Bound the expected cumulative-position variance at
+        every time step by that of the original iid Gaussian noise.
+        """
+        B, M, T, D = ref.shape
+        calc_dtype = torch.float32 if ref.dtype in (torch.float16, torch.bfloat16) else ref.dtype
+        std = torch.as_tensor(sigma, device=ref.device, dtype=calc_dtype).expand(B, M, T, D)
+
+        raw_std = std
+
+        # Preserve the original 11-frame smoothing of the variance envelope.
+        window = min(11, T if T % 2 else T - 1)
+        if window > 1:
+            half = window // 2
+            power = std.square().permute(0, 1, 3, 2).reshape(B * M * D, 1, T)
+            power = F.avg_pool1d(
+                F.pad(power, (half, half), mode="replicate"),
+                kernel_size=window,
+                stride=1,
+            )
+            std = power.sqrt().reshape(B, M, D, T).permute(0, 1, 3, 2)
+
+        K = min(3, T)
+        t = torch.arange(T, device=ref.device, dtype=calc_dtype)
+        k = torch.arange(K, device=ref.device, dtype=calc_dtype)
+        basis = torch.cos(torch.pi * k[:, None] * (t[None, :] + 0.5) / T)
+        basis = basis / basis.square().sum(dim=0, keepdim=True).sqrt().clamp_min(1e-6)
+        eps = torch.randn(B, M, D, K, device=ref.device, dtype=calc_dtype)
+        z = torch.einsum("bmdk,kt->bmtd", eps, basis)
+        noise = z * std
+
+        # XY: eliminate the DC component *after* multiplying by sigma(t).
+        # This guarantees sum_t noise_xy(t) == 0 up to floating-point error.
+        noise_xy = noise[..., :2] - noise[..., :2].mean(dim=2, keepdim=True)
+
+        # Control position-space covariance, since XY represents increments.
+        # A[t,k] is the linear mapping from Gaussian coefficients to a
+        # zero-mean temporal increment sequence.
+        A = std[..., :2].unsqueeze(-1) * basis.T[None, None, :, None, :]
+        A = A - A.mean(dim=2, keepdim=True)
+
+        # Expected squared position deviation after integrating the new noise.
+        # For original iid Gaussian increments it equals cumsum_t sigma(t)^2.
+        colored_position_var = A.cumsum(dim=2).square().sum(dim=-1)
+        iid_position_var = raw_std[..., :2].square().cumsum(dim=2)
+
+        # Single deterministic scale per candidate and coordinate. Choose the
+        # largest gain that never exceeds the iid position variance at *any*
+        # time. This bounds intermediate drift, rather than the endpoint only.
+        max_colored_var = colored_position_var.amax(dim=2)
+        gain = (iid_position_var / colored_position_var.clamp_min(1e-12)).amin(dim=2).sqrt()
+        gain = torch.where(max_colored_var > 1e-12, gain, torch.zeros_like(gain))
+        noise_xy = noise_xy * gain[:, :, None, :]
+
+        # Keep the original low-frequency heading noise. Bridge renormalizes
+        # (cos, sin) after interpolation in _build_bridge_prior().
+        noise = torch.cat((noise_xy, noise[..., 2:]), dim=-1)
+        return noise.to(ref.dtype)
 
     def _sample_anchor_gaussian_prior(
         self,
@@ -616,6 +686,51 @@ class ModeDecoder23(ModeDecoder):
         elif self.prior_type == "anchor_gaussian":
             noise_all = _sample_scaled_noise()
             prior_all = mode_all + noise_all
+        elif self.prior_type == "anchor_gaussian2":
+            # Hybrid low-frequency prior: a common multiplicative speed factor
+            # plus a smooth additive residual for unrepresented directions.
+            # In particular, a zero-displacement anchor can now move.
+            _, M, T, _ = mode_all.shape
+            calc_dtype = torch.float32 if mode_all.dtype in (torch.float16, torch.bfloat16) else mode_all.dtype
+            anchor_xy = mode_all[..., :2].to(calc_dtype)
+            sigma_xy = sigma_all[..., :2].to(calc_dtype).clamp_min(0.0)
+
+            K = min(3, T)
+            t = torch.arange(T, device=mode_all.device, dtype=calc_dtype)
+            k = torch.arange(K, device=mode_all.device, dtype=calc_dtype)
+            basis = torch.cos(torch.pi * k[:, None] * (t[None, :] + 0.5) / T)
+            basis = basis / basis.square().sum(dim=0, keepdim=True).sqrt().clamp_min(1e-6)
+
+            # Independent low-frequency coefficients: 1 multiplicative field
+            # shared by x/y, and 2 additive fields (one per XY coordinate).
+            B0 = B // 2 if is_cfg_pair else B
+            eps = torch.randn(B0, M, 3, K, device=mode_all.device, dtype=calc_dtype)
+            if is_cfg_pair:
+                eps = torch.cat((eps, eps), dim=0)
+            z = torch.einsum("bmdk,kt->bmtd", eps, basis)
+            z_mul, z_add = z[..., 0], z[..., 1:3]
+
+            # Per-coordinate variance budget. Keep multiplicative variance
+            # <= sigma_xy^2 on *both* axes, leaving a nonnegative remainder.
+            anchor_power = anchor_xy.square().sum(dim=-1)
+            target_power = sigma_xy.square().sum(dim=-1)
+            q_energy = (target_power / anchor_power.clamp_min(1e-8)).sqrt()
+            axis_limit = torch.where(
+                anchor_xy.abs() > 1e-6,
+                sigma_xy / anchor_xy.abs().clamp_min(1e-6),
+                torch.full_like(sigma_xy, float("inf")),
+            )
+            q = torch.minimum(q_energy, axis_limit.min(dim=-1).values).clamp(0.0, 0.25)
+            mul_std_xy = q[..., None] * anchor_xy
+            add_std_xy = (sigma_xy.square() - mul_std_xy.square()).clamp_min(0.0).sqrt()
+
+            # Positive speed scaling. At q<=0.25, truncation requires |z|>3;
+            # this causes only a small marginal-variance calibration error.
+            scale = (1.0 + q * z_mul).clamp(0.25, 1.75)
+            delta_xy = anchor_xy * (scale[..., None] - 1.0) + add_std_xy * z_add
+            prior_all = mode_all.clone()
+            prior_all[..., :2] = (anchor_xy + delta_xy).to(mode_all.dtype)
+            noise_all = prior_all - mode_all
         elif self.prior_type == "random_z":
             noise_all = _sample_scaled_noise()
             prior_all = noise_all
@@ -808,6 +923,7 @@ class ModeDecoder23(ModeDecoder):
                     pred_all=pred_all,
                     gt_norm=gt_norm,
                     loss_ego_rec=loss_ego_rec,
+                    mode_weight=rec_w if self.prior_type == "anchor_gaussian2" else None,
                 )
 
         # 6) Segment consistency, only for SegModeDecoder3
@@ -927,13 +1043,20 @@ class ModeDecoder23(ModeDecoder):
 
             if sigma_all is None:
                 sigma_k = float(getattr(self, "noise_std", 0.1))
-                noise_k = torch.randn_like(prior_k) * sigma_k
+                if self.prior_type == "anchor_gaussian2":
+                    noise_k = self._sample_bridge_lowfreq_noise(prior_k, sigma_k)
+                else:
+                    noise_k = torch.randn_like(prior_k) * sigma_k
             else:
                 sigma = sigma_all.to(device=device, dtype=dtype)
                 if sigma.dim() == 3:
                     sigma = sigma[None].expand_as(prior_all)
                 sigma_k = self._gather_candidates(sigma, topk_idx)
-                noise_k = torch.randn_like(prior_k) * sigma_k
+                if self.prior_type == "anchor_gaussian2":
+                    noise_k = self._sample_bridge_lowfreq_noise(prior_k, sigma_k)
+                else:
+                    noise_k = torch.randn_like(prior_k) * sigma_k
+                
 
             bridge_k = lam * prior_k + (1.0 - lam) * gt_k
             bridge_k = bridge_k + float(self.bridge_noise_scale) * bridge_scale * noise_k
@@ -984,12 +1107,18 @@ class ModeDecoder23(ModeDecoder):
 
         if sigma_all is None:
             sigma = float(getattr(self, "noise_std", 0.1))
-            noise = torch.randn_like(prior_all) * sigma
+            if self.prior_type == "anchor_gaussian2":
+                noise = self._sample_bridge_lowfreq_noise(prior_all, sigma)
+            else:
+                noise = torch.randn_like(prior_all) * sigma
         else:
             sigma = sigma_all.to(device=device, dtype=dtype)
             if sigma.dim() == 3:
                 sigma = sigma[None].expand_as(prior_all)
-            noise = torch.randn_like(prior_all) * sigma
+            if self.prior_type == "anchor_gaussian2":
+                noise = self._sample_bridge_lowfreq_noise(prior_all, sigma)
+            else:
+                noise = torch.randn_like(prior_all) * sigma
 
         bridge_prior = lam * prior_all + (1.0 - lam) * gt_expand
         bridge_prior = bridge_prior + float(self.bridge_noise_scale) * bridge_scale * noise

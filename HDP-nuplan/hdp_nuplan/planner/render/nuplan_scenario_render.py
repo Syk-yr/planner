@@ -1,6 +1,8 @@
 from typing import Dict, List, Set
 
 import matplotlib.patches as patches
+import matplotlib
+matplotlib.use('Agg')  # 非交互式后端，无需 GUI
 import matplotlib.pyplot as plt
 import numpy as np
 import shapely
@@ -41,7 +43,7 @@ TRAFFIC_LIGHT_COLOR_MAPPING = {
 class NuplanScenarioRender:
     def __init__(
         self,
-        future_horizon: float = 8,
+        future_horizon: float = 4,
         sample_interval: float = 0.1,
         bounds=60,
         offset=20,

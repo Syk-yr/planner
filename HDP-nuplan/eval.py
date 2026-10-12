@@ -326,8 +326,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Open-loop minADE/minFDE and trajectory diversity evaluation for HDP-nuplan."
     )
-    parser.add_argument("--args-json", default='/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-07-03-timeseg/args.json', help="Training args.json used to build the model.")
-    parser.add_argument("--checkpoint", default='/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-07-03-timeseg/model_epoch_80_trainloss_0.0371.pth', help="Planner checkpoint .pth or directory containing latest.pth.")
+    parser.add_argument("--args-json", default='/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/hyper-drift-planner-training/2026-09-17-segmode25_noseg/args.json', help="Training args.json used to build the model.")
+    parser.add_argument("--checkpoint", default='/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/hyper-drift-planner-training/2026-09-17-segmode25_noseg/model_epoch_80_trainloss_0.0250.pth', help="Planner checkpoint .pth or directory containing latest.pth.")
     parser.add_argument("--train-set", default='/home/syk/workspace/preprocess_mini', help="Directory of preprocessed .npz files.")
     parser.add_argument("--train-set-list", default='/home/syk/workspace/Planner/HDP-nuplan/preprocess_mini.json', help="JSON list of preprocessed .npz filenames.")
     parser.add_argument("--anchor-path", default='/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2_astd.pt', help="Override anchor_path from args.json.")

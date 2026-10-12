@@ -1,0 +1,3 @@
+_target_: runtime_benchmark.time_controller.LimitedStepSimulationTimeController
+_convert_: all
+max_iterations: ${oc.env:RUNTIME_BENCHMARK_MAX_ITERATIONS,91}

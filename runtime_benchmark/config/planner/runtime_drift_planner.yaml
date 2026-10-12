@@ -1,0 +1,33 @@
+runtime_drift_planner:
+  _target_: runtime_benchmark.planners.TimedHyperDriftPlanner
+  _convert_: all
+
+  config:
+    _target_: hdp_nuplan.utils.config.Config
+    _convert_: all
+    args_file: /home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-07-11-segmode23_80_safe_scorer/args.json
+
+  ckpt_path: /home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-07-11-segmode23_80_safe_scorer/model_epoch_160_trainloss_0.0520.pth
+  scorer_ckpt_path: /home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-07-11-segmode23_80_safe_scorer/latest_scorer.pth
+  enable_ema: false
+  enable_refine: false
+  render: false
+  save_dir: null
+
+  past_trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: all
+    num_poses: 20
+    time_horizon: 2
+
+  future_trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: all
+    num_poses: 80
+    time_horizon: 8
+
+  device: cuda
+  runtime_log_path: ${oc.env:RUNTIME_BENCHMARK_LOG}
+  runtime_warmup_steps: ${oc.env:RUNTIME_BENCHMARK_WARMUP,10}
+  runtime_max_measurements: ${oc.env:RUNTIME_BENCHMARK_MEASUREMENTS,80}
+  runtime_run_id: ${oc.env:RUNTIME_BENCHMARK_RUN_ID,}

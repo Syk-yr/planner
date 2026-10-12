@@ -1,0 +1,30 @@
+_target_: nuplan.planning.scenario_builder.scenario_filter.ScenarioFilter
+_convert_: all
+
+# Common Val14 scenarios: one low-speed case and two starting-left-turn cases.
+scenario_types: null
+scenario_tokens:
+  - 834d5f5b024d5b4f
+  - d651f6468ef752e1
+  - 022fcc82f6d55f46
+  - b01531a0a9da5ec3
+  - f80c33f8b5f2519e
+  - 5279e16c735e589e
+  - f45001858b8e5422
+  - f1c0b066cfca5c81
+  - ae3f307de8615b35
+  - ff3e4f2876045591
+
+
+log_names: ${splitter.log_splits.val}
+map_names: null
+num_scenarios_per_type: null
+limit_total_scenarios: null
+timestamp_threshold_s: null
+ego_displacement_minimum_m: null
+ego_start_speed_threshold: null
+ego_stop_speed_threshold: null
+speed_noise_tolerance: null
+expand_scenarios: false
+remove_invalid_goals: true
+shuffle: false

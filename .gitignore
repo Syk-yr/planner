@@ -6,4 +6,7 @@ training_log/*
 *.pkl
 *.ckpt
 *.npy
+vis/*
 __pycache__
+runtime_benchmark/results/*
+video/*

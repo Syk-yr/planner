@@ -71,7 +71,7 @@ def get_args():
     # Training
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
     parser.add_argument('--train_epochs', type=int, help='epochs of training', default=500)
-    parser.add_argument('--save_utd', type=int, help='save frequency', default=5)
+    parser.add_argument('--save_utd', type=int, help='save frequency', default=10)
     parser.add_argument('--batch_size', type=int, help='batch size (default: 2048)', default=2048)
     parser.add_argument('--learning_rate', type=float, help='learning rate (default: 5e-4)', default=5e-4)
     parser.add_argument('--warm_up_epoch', type=int, help='number of warm up', default=5)
@@ -143,13 +143,26 @@ def get_args():
     parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
     parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=True)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
-    parser.add_argument("--seg_tokenization",type=str,default="vector",choices=["vector", "time"],)
+    parser.add_argument("--seg_tokenization",type=str,default="new_vector",choices=["new_vector","vector", "time"],)
     parser.add_argument('--consistency_weight', type=float, default=0.1)
     parser.add_argument('--assemble_method', type=str, default="linear")
     parser.add_argument('--use_ego_cond', type=boolean, default=False)
+
+    parser.add_argument("--seg25_use_segment", type=boolean, default=True)
+    parser.add_argument("--seg25_use_energy", type=boolean, default=True)
+    parser.add_argument("--seg25_use_multimode", type=boolean, default=True)
+    parser.add_argument("--seg25_use_anchor_noise", type=boolean, default=True)
+    parser.add_argument("--seg25_softk_rec_weight", type=float, default=1.0)
+    parser.add_argument("--seg25_softk_rec_temperature", type=float, default=0.1)
+    parser.add_argument(
+        "--seg25_loss_version", type=str, default="wta_safety_v2",
+        choices=["legacy", "wta_safety_v2"],
+        help="legacy reproduces existing checkpoints; wta_safety_v2 prevents mode collapse",
+    )
+
 
     parser.add_argument("--use_anchor_drift", type=boolean, default=True)
     parser.add_argument("--drift_pos_topk", type=int, default=4)
