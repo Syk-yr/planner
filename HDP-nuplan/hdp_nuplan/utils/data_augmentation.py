@@ -81,14 +81,31 @@ class StatePerturbation():
         self.t_matrix = torch.pow(torch.linspace(TIME_INTERVAL, REFINE_HORIZON, NUM_REFINE).unsqueeze(1), 
                                   torch.arange(6).unsqueeze(0)).to(device=device)  # shape (B, N+1)
 
-    def __call__(self, inputs, ego_future, neighbors_future):
+    def __call__(self, inputs, ego_future, neighbors_future,
+                 refined_trajectories=None, refined_valid_mask=None):
+        """Augment GT and optionally the refined positives consistently.
+
+        The quintic reconstruction changes GT geometry for augmented scenes.
+        Their original refined certificates do not apply, so only their
+        refined_valid_mask is cleared; GT remains a valid positive.
+        Backward-compatible 3-tuple without refined inputs; 5-tuple with them.
+        """
         aug_flag, aug_ego_current_state = self.augment(inputs)
         interpolated_ego_future = self.interpolation_future_trajectory(aug_ego_current_state, ego_future)
 
         inputs['ego_current_state'][aug_flag] = aug_ego_current_state[aug_flag]
         ego_future[aug_flag] = interpolated_ego_future[aug_flag]
 
-        return self.centric_transform(inputs, ego_future, neighbors_future)
+        if refined_trajectories is None:
+            return self.centric_transform(inputs, ego_future, neighbors_future)
+        if refined_valid_mask is None:
+            raise ValueError("refined_valid_mask required with refined_trajectories")
+        refined_valid_mask = refined_valid_mask.bool() & ~aug_flag[:, None]
+        return self.centric_transform(
+            inputs, ego_future, neighbors_future,
+            refined_trajectories=refined_trajectories,
+            refined_valid_mask=refined_valid_mask,
+        )
         
     def augment(
         self,
@@ -161,6 +178,8 @@ class StatePerturbation():
         inputs: torch.Tensor,
         ego_future: torch.Tensor, 
         neighbors_future: torch.Tensor,
+        refined_trajectories: Optional[torch.Tensor] = None,
+        refined_valid_mask: Optional[torch.Tensor] = None,
     ):
         cur_state = inputs['ego_current_state'].clone()
         center_xy = cur_state[:, :2]
@@ -181,6 +200,12 @@ class StatePerturbation():
         # ego future xy
         ego_future[..., :2] = vector_transform(ego_future[..., :2], transform_matrix, center_xy)
         ego_future[..., 2] = heading_transform(ego_future[..., 2], transform_matrix)
+        if refined_trajectories is not None:
+            refined_trajectories = refined_trajectories.clone()
+            refined_trajectories[..., :2] = vector_transform(
+                refined_trajectories[..., :2], transform_matrix, center_xy)
+            refined_trajectories[..., 2] = heading_transform(
+                refined_trajectories[..., 2], transform_matrix)
 
         # neighbor past xy
         mask = torch.sum(torch.ne(inputs["neighbor_agents_past"][..., :6], 0), dim=-1) == 0
@@ -233,8 +258,10 @@ class StatePerturbation():
                                                           transform_matrix)
         inputs["static_objects"][mask] = 0.  
 
-        return inputs, ego_future, neighbors_future
-    
+        if refined_trajectories is None:
+            return inputs, ego_future, neighbors_future
+        return inputs, ego_future, neighbors_future, refined_trajectories, refined_valid_mask
+
     def interpolation_future_trajectory(self, aug_current_state, ego_future):
         """
         refine future trajectory with quintic spline interpolation

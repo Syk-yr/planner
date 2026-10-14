@@ -42,7 +42,7 @@ def get_args():
     parser.add_argument('--train_set', type=str, help='path to train data', default=None)
     parser.add_argument('--train_set_list', type=str, help='data list of train data', default=None)
 
-    parser.add_argument('--future_len', type=int, help='number of time point', default=40)
+    parser.add_argument('--future_len', type=int, help='number of time point', default=80)
     parser.add_argument('--time_len', type=int, help='number of time point', default=21)
 
     parser.add_argument('--agent_state_dim', type=int, help='past state dim for agents', default=11)
@@ -71,7 +71,7 @@ def get_args():
     # Training
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
     parser.add_argument('--train_epochs', type=int, help='epochs of training', default=500)
-    parser.add_argument('--save_utd', type=int, help='save frequency', default=10)
+    parser.add_argument('--save_utd', type=int, help='save frequency', default=5)
     parser.add_argument('--batch_size', type=int, help='batch size (default: 2048)', default=2048)
     parser.add_argument('--learning_rate', type=float, help='learning rate (default: 5e-4)', default=5e-4)
     parser.add_argument('--warm_up_epoch', type=int, help='number of warm up', default=5)
@@ -109,12 +109,13 @@ def get_args():
     parser.add_argument('--soft_bog_tau', type=float, default=0.2)
     parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
     parser.add_argument('--DECODER2', type=boolean, default=True)
-    parser.add_argument('--use_drift_obj', type=boolean, default=True)
-    parser.add_argument('--use_bridge_prior', type=boolean, default=True)
-    parser.add_argument('--prior_type', type=str, default='anchor_gaussian', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
+    parser.add_argument('--use_drift_obj', type=boolean, default=False)
+    parser.add_argument('--use_bridge_prior', type=boolean, default=False)
+    parser.add_argument('--use_refine', type=boolean, default=False,)
+    parser.add_argument('--prior_type', type=str, default='anchor_gaussian2', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
     
     
-    parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2_astd.pt',)
+    parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_3.pt',)
     parser.add_argument('--num_modes', type=int, default=20)
     parser.add_argument('--gen_per_label', type=int, default=-1)
     parser.add_argument('--use_cfg_cond', type=boolean, default=False)
@@ -126,7 +127,7 @@ def get_args():
     parser.add_argument('--enable_anchor_dist', type=boolean, default=False)
     parser.add_argument('--ARM', type=boolean, default=False)
     parser.add_argument('--arm_rec_weight', type=float, default=0.1)
-    parser.add_argument('--use_top_supervision', type=boolean, default=True)
+    parser.add_argument('--use_top_supervision', type=boolean, default=False)
     
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
     parser.add_argument('--residual_drift_loss', type=boolean, default=True)
@@ -143,26 +144,18 @@ def get_args():
     parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
     parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--is_seg_decoder', type=boolean, default=True)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
-    parser.add_argument("--seg_tokenization",type=str,default="new_vector",choices=["new_vector","vector", "time"],)
+    parser.add_argument("--seg_tokenization",type=str,default="vector",choices=["new_vector","vector", "time"],)
     parser.add_argument('--consistency_weight', type=float, default=0.1)
     parser.add_argument('--assemble_method', type=str, default="linear")
     parser.add_argument('--use_ego_cond', type=boolean, default=False)
 
-    parser.add_argument("--seg25_use_segment", type=boolean, default=True)
-    parser.add_argument("--seg25_use_energy", type=boolean, default=True)
-    parser.add_argument("--seg25_use_multimode", type=boolean, default=True)
-    parser.add_argument("--seg25_use_anchor_noise", type=boolean, default=True)
-    parser.add_argument("--seg25_softk_rec_weight", type=float, default=1.0)
-    parser.add_argument("--seg25_softk_rec_temperature", type=float, default=0.1)
-    parser.add_argument(
-        "--seg25_loss_version", type=str, default="wta_safety_v2",
-        choices=["legacy", "wta_safety_v2"],
-        help="legacy reproduces existing checkpoints; wta_safety_v2 prevents mode collapse",
-    )
-
+    parser.add_argument("--seg25_use_segment", type=boolean, default=False)
+    parser.add_argument("--seg25_use_energy", type=boolean, default=False)
+    parser.add_argument("--seg25_use_multimode", type=boolean, default=False)
+    parser.add_argument("--seg25_use_anchor_noise", type=boolean, default=False)
 
     parser.add_argument("--use_anchor_drift", type=boolean, default=True)
     parser.add_argument("--drift_pos_topk", type=int, default=4)
@@ -194,6 +187,14 @@ def get_args():
     parser.add_argument('--neighbor_pred_num', type=int, default=10)
 
     args = parser.parse_args()
+
+    args.use_refine = bool(
+        args.use_refine
+        and args.use_drift_obj
+        and args.planner_type == 'drift'
+        and not args.train_scorer
+        and str(args.prior_type).lower() not in ('random_z', 'learned_query')
+    )
 
     args.state_normalizer = StateNormalizer.from_json(args)
     args.observation_normalizer = ObservationNormalizer.from_json(args)
@@ -250,7 +251,11 @@ def model_training(args):
     
     # set up data loaders
     aug = StatePerturbation(augment_prob=args.augment_prob, device=args.device) if args.use_data_augment else None
-    train_set = DiffusionPlannerData(args.train_set, args.train_set_list, args.agent_num, args.predicted_neighbor_num, args.future_len)
+    train_set = DiffusionPlannerData(
+        args.train_set, args.train_set_list,
+        args.agent_num, args.predicted_neighbor_num, args.future_len,
+        use_refine=args.use_refine,
+    )
     train_sampler = DistributedSampler(train_set, num_replicas=ddp.get_world_size(), rank=global_rank, shuffle=True)
     train_loader = DataLoader(train_set, sampler=train_sampler, batch_size=batch_size//ddp.get_world_size(), num_workers=args.num_workers, pin_memory=args.pin_mem, drop_last=True)
    

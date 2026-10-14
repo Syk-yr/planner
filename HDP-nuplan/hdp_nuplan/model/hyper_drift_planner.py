@@ -3,7 +3,7 @@ import torch.nn as nn
 
 from hdp_nuplan.model.module.encoder import Encoder,JAEncoder,JASegEncoder
 from hdp_nuplan.model.module.drift_decoder import Decoder,SegDecoder2, SegJADecoder, ModeSegDecoder2,ModeDecoder,JAModeDecoder,ModeDecoder3,SegModeDecoder3
-from hdp_nuplan.model.module.drift_decoder2 import ModeDecoder23, SegModeDecoder23, TimeSegModeDecoder23
+from hdp_nuplan.model.module.drift_decoder2 import ModeDecoder23, SegModeDecoder23
 from hdp_nuplan.model.module.drift_decoder25 import SegModeDecoder25
 
 
@@ -299,10 +299,7 @@ class Hyper_Drift_Planner_Decoder2(nn.Module):
         is_seg_decoder = getattr(config, "is_seg_decoder", False)
         
         if is_seg_decoder:
-            if getattr(config, "seg_tokenization", "vector") == "time":
-                self.decoder = TimeSegModeDecoder23(config)
-                print("Decoder: TimeSegModeDecoder23")
-            elif getattr(config, "seg_tokenization", "vector") == "new_vector":
+            if getattr(config, "seg_tokenization", "vector") == "new_vector":
                 self.decoder = SegModeDecoder25(config)
                 print("Decoder: SegModeDecoder25")
             else:

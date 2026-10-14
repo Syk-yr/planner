@@ -4,9 +4,23 @@ import torch
 from hdp_nuplan.utils.train_utils import openjson
 
 class StateNormalizer:
+    @staticmethod
+    def pose_to_drift_features(pose: torch.Tensor) -> torch.Tensor:
+        if pose.ndim not in (3, 4) or pose.shape[-1] != 3:
+            raise ValueError(f"Expected [B,T,3] or [B,R,T,3], got {tuple(pose.shape)}")
+        xy = pose[..., :2]
+        increments = torch.cat([xy[..., :1, :], xy[..., 1:, :] - xy[..., :-1, :]], dim=-2)
+        yaw = pose[..., 2]
+        return torch.cat([increments, yaw.cos().unsqueeze(-1), yaw.sin().unsqueeze(-1)], dim=-1)
+
+    def normalize_pose_trajectories(self, pose: torch.Tensor) -> torch.Tensor:
+        return self(self.pose_to_drift_features(pose))
+
     def __init__(self, mean, std):
         self.mean = torch.as_tensor(mean)
         self.std = torch.as_tensor(std)
+        if not torch.isfinite(self.std).all() or torch.any(self.std <= 0):
+            raise ValueError("StateNormalizer std must be finite and strictly positive")
         self._cache = {}
 
     @classmethod

@@ -17,8 +17,6 @@ class ModeDecoder23(ModeDecoder):
 
     def __init__(self, config):
         super().__init__(config)
-        self.use_cfg_cond = bool(getattr(config, "use_cfg_cond", False))
-        self.cfg_weight = float(getattr(config, "cfg_weight", 1.0))
         self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
         self.enable_anchor_dist = bool(getattr(config, "enable_anchor_dist", False))
         self.attn_dist_source = str(getattr(config, "attn_dist_source", "anchor"))
@@ -27,6 +25,9 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
+        self.use_matched_loss = bool(getattr(config, "use_matched_loss", False))
+        # Master switch; default OFF, regardless of presence of NPZ extra fields.
+        self.use_refine = bool(getattr(config, "use_refine", False))
         self.abs_drift_gate_strength = float(getattr(config, "abs_drift_gate_strength", 0.25))
         # -------------------------------------------------
         # Bridge residual drifting configs
@@ -56,7 +57,6 @@ class ModeDecoder23(ModeDecoder):
             dropout=config.decoder_drop_path_rate,
             future_length=config.future_len,
             latent_dim=4,
-            use_cfg_embedding=self.use_cfg_cond,
             enable_attn_dist=self.enable_attn_dist,
             attn_key_token_num=self.scene_token_num,
             enable_anchor_dist=self.enable_anchor_dist,
@@ -65,45 +65,18 @@ class ModeDecoder23(ModeDecoder):
         self._load_mode_bank(is_seg_decoder=False)
         self._init_anchor_gaussian_std()
         self.use_top_supervision = bool(getattr(config, "use_top_supervision", False))
-        self.arm_rec_weight = float(getattr(config, "arm_rec_weight", 0.1))
-        self.use_arm_head = (bool(getattr(config, "ARM", False)) and self.arm_rec_weight > 0)
-        if self.use_arm_head:
-            self.arm_head = ModeARMReconstructionHead(
-                future_len=self._future_len,
-                state_dim=4,
-                hidden_dim=config.hidden_dim,
-                num_heads=max(1, config.num_heads // 2),
-                num_proposals=self.full_num_modes,
-                dropout=getattr(config, "decoder_drop_path_rate", 0.0),
-                num_layers=int(getattr(config, "arm_num_layers", 3)),
-            )    
-
-        self.mode_scorer = None
-        self.pred_neighbor_weight = float(getattr(config, "pred_neighbor_weight", 0.05))
-        self.use_pred_neighbor = bool(getattr(config, "use_pred_neighbor", False))
-        if self.use_pred_neighbor:
-            self.pred_neighbor_head = PredictionNeighborHead(
-                hidden_dim=config.hidden_dim,
-                future_len=config.future_len,
-                state_dim=4,
-                max_front_neighbors=6,
-                ego_state_dim=10,
-                num_heads=max(1, int(config.num_heads // 2)),
-                dropout=float(getattr(config, "decoder_drop_path_rate", 0.0)),
-            )
+        self.mode_scorer=None
         
         self.is_basic_regression = self.prior_type == "learned_query"
         self.is_random_z_prior = self.prior_type == "random_z"
         if self.is_random_z_prior:
             self.use_bridge_prior = False
             self.use_drift_obj = False
-            self.use_cfg_cond = False
             self.enable_anchor_dist = False
 
         if self.is_basic_regression:
             self.use_bridge_prior = False
             self.use_drift_obj = False
-            self.use_cfg_cond = False
             self.basic_mode_query = torch.nn.Parameter(
                 torch.randn(self.full_num_modes, self._future_len, 4) * 0.02
             )
@@ -128,6 +101,91 @@ class ModeDecoder23(ModeDecoder):
         index_expanded = index.view(*view_shape).expand(*expand_shape)
         return torch.gather(x, dim=1, index=index_expanded)
     
+    def _drift_positive_bank(
+        self,
+        gt_norm: torch.Tensor,
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
+    ):
+        B, T, D = gt_norm.shape
+        if not bool(getattr(self, "use_refine", False)):
+            return gt_norm[:, None], None, {}
+        if refined_norm is None or refined_valid_mask is None:
+            return gt_norm[:, None], None, {}
+        if refined_norm.ndim != 4 or refined_norm.shape[0] != B or refined_norm.shape[2:] != (T, D):
+            raise ValueError(
+                f"refined_trajectories_norm must be [B,R,{T},{D}], "
+                f"got {tuple(refined_norm.shape)}"
+            )
+        R = refined_norm.shape[1]
+        if refined_valid_mask.shape != (B, R):
+            raise ValueError(f"refined_valid_mask must be [B,R]={B,R}, got {tuple(refined_valid_mask.shape)}")
+        if R == 0:
+            return gt_norm[:, None], None, {}
+
+        refined_norm = refined_norm.to(device=gt_norm.device, dtype=gt_norm.dtype).detach()
+        valid = refined_valid_mask.to(device=gt_norm.device, dtype=torch.bool)
+        valid = valid & torch.isfinite(refined_norm).all(dim=(-1, -2))
+        # Even a completely invalid slot must never contaminate the transport
+        # field through NaNs: replace it by GT, but give it ZERO weight.
+        refined_norm = torch.where(valid[:, :, None, None], refined_norm, gt_norm[:, None])
+        n_valid = valid.sum(dim=1)
+
+        if not bool(valid.any().item()):
+            return gt_norm[:, None], None, {
+                "refine_valid_count": n_valid.float().mean().detach(),
+                "refine_active_fraction": valid.any(dim=1).float().mean().detach(),
+            }
+
+        gt_majority_mass = 0.6
+        has_refined = n_valid > 0
+        gt_mass = torch.where(
+            has_refined,
+            torch.full_like(n_valid, gt_majority_mass, dtype=gt_norm.dtype),
+            torch.ones_like(n_valid, dtype=gt_norm.dtype),
+        )
+        refine_mass_per_slot = (
+            (1.0 - gt_majority_mass) / n_valid.clamp_min(1).to(gt_norm.dtype)
+        )[:, None] * valid.to(gt_norm.dtype)
+        weights = torch.cat([gt_mass[:, None], refine_mass_per_slot], dim=1)
+        positives = torch.cat([gt_norm[:, None], refined_norm], dim=1)
+        stats = {
+            "refine_valid_count": n_valid.float().mean().detach(),
+            "refine_active_fraction": valid.any(dim=1).float().mean().detach(),
+            "refine_gt_mass": gt_mass.mean().detach(),
+            "refine_total_mass": refine_mass_per_slot.sum(dim=1).mean().detach(),
+        }
+        return positives, weights, stats
+
+    def _residual_drift_positive_set(
+        self,
+        prior: torch.Tensor,
+        gt_norm: torch.Tensor,
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
+        candidate_weights: torch.Tensor = None,
+    ):
+        """Express every positive trajectory relative to each mode's prior.
+
+        prior: [B,K,T,4], candidate_weights: [B,K] or None.
+        Returns fixed_pos [B,K*P,T*4] and normalized weight_pos [B,K*P].
+        """
+        positives, pos_w, logs = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
+        B, K, T, D = prior.shape
+        if pos_w is None:
+            residual_pos = (gt_norm[:, None] - prior).reshape(B, K, T * D)
+            return residual_pos, candidate_weights, logs
+        P = positives.shape[1]
+        # All pairs (candidate prior, acceptable target) participate in the
+        # positive distribution; GT/refined weights are shared over candidates.
+        residual_pos = (positives[:, None] - prior[:, :, None]).reshape(B, K * P, T * D)
+        if candidate_weights is None:
+            # Original joint residual uses one positive weight per mode (=1).
+            # This preserves GT-only scenes inside mixed GT/refined batches.
+            candidate_weights = torch.ones((B, K), device=prior.device, dtype=prior.dtype)
+        weight_pos = (candidate_weights[:, :, None] * pos_w[:, None]).reshape(B, K * P)
+        return residual_pos, weight_pos, logs
+
     def _compute_top_residual_drift_loss(
         self,
         pred_all: torch.Tensor,      # [B, M, T, 4]
@@ -135,6 +193,8 @@ class ModeDecoder23(ModeDecoder):
         gt_norm: torch.Tensor,       # [B, T, 4]
         mode_rec_all: torch.Tensor,  # [B, M], clean anchor-to-GT distance
         loss_ego_rec: torch.Tensor,
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
     ):
         B, M, T, D = pred_all.shape
         S = T * D
@@ -149,10 +209,14 @@ class ModeDecoder23(ModeDecoder):
         prior_k = self._gather_candidates(prior_all, topk_idx)    # [B, K, T, 4]
 
         residual_gen = (pred_k - prior_k).reshape(B, topk, S)     # [B, K, S]
-        residual_pos = (gt_norm[:, None] - prior_k).reshape(B, topk, S)
         topk_dist = mode_rec_all.gather(1, topk_idx)
         tau = max(float(self.mode_refine_tau), 1e-6)
-        weight_pos = torch.softmax(-topk_dist.detach() / tau, dim=1)
+        topk_responsibility = torch.softmax(-topk_dist.detach() / tau, dim=1)
+        residual_pos, weight_pos, refine_info = self._residual_drift_positive_set(
+            prior=prior_k, gt_norm=gt_norm,
+            refined_norm=refined_norm, refined_valid_mask=refined_valid_mask,
+            candidate_weights=topk_responsibility,
+        )
 
         loss_drift_vec, drift_info = official_drift_loss(
             gen=residual_gen,
@@ -179,6 +243,7 @@ class ModeDecoder23(ModeDecoder):
         loss_drift = raw_drift * drift_weight
 
         if isinstance(drift_info, dict):
+            drift_info.update(refine_info)
             top1_mode_rec = mode_rec_all.gather(1, top1_idx).mean()
             drift_info.update(
                 {
@@ -187,7 +252,7 @@ class ModeDecoder23(ModeDecoder):
                     "meanfuser_top1_mode_rec": top1_mode_rec.detach(),
                     "meanfuser_topk_gen_norm": residual_gen.norm(dim=-1).mean().detach(),
                     "meanfuser_topk_pos_norm": residual_pos.norm(dim=-1).mean().detach(),
-                    "meanfuser_topk_gap": (residual_gen - residual_pos).abs().mean().detach(),
+                    "meanfuser_topk_gap": (residual_gen - (gt_norm[:, None] - prior_k).reshape(B, topk, S)).abs().mean().detach(),
                     "meanfuser_topk_pos_entropy": (
                         -(weight_pos * weight_pos.clamp_min(1e-8).log()).sum(dim=1).mean()
                     ).detach(),
@@ -195,220 +260,16 @@ class ModeDecoder23(ModeDecoder):
             )
 
         return loss_drift, drift_weight, drift_info, top1_idx
+
     
-    def _compute_train_loss_top(
-        self,
-        mode_all: torch.Tensor,      # [B, M, T, 4], clean anchor
-        prior_all: torch.Tensor,     # [B, M, T, 4], noisy prior / net prior
-        pred_all: torch.Tensor,      # [B, M, T, 4]
-        gt_norm: torch.Tensor,       # [B, T, 4]
-        pred_segments=None,          # [B, M, P, L, 4] for SegModeDecoder23, otherwise None
-        pred_arm=None,               # [B, T, 4] or None
-        pred_neighbor_dict=None,     # auxiliary neighbor loss dict
-        anchor_prior_all: torch.Tensor = None,  # original anchor-gaussian prior before bridge, optional
-    ) -> dict:
-        if pred_neighbor_dict is None:
-            pred_neighbor_dict = {}
-
-        B, M, T, D = mode_all.shape
-        device = gt_norm.device
-        dtype = gt_norm.dtype
-        batch_idx = torch.arange(B, device=device)
-
-        gt_expand = gt_norm[:, None].expand_as(mode_all)
-
-        mode_rec_all = self._rec_matrix(mode_all, gt_expand)      # [B, M]
-        prior_rec_all = self._rec_matrix(prior_all, gt_expand)    # [B, M]
-        pred_rec_all = self._rec_matrix(pred_all, gt_expand)      # [B, M]
-        if getattr(self, "is_random_z_prior", False):
-            resp_rec_all = prior_rec_all
-        else:
-            resp_rec_all = mode_rec_all
-
-        topk = min(max(2, len(self.temperatures) + 1), M)
-        topk_idx = resp_rec_all.detach().topk(topk, dim=1, largest=False).indices  # [B, K]
-        top1_idx = topk_idx[:, :1]  # [B, 1]
-
-        pred_rec_top1 = pred_rec_all.gather(1, top1_idx).squeeze(1)  # [B]
-
-        # Weak topK reconstruction.
-        # Use detached responsibility distance as soft weight.
-        pred_rec_topk = pred_rec_all.gather(1, topk_idx)             # [B, K]
-        resp_rec_topk = resp_rec_all.gather(1, topk_idx)             # [B, K]
-
-        tau = max(float(self.mode_refine_tau), 1e-6)
-        topk_w = torch.softmax(-resp_rec_topk.detach() / tau, dim=1) # [B, K]
-
-        loss_top1_rec = pred_rec_top1.mean() * self.rec_weight
-        loss_topk_rec = (topk_w * pred_rec_topk).sum(dim=1).mean() * self.rec_weight
-
-        # Fixed weak coefficient; no config change required.
-        # 0.2 is weak enough to avoid pulling all candidates to GT.
-        topk_rec_alpha = 0.2
-        loss_ego_rec = loss_top1_rec + topk_rec_alpha * loss_topk_rec
-
-        mode_rec_top1 = mode_rec_all.gather(1, top1_idx).squeeze(1)
-        prior_rec_top1 = prior_rec_all.gather(1, top1_idx).squeeze(1)
-
-        loss_drift = torch.tensor(0.0, device=device, dtype=dtype)
-        drift_weight = float(self.drift_weight)
-        drift_info = {}
-
-        if self.use_drift_obj:
-            if self.residual_drift_loss:
-                loss_drift, drift_weight, drift_info, top1_idx = (
-                    self._compute_top_residual_drift_loss(
-                        pred_all=pred_all,
-                        prior_all=prior_all,
-                        gt_norm=gt_norm,
-                        mode_rec_all=resp_rec_all,
-                        loss_ego_rec=loss_ego_rec,
-                    )
-                )
-            else:
-                pred_1 = self._gather_candidates(pred_all, top1_idx)  # [B, 1, T, 4]
-                loss_drift, drift_weight, drift_info = (
-                    self._compute_absolute_joint_drift_loss(
-                        pred_all=pred_1,
-                        gt_norm=gt_norm,
-                        loss_ego_rec=loss_ego_rec,
-                    )
-                )
-
-        loss_consistency = torch.tensor(0.0, device=device, dtype=dtype)
-
-        if pred_segments is not None:
-            pred_segments_topk = self._gather_candidates(pred_segments, topk_idx)
-            cons_mat = self._segment_consistency_matrix(pred_segments_topk)
-            loss_consistency = self.consistency_weight * cons_mat.mean()
-        
-        loss_nonpos_delta_reg = torch.tensor(0.0, device=device, dtype=dtype)
-
-        res_reg_weight = float(getattr(self, "res_reg_weight", 0.0))
-        if res_reg_weight > 0 and M > 1:
-            nonpos_mask = torch.ones_like(pred_rec_all, dtype=dtype)  # [B, M]
-            if self.use_drift_obj and self.residual_drift_loss:
-                topk = min(max(2, len(self.temperatures) + 1), M)
-                topk_idx = resp_rec_all.detach().topk(topk, dim=1, largest=False).indices
-                nonpos_mask.scatter_(dim=1, index=topk_idx, value=0.0)
-            else:
-                nonpos_mask.scatter_(dim=1, index=top1_idx, value=0.0)
-
-            delta_mag = (pred_all - prior_all).abs().mean(dim=(2, 3))  # [B, M]
-
-            denom = nonpos_mask.sum().clamp_min(1.0)
-            loss_nonpos_delta_reg = (
-                (delta_mag * nonpos_mask).sum() / denom
-            ) * res_reg_weight
-
-        # -------------------------------------------------
-        # 7) Prediction candidates for logging / return
-        # -------------------------------------------------
-        pred_top1 = self._gather_candidates(pred_all, top1_idx).squeeze(1)  # [B, T, 4]
-
-        # Oracle best is only for logging / diagnosis.
-        # Do not use this at inference because it depends on GT.
-        best_idx = pred_rec_all.argmin(dim=1)  # [B]
-        pred_oracle_best = pred_all[batch_idx, best_idx]
-
-        best_mode_rec = mode_rec_all.min(dim=1).values
-        best_prior_rec = prior_rec_all.min(dim=1).values
-        best_pred_rec = pred_rec_all.min(dim=1).values
-
-        prediction_best = pred_top1
-
-        loss_arm_rec = torch.tensor(0.0, device=device, dtype=dtype)
-
-        if pred_arm is not None:
-            loss_arm_rec = (self._rec_scalar(pred_arm, gt_norm) * self.rec_weight * float(self.arm_rec_weight))
-            prediction_best = pred_arm
-
-        pred_neighbor_loss = torch.tensor(0.0, device=device, dtype=dtype)
-
-        if pred_neighbor_dict:
-            pred_neighbor_loss = pred_neighbor_dict.get("pred_neighbor_loss",pred_neighbor_loss,)
-
-        # -------------------------------------------------
-        # 10) Total loss
-        # -------------------------------------------------
-        loss = (
-            loss_ego_rec
-            + loss_drift
-            + loss_consistency
-            + loss_arm_rec
-            + pred_neighbor_loss
-            + loss_nonpos_delta_reg
-        )
-
-        # -------------------------------------------------
-        # 11) Output dict
-        # -------------------------------------------------
-        out = {
-            "loss": loss,
-            "loss_ego_rec": loss_ego_rec,
-            "loss_drift": loss_drift,
-            "loss_consistency": loss_consistency,
-            "loss_arm_rec": loss_arm_rec,
-            "drift_weight": torch.tensor(drift_weight, device=device, dtype=dtype),
-            "loss_nonpos_delta_reg": loss_nonpos_delta_reg,
-
-            # all-candidate diagnostics
-            "mode_rec_mean": mode_rec_all.mean(),
-            "prior_rec_mean": prior_rec_all.mean(),
-            "pred_rec_mean": pred_rec_all.mean(),
-
-            # top-1 positive-mode diagnostics
-            "top1_mode_rec_mean": mode_rec_top1.mean(),
-            "top1_prior_rec_mean": prior_rec_top1.mean(),
-            "top1_pred_rec_mean": pred_rec_top1.mean(),
-            "top1_refine_improve_from_prior": (prior_rec_top1 - pred_rec_top1).mean(),
-            "top1_idx_mean": top1_idx.float().mean(),
-
-            # oracle diagnostics
-            "best_mode_rec_mean": best_mode_rec.mean(),
-            "best_prior_rec_mean": best_prior_rec.mean(),
-            "best_pred_rec_mean": best_pred_rec.mean(),
-            "oracle_refine_improve_from_prior": (best_prior_rec - best_pred_rec).mean(),
-
-            # indices
-            "best_idx": best_idx,
-            "top1_idx": top1_idx.squeeze(1),
-
-            # predictions
-            "prediction_best": prediction_best,
-            "prediction_candidate_top1": pred_top1,
-            "prediction_candidate_best": pred_oracle_best,
-
-            # all candidates
-            "prediction_all": pred_all,
-            "mode_all": mode_all,
-            "prior_all": prior_all,
-        }
-
-        if anchor_prior_all is not None:
-            anchor_prior_rec_all = self._rec_matrix(anchor_prior_all, gt_expand)
-            out["anchor_prior_rec_mean"] = anchor_prior_rec_all.mean()
-            out["best_anchor_prior_rec_mean"] = anchor_prior_rec_all.min(dim=1).values.mean()
-            out["best_refine_improve_from_anchor_prior"] = (
-                anchor_prior_rec_all.min(dim=1).values - best_pred_rec
-            ).mean()
-
-        # -------------------------------------------------
-        # 13) Merge auxiliary logs
-        # -------------------------------------------------
-        out.update(pred_neighbor_dict)
-
-        if self.use_drift_obj:
-            out = self._append_drift_info(out, drift_info, device=device)
-
-        return out
-
     def _compute_joint_residual_drift_loss(
         self,
         pred_all: torch.Tensor,      # [B, M, T, 4]
         prior_all: torch.Tensor,     # [B, M, T, 4]
         gt_norm: torch.Tensor,       # [B, T, 4]
         loss_ego_rec: torch.Tensor,
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
     ):
         """
         Joint residual drifting for Anchor-Gaussian prior.
@@ -424,14 +285,17 @@ class ModeDecoder23(ModeDecoder):
         S = T * D
 
         residual_gen = (pred_all - prior_all).reshape(B, M, S)          # [B, M, S]
-        residual_pos = (gt_norm[:, None] - prior_all).reshape(B, M, S)  # [B, M, S]
+        residual_pos, weight_pos, refine_info = self._residual_drift_positive_set(
+            prior=prior_all, gt_norm=gt_norm,
+            refined_norm=refined_norm, refined_valid_mask=refined_valid_mask,
+        )
 
         loss_drift_vec, drift_info = official_drift_loss(
             gen=residual_gen,
             fixed_pos=residual_pos,
             fixed_neg=None,
             weight_gen=None,
-            weight_pos=None,
+            weight_pos=weight_pos,
             weight_neg=None,
             R_list=self.temperatures,
         )
@@ -451,12 +315,13 @@ class ModeDecoder23(ModeDecoder):
         loss_drift = raw_drift * drift_weight
 
         if isinstance(drift_info, dict):
+            drift_info.update(refine_info)
             drift_info.update(
                 {
                     "joint_residual_raw": raw_drift.detach(),
                     "joint_residual_gen_norm": residual_gen.norm(dim=-1).mean().detach(),
                     "joint_residual_pos_norm": residual_pos.norm(dim=-1).mean().detach(),
-                    "joint_residual_gap": (residual_gen - residual_pos).abs().mean().detach(),
+                    "joint_residual_gap": (residual_gen - (gt_norm[:, None] - prior_all).reshape(B, M, S)).abs().mean().detach(),
                 }
             )
 
@@ -469,6 +334,8 @@ class ModeDecoder23(ModeDecoder):
         gt_norm: torch.Tensor,       # [B, T, 4]
         loss_ego_rec: torch.Tensor,
         mode_weight: torch.Tensor = None,  # [B, M], detached GT responsibility
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
     ):
         """Official drifting field in prediction space, with soft gradient gating.
 
@@ -479,7 +346,10 @@ class ModeDecoder23(ModeDecoder):
         B, M, T, D = pred_all.shape
         S = T * D
         gen = pred_all.reshape(B, M, S)
-        fixed_pos = gt_norm[:, None].reshape(B, 1, S)
+        positive_bank, weight_pos, refine_info = self._drift_positive_bank(
+            gt_norm, refined_norm, refined_valid_mask,
+        )
+        fixed_pos = positive_bank.reshape(B, positive_bank.shape[1], S)
 
         # Keep the original official force and stop-gradient target unchanged.
         target, scale_inputs, drift_info = official_drift_target(
@@ -487,7 +357,7 @@ class ModeDecoder23(ModeDecoder):
             fixed_pos=fixed_pos,
             fixed_neg=None,
             weight_gen=None,
-            weight_pos=None,
+            weight_pos=weight_pos,
             weight_neg=None,
             R_list=self.temperatures,
         )
@@ -518,6 +388,7 @@ class ModeDecoder23(ModeDecoder):
         loss_drift = raw_drift * drift_weight
 
         if isinstance(drift_info, dict):
+            drift_info.update(refine_info)
             drift_info.update({
                 "absolute_joint_raw": raw_drift.detach(),
                 "absolute_gen_norm": gen.detach().norm(dim=-1).mean(),
@@ -662,7 +533,6 @@ class ModeDecoder23(ModeDecoder):
     def _sample_anchor_gaussian_prior(
         self,
         mode_all: torch.Tensor,       # [B, M, T, 4]
-        is_cfg_pair: bool = False,
     ):
         B = mode_all.shape[0]
 
@@ -672,13 +542,7 @@ class ModeDecoder23(ModeDecoder):
         )
 
         def _sample_scaled_noise():
-            if is_cfg_pair:
-                B0 = B // 2
-                eps_base = torch.randn_like(mode_all[:B0])
-                noise_base = eps_base * sigma_all[:B0]
-                return torch.cat([noise_base, noise_base], dim=0)
-            else:
-                return torch.randn_like(mode_all) * sigma_all
+            return torch.randn_like(mode_all) * sigma_all
 
         if self.prior_type == "fixed_anchor":
             noise_all = torch.zeros_like(mode_all)
@@ -703,10 +567,8 @@ class ModeDecoder23(ModeDecoder):
 
             # Independent low-frequency coefficients: 1 multiplicative field
             # shared by x/y, and 2 additive fields (one per XY coordinate).
-            B0 = B // 2 if is_cfg_pair else B
+            B0 = B
             eps = torch.randn(B0, M, 3, K, device=mode_all.device, dtype=calc_dtype)
-            if is_cfg_pair:
-                eps = torch.cat((eps, eps), dim=0)
             z = torch.einsum("bmdk,kt->bmtd", eps, basis)
             z_mul, z_add = z[..., 0], z[..., 1:3]
 
@@ -742,49 +604,7 @@ class ModeDecoder23(ModeDecoder):
         prior_all = torch.cat([prior_all[..., :2], cs], dim=-1)
 
         return prior_all, noise_all, sigma_all
-    
-    def _get_cfg_flags(self, inputs, B: int, device):
-        # Return cfg_flags with shape [B]. 1: conditioned 0: unconditioned
-        cfg_flags = inputs.get("cfg_flags", None)
-        if cfg_flags is None:
-            cfg_flags = torch.ones(B, device=device, dtype=torch.long)
-        else:
-            cfg_flags = cfg_flags.view(-1).to(device=device, dtype=torch.long)
-        return cfg_flags
 
-    def _is_cfg_inference_pair(self, cfg_flags: torch.Tensor, B: int) -> bool:
-        """
-        判断当前 batch 是否是 CFG 推理结构:
-            [cond batch, uncond batch]
-            cfg_flags = [1...1, 0...0]
-        """
-        if self.training or not self.use_cfg_cond or cfg_flags is None or B % 2 != 0 or cfg_flags.numel() != B:
-            return False
-
-        B0 = B // 2
-        is_cond_first = torch.all(cfg_flags[:B0] == 1).item()
-        is_uncond_second = torch.all(cfg_flags[B0:] == 0).item()
-
-        return bool(is_cond_first and is_uncond_second)
-
-
-    def _slice_inputs_for_cfg_score(self, inputs: dict, B0: int) -> dict:
-        # CFG 推理时 inputs 已经被扩展成 2B.PDM 评分应该只用前 B 个 conditioned inputs。
-        out = {}
-        for k, v in inputs.items():
-            if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == 2 * B0:
-                out[k] = v[:B0]
-            else:
-                out[k] = v
-
-        if "cfg_flags" in out and torch.is_tensor(out["cfg_flags"]):
-            out["cfg_flags"] = torch.ones(
-                B0,
-                device=out["cfg_flags"].device,
-                dtype=out["cfg_flags"].dtype,
-            )
-
-        return out
 
     def _build_candidate_cross_attn_dist(
         self,
@@ -838,20 +658,49 @@ class ModeDecoder23(ModeDecoder):
         return dist
 
 
-    def _compute_pred_neighbor_loss(self, inputs, encoder_outputs, route_ctx):
-        loss_dict={}
-        if self.use_pred_neighbor and "neighbors_future_gt" in inputs:
-            aux_loss, aux_logs = self.pred_neighbor_head.compute_loss(
-                encoder_outputs=encoder_outputs,
-                inputs=inputs,
-                route_ctx=route_ctx,
-                cfg_flags=inputs.get("cfg_flags", None),
+    def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None):
+        """One-to-one positive coverage + joint drifting over every mode."""
+        from scipy.optimize import linear_sum_assignment
+
+        positives, weights, info = self._drift_positive_bank(
+            gt_norm, refined_norm, refined_valid_mask
+        )
+        positives = positives.detach().float()
+        if weights is None:
+            weights = positives.new_ones(positives.shape[:2])
+        weights = weights.detach().float()
+        pred = pred_all.float()
+        B, M = pred.shape[:2]
+
+        # Reuse the reconstruction metric, including its optional time weights.
+        costs = torch.stack([
+            self._rec_matrix(pred, target[:, None].expand_as(pred))
+            for target in positives.unbind(dim=1)
+        ], dim=-1)  # [B, M, P]
+        cost_cpu = (costs.detach() * weights[:, None]).cpu().numpy()
+        valid = weights.cpu() > 0
+        matched = torch.zeros_like(valid, dtype=torch.long)
+        for b in range(B):
+            pos_idx = valid[b].nonzero(as_tuple=True)[0]
+            if pos_idx.numel() > M:
+                raise ValueError("Matched loss requires at least one mode per valid positive")
+            _, mode_idx = linear_sum_assignment(cost_cpu[b][:, pos_idx.numpy()].T)
+            matched[b, pos_idx] = torch.from_numpy(mode_idx)
+        matched = matched.to(pred.device)
+
+        matched_costs = costs.gather(1, matched[:, None]).squeeze(1)
+        loss_rec = (matched_costs * weights).sum(dim=1).mean() * self.rec_weight
+        loss_drift = pred.new_zeros(())
+        if self.use_drift_obj and self.drift_weight != 0:
+            per_scene, drift_info = official_drift_loss(
+                gen=pred.flatten(2),
+                fixed_pos=positives.flatten(2),
+                weight_pos=weights,
+                R_list=self.temperatures,
             )
-            loss_dict["pred_neighbor_loss"] = self.pred_neighbor_weight * aux_loss
-            for k, v in aux_logs.items():
-                loss_dict[k] = v
-            
-        return loss_dict
+            loss_drift = per_scene.mean() * self.drift_weight
+            info.update(drift_info)
+        return loss_rec, loss_drift, info, matched[:, 0]
 
     def _compute_train_loss(
         self,
@@ -860,24 +709,11 @@ class ModeDecoder23(ModeDecoder):
         pred_all: torch.Tensor,     # [B, M, T, 4]
         gt_norm: torch.Tensor,       # [B, T, 4]
         pred_segments=None,
-        pred_arm = None,
-        pred_neighbor_dict=None,
-        anchor_prior_all: torch.Tensor = None
+        anchor_prior_all: torch.Tensor = None,
+        refined_norm: torch.Tensor = None,
+        refined_valid_mask: torch.Tensor = None,
     ) -> dict:       
        
-        if self.use_top_supervision:
-            return self._compute_train_loss_top(
-                mode_all=mode_all,
-                prior_all=prior_all,
-                pred_all=pred_all,
-                gt_norm=gt_norm,
-                pred_segments=pred_segments,
-                pred_arm=pred_arm,
-                pred_neighbor_dict=pred_neighbor_dict,
-                anchor_prior_all=anchor_prior_all,
-            )
-        if pred_neighbor_dict is None:
-            pred_neighbor_dict = {}     
         B, M, T, D = mode_all.shape
         batch_idx = torch.arange(B, device=gt_norm.device)
 
@@ -889,42 +725,46 @@ class ModeDecoder23(ModeDecoder):
         mode_rec_all = self._rec_matrix(mode_all, gt_expand)
         prior_rec_all = self._rec_matrix(prior_all, gt_expand)
         pred_rec_all = self._rec_matrix(pred_all, gt_expand)
-        if getattr(self, "is_random_z_prior", False):
-            resp_rec_all = prior_rec_all
+        matched_gt_idx = None
+        if self.use_matched_loss:
+            loss_ego_rec, loss_drift, drift_info, matched_gt_idx = self._compute_matched_loss(
+                pred_all, gt_norm, refined_norm, refined_valid_mask
+            )
+            drift_weight = float(self.drift_weight) if self.use_drift_obj else 0.0
         else:
-            resp_rec_all = mode_rec_all
-
-        
-        tau = max(float(self.mode_refine_tau), 1e-6)
-        soft_w = torch.softmax(-resp_rec_all.detach() / tau, dim=1)
-        uni_w = torch.full_like(soft_w, 1.0 / M)
-
-        rec_w = self.mode_uniform_weight * uni_w + (1.0 - self.mode_uniform_weight) * soft_w
-        rec_w = rec_w / rec_w.sum(dim=1, keepdim=True).clamp_min(1e-6)
-
-        loss_ego_rec = (rec_w * pred_rec_all).sum(dim=1).mean() * self.rec_weight
-
-        # -------------------------------------------------
-        # 3) Drift loss
-        # -------------------------------------------------
-        loss_drift = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
-        drift_weight = float(self.drift_weight)
-
-        if self.use_drift_obj:
-            if self.residual_drift_loss:
-                loss_drift, drift_weight, drift_info = self._compute_joint_residual_drift_loss(
-                    pred_all=pred_all,
-                    prior_all=prior_all,
-                    gt_norm=gt_norm,
-                    loss_ego_rec=loss_ego_rec,
-                )    
+            if getattr(self, "is_random_z_prior", False):
+                resp_rec_all = prior_rec_all
             else:
-                loss_drift, drift_weight, drift_info = self._compute_absolute_joint_drift_loss(
-                    pred_all=pred_all,
-                    gt_norm=gt_norm,
-                    loss_ego_rec=loss_ego_rec,
-                    mode_weight=rec_w if self.prior_type == "anchor_gaussian2" else None,
-                )
+                resp_rec_all = mode_rec_all
+
+            tau = max(float(self.mode_refine_tau), 1e-6)
+            soft_w = torch.softmax(-resp_rec_all.detach() / tau, dim=1)
+            uni_w = torch.full_like(soft_w, 1.0 / M)
+            rec_w = self.mode_uniform_weight * uni_w + (1.0 - self.mode_uniform_weight) * soft_w
+            rec_w = rec_w / rec_w.sum(dim=1, keepdim=True).clamp_min(1e-6)
+            loss_ego_rec = (rec_w * pred_rec_all).sum(dim=1).mean() * self.rec_weight
+
+            loss_drift = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
+            drift_weight = float(self.drift_weight)
+            if self.use_drift_obj:
+                if self.residual_drift_loss:
+                    loss_drift, drift_weight, drift_info = self._compute_joint_residual_drift_loss(
+                        pred_all=pred_all,
+                        prior_all=prior_all,
+                        gt_norm=gt_norm,
+                        loss_ego_rec=loss_ego_rec,
+                        refined_norm=refined_norm,
+                        refined_valid_mask=refined_valid_mask,
+                    )
+                else:
+                    loss_drift, drift_weight, drift_info = self._compute_absolute_joint_drift_loss(
+                        pred_all=pred_all,
+                        gt_norm=gt_norm,
+                        loss_ego_rec=loss_ego_rec,
+                        mode_weight=rec_w if self.prior_type == "anchor_gaussian2" else None,
+                        refined_norm=refined_norm,
+                        refined_valid_mask=refined_valid_mask,
+                    )
 
         # 6) Segment consistency, only for SegModeDecoder3
         loss_consistency = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
@@ -942,17 +782,10 @@ class ModeDecoder23(ModeDecoder):
         best_prior_rec = prior_rec_all.min(dim=1).values
         best_pred_rec = pred_rec_all.min(dim=1).values
 
-        prediction_best = pred_best
-        loss_arm_rec = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
-        if pred_arm is not None:
-            loss_arm_rec = self._rec_scalar(pred_arm, gt_norm) * self.rec_weight * float(self.arm_rec_weight)
-            prediction_best = pred_arm
+        # Both decoder forwards expose this as prediction for the GT hybrid loss.
+        prediction_best = pred_best if matched_gt_idx is None else pred_all[batch_idx, matched_gt_idx]
         
-        pred_neighbor_loss = torch.tensor(0.0, device=gt_norm.device, dtype=gt_norm.dtype,)
-        if pred_neighbor_dict:
-            pred_neighbor_loss = pred_neighbor_dict['pred_neighbor_loss']
-
-        loss = (loss_ego_rec + loss_drift + loss_consistency + loss_arm_rec + pred_neighbor_loss) # + loss_res_reg + loss_feas )
+        loss = (loss_ego_rec + loss_drift + loss_consistency) # + loss_res_reg + loss_feas )
 
         out = {
             "loss": loss,
@@ -961,7 +794,6 @@ class ModeDecoder23(ModeDecoder):
             # "loss_res_reg": loss_res_reg,
             # "loss_feas": loss_feas,
             "loss_consistency": loss_consistency,
-            "loss_arm_rec": loss_arm_rec,
             "drift_weight": torch.tensor(drift_weight, device=gt_norm.device),
 
             "mode_rec_mean": mode_rec_all.mean(),
@@ -984,6 +816,8 @@ class ModeDecoder23(ModeDecoder):
             "prior_all": prior_all,
             # "delta_all": delta_all,
         }
+        if matched_gt_idx is not None:
+            out["matched_gt_idx"] = matched_gt_idx
         if anchor_prior_all is not None:
             anchor_prior_rec_all = self._rec_matrix(anchor_prior_all, gt_expand)
             out["anchor_prior_rec_mean"] = anchor_prior_rec_all.mean()
@@ -991,7 +825,6 @@ class ModeDecoder23(ModeDecoder):
             out["best_refine_improve_from_anchor_prior"] = (
                 anchor_prior_rec_all.min(dim=1).values - best_pred_rec
             ).mean()
-        out.update(pred_neighbor_dict)
         if self.use_drift_obj:
             out = self._append_drift_info(out, drift_info, device=gt_norm.device)
         return out
@@ -1152,9 +985,6 @@ class ModeDecoder23(ModeDecoder):
         M = self.full_num_modes
         device = ego_neighbor_encoding.device
 
-        cfg_flags = self._get_cfg_flags(inputs, B=B, device=device)
-        is_cfg_pair = self._is_cfg_inference_pair(cfg_flags, B)
-
         if self.is_basic_regression:
             mode_all = self.basic_mode_query[None].expand(B, -1, -1, -1).to(
                 device=device,
@@ -1180,10 +1010,7 @@ class ModeDecoder23(ModeDecoder):
             sigma_all = torch.zeros_like(net_prior_all)
 
         else:
-            prior_all, noise_all, sigma_all = self._sample_anchor_gaussian_prior(
-                mode_all=mode_all,
-                is_cfg_pair=is_cfg_pair,
-            )
+            prior_all, noise_all, sigma_all = self._sample_anchor_gaussian_prior(mode_all=mode_all,)
             net_prior_all = prior_all
 
             if self.training:
@@ -1219,7 +1046,6 @@ class ModeDecoder23(ModeDecoder):
             cross_c=ego_neighbor_encoding,
             route_encoding=route_ctx,
             cond_padding_mask=cond_padding_mask,
-            cfg_flags=cfg_flags if self.use_cfg_cond else None,
             cross_attn_dist=cross_attn_dist,
         ).reshape(B, M, T, 4)
         if self.is_basic_regression:
@@ -1231,15 +1057,12 @@ class ModeDecoder23(ModeDecoder):
             delta_all = decoder_out
             pred_all = net_prior_all + delta_all
         
-        pred_arm, arm_aux = (self.arm_head(pred_cand=pred_all.detach(), scene_tokens=ego_neighbor_encoding, scene_mask=cond_padding_mask,
-        )) if self.use_arm_head else (None,{})
         # -------------------------------------------------
         # Train
         # -------------------------------------------------
         if self.training:
             gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
             
-            pred_neighbor_dict = self._compute_pred_neighbor_loss(inputs, encoder_outputs, route_ctx)
             if self.is_basic_regression:
                 mode_all = pred_all.detach()
                 net_prior_all = pred_all.detach()
@@ -1254,9 +1077,9 @@ class ModeDecoder23(ModeDecoder):
                 prior_all=net_prior_all,
                 pred_all=pred_all,
                 gt_norm=gt_traj,
-                pred_arm=pred_arm,
-                pred_neighbor_dict=pred_neighbor_dict,
-                anchor_prior_all=prior_all
+                anchor_prior_all=prior_all,
+                refined_norm=(inputs.get("refined_trajectories_norm") if self.use_refine else None),
+                refined_valid_mask=(inputs.get("refined_valid_mask") if self.use_refine else None),
             )
             loss_dict.update(bridge_logs)
             pred_best = loss_dict.pop("prediction_best")
@@ -1271,36 +1094,12 @@ class ModeDecoder23(ModeDecoder):
                 "anchor_prior_all": anchor_prior_world,
                 "delta_all": delta_all,
                 "target": gt_traj,
-                "cfg_flags": cfg_flags,
                 **loss_dict,
             }
 
         # -------------------------------------------------
         # Inference
         # -------------------------------------------------
-        score_inputs = inputs
-        if is_cfg_pair:
-            B0 = B // 2
-
-            mode_cond = mode_all[:B0]
-            prior_cond = prior_all[:B0]
-            delta_cond = delta_all[:B0]
-            delta_uncond = delta_all[B0:]
-
-            cfg_weight = float(inputs.get("cfg_weight", self.cfg_weight))
-            delta_guided = delta_uncond + cfg_weight * (delta_cond - delta_uncond)
-
-            mode_all = mode_cond
-            prior_all = prior_cond
-            delta_all = delta_guided
-            B = B0
-            pred_all = prior_all + delta_all
-
-            ego_neighbor_encoding = ego_neighbor_encoding[:B0]
-            cond_padding_mask = cond_padding_mask[:B0] if cond_padding_mask is not None else None
-
-            score_inputs = self._slice_inputs_for_cfg_score(inputs, B0)
-
         pred_world_all = self._postprocess_prediction(pred_all)
 
         if self.is_basic_regression:
@@ -1310,6 +1109,7 @@ class ModeDecoder23(ModeDecoder):
             mode_all = torch.zeros_like(prior_all)
 
         outputs = {
+            "prediction": pred_world_all[:, 0],
             "pred_all": pred_all,
             "prediction_all": pred_world_all,
             "mode_all": self._postprocess_prediction(mode_all),
@@ -1318,21 +1118,10 @@ class ModeDecoder23(ModeDecoder):
             "candidate_scores": None,
             "best_idx": None,
             "prediction_rerank": None,
-            "cfg_used": torch.tensor(is_cfg_pair, device=pred_world_all.device),
-            "cfg_weight": torch.tensor(self.cfg_weight, device=pred_world_all.device),
             "scorer_scene_tokens": ego_neighbor_encoding.detach(),
             "scorer_route_ctx": route_ctx.detach() if route_ctx is not None else None,
             # **score_dict,
         }
-
-        if self.use_arm_head:
-            pred_arm_world = self._postprocess_prediction(pred_arm)
-            outputs["prediction"] = pred_arm_world
-            outputs["prediction_arm"] = pred_arm_world
-            for k, v in arm_aux.items():
-                outputs[k] = v
-        else:
-            outputs["prediction"] = pred_world_all[:, 0]
 
         return outputs
 
@@ -1532,16 +1321,11 @@ class SegModeDecoder23(ModeDecoder23):
 
         pred_all = net_prior_all + delta_all
 
-        pred_arm, arm_aux = (self.arm_head(pred_cand=pred_all.detach(), scene_tokens=ego_neighbor_encoding, scene_mask=cond_padding_mask,
-        )) if self.use_arm_head else (None,{})
-
         # -------------------------------------------------
         # Train
         # -------------------------------------------------
         if self.training:
             gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
-
-            pred_neighbor_dict = self._compute_pred_neighbor_loss(inputs, encoder_outputs, route_ctx)
 
             loss_dict = self._compute_train_loss(
                 mode_all=mode_all,
@@ -1549,232 +1333,9 @@ class SegModeDecoder23(ModeDecoder23):
                 pred_all=pred_all,
                 gt_norm=gt_traj,
                 pred_segments=pred_seg_all,
-                pred_arm=pred_arm,
-                pred_neighbor_dict=pred_neighbor_dict,
-                anchor_prior_all=prior_all
-            )
-
-            loss_dict.update(bridge_logs)
-
-            pred_best = loss_dict.pop("prediction_best")
-
-            return {
-                "prediction": pred_best,
-                "pred_all": pred_all,
-                "prediction_all": loss_dict["prediction_all"],
-                "mode_all": loss_dict["mode_all"],
-                "prior_all": loss_dict["prior_all"],
-                "anchor_prior_all": self._postprocess_prediction(prior_all),
-                "delta_all": delta_all,
-                "delta_seg": delta_seg,
-                "pred_segments": pred_seg_all,
-                "target": gt_traj,
-                **loss_dict,
-            }
-
-        # -------------------------------------------------
-        # Inference
-        # -------------------------------------------------
-        pred_world_all = self._postprocess_prediction(pred_all)
-
-        # planner_scores, score_dict = rerank_candidates_pdm(
-        #     pred_world_all,
-        #     inputs,
-        # )
-
-        # best_idx = planner_scores.argmin(dim=1)
-        # batch_idx = torch.arange(B, device=pred_world_all.device)
-        # pred_best = pred_world_all[batch_idx, best_idx]
-
-        outputs = {
-            "pred_all": pred_all,
-            "prediction_all": pred_world_all,
-            "mode_all": self._postprocess_prediction(mode_all),
-            "prior_all": self._postprocess_prediction(prior_all),
-            "delta_all": delta_all,
-            "candidate_scores": None, #planner_scores,
-            "best_idx": None, #best_idx,
-            "prediction_rerank": None,
-            "delta_seg": delta_seg,
-            "pred_segments": pred_seg_all,
-            "scorer_scene_tokens": ego_neighbor_encoding.detach(),
-            "scorer_route_ctx": route_ctx.detach() if route_ctx is not None else None,
-            # **score_dict,
-        }
-
-        if self.use_arm_head:
-            pred_arm_world = self._postprocess_prediction(pred_arm)
-
-            outputs["prediction"] = pred_arm_world
-            outputs["prediction_arm"] = pred_arm_world
-
-            for k, v in arm_aux.items():
-                outputs[k] = v
-        else:
-            outputs["prediction"] = None # pred_best
-
-        return outputs
-
-
-class TimeSegModeDecoder23(SegModeDecoder23):
-    """
-    Segment decoder with time-step tokenization.
-    Same segment slicing/assembly as SegModeDecoder23, but each point inside
-    each segment is treated as a token.
-
-    Vectorized SegModeDecoder23:
-        [B, M, P, L, 4] -> [B, M, P, H]
-
-    Time-serialized version:
-        [B, M, P, L, 4] -> [B, M, P*L, H]
-    """
-
-    def __init__(self, config):
-        super().__init__(config)
-
-        # Replace vectorized segment transformer with ModeDecoder-style
-        # time-token transformer.
-        self.drift_net = DriftTransformer(
-            route_encoder=self.build_route_encoder(config),
-            depth=config.decoder_depth,
-            output_dim=4,
-            hidden_dim=config.hidden_dim,
-            heads=config.num_heads,
-            dropout=config.decoder_drop_path_rate,
-            future_length=self.num_segments * self.action_len,
-            latent_dim=4,
-            use_cfg_embedding=self.use_cfg_cond,
-            enable_attn_dist=self.enable_attn_dist,
-            attn_key_token_num=self.scene_token_num,
-            enable_anchor_dist=self.enable_anchor_dist,
-        )
-    
-    def forward(self, encoder_outputs, inputs):
-        ego_neighbor_encoding, route_lanes, _ = self._extract_common_inputs(
-            encoder_outputs, inputs
-        )
-        cond_padding_mask = encoder_outputs.get("encoding_mask", None)
-        cross_attn_dist = encoder_outputs.get("cross_attn_dist", None)
-        scene_loc = encoder_outputs.get("scene_loc", None)
-
-        self.epoch = inputs["epoch"] if "epoch" in inputs else 0
-
-        B = ego_neighbor_encoding.shape[0]
-        T = self._future_len
-        M = self.full_num_modes
-
-        mode_all = self._expand_mode_bank_full(B, world=False)               # [B, M, T, 4]
-        mode_world_seg_all = self._expand_mode_bank_world_segments_full(B)   # [B, M, P, L, 4]
-
-        route_ctx = self.drift_net.route_encoder(route_lanes)
-
-        # -------------------------------------------------
-        # 1) Sample full-trajectory Gaussian prior
-        # -------------------------------------------------
-        prior_all, noise_all, sigma_all = self._sample_anchor_gaussian_prior(
-            mode_all=mode_all,
-            is_cfg_pair=False,
-        )
-        gt_traj = None
-        bridge_logs = {}
-        net_prior_all = prior_all
-
-        if self.training:
-            gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
-            net_prior_all, bridge_logs = self._build_bridge_prior(
-                prior_all=prior_all,
-                gt_norm=gt_traj,
-                sigma_all=sigma_all,
-                mode_all=mode_all,
-            )
-
-        prior_seg_all = segmentize_full_modes(
-            net_prior_all,
-            self.segment_starts,
-            self.action_len,
-        )  # [B, M, P, L, 4]
-
-        # -------------------------------------------------
-        # 2) Segment-level distance bias
-        # Must use cumulative/world xy.
-        # -------------------------------------------------
-        if (self.enable_attn_dist and self.enable_anchor_dist and scene_loc is not None):
-            if self.attn_dist_source == "anchor":
-                dist_seg = mode_world_seg_all
-            else:
-                prior_world = self._postprocess_prediction(prior_all)
-                dist_seg = segmentize_full_modes(
-                    prior_world,
-                    self.segment_starts,
-                    self.action_len,
-                )
-
-            cross_attn_dist = self._build_candidate_segment_cross_attn_dist(
-                traj_seg=dist_seg,
-                scene_loc=scene_loc,
-                scene_mask=cond_padding_mask,
-            )
-
-        # -------------------------------------------------
-        # 3) Segment generation: prior_seg -> delta_seg
-        # -------------------------------------------------
-        B, M, P, L, D = prior_seg_all.shape
-
-        z_seq = prior_seg_all.reshape(B, M, P * L, D)
-
-        if cross_attn_dist is not None and cross_attn_dist.dim() == 4:
-            # [B, M, P, N] -> [B, M, P*L, N]
-            cross_attn_dist = (
-                cross_attn_dist[:, :, :, None, :]
-                .expand(B, M, P, L, cross_attn_dist.shape[-1])
-                .reshape(B, M, P * L, cross_attn_dist.shape[-1])
-            )
-
-        delta_seq = self.drift_net.forward_modes(
-            z=z_seq,
-            cross_c=ego_neighbor_encoding,
-            route_encoding=route_ctx,
-            cond_padding_mask=cond_padding_mask,
-            cfg_flags=None,
-            cross_attn_dist=cross_attn_dist,
-        )
-
-        delta_seg = delta_seq.reshape(B, M, P, L, D)
-
-        # Segment prediction for consistency.
-        pred_seg_all = prior_seg_all + delta_seg
-
-        # Assemble segment residuals, then add to full prior.
-        delta_all = assemble_segments(
-            delta_seg,
-            future_len=T,
-            action_len=self.action_len,
-            action_overlap=self.action_overlap,
-            method=self.assemble_method,
-        ).reshape(B, M, T, 4)
-
-        pred_all = net_prior_all + delta_all
-
-        pred_arm, arm_aux = (self.arm_head(pred_cand=pred_all.detach(), scene_tokens=ego_neighbor_encoding, scene_mask=cond_padding_mask,
-        )) if self.use_arm_head else (None,{})
-
-        # -------------------------------------------------
-        # Train
-        # -------------------------------------------------
-        if self.training:
-            gt_traj = inputs["sampled_trajectories"][:, :self._future_len]
-
-            pred_neighbor_dict = self._compute_pred_neighbor_loss(inputs, encoder_outputs, route_ctx)
-
-            loss_dict = self._compute_train_loss(
-                mode_all=mode_all,
-                prior_all=net_prior_all,
-                pred_all=pred_all,
-                gt_norm=gt_traj,
-                pred_segments=pred_seg_all,
-                pred_arm=pred_arm,
-                pred_neighbor_dict=pred_neighbor_dict,
-                anchor_prior_all=prior_all
+                anchor_prior_all=prior_all,
+                refined_norm=(inputs.get("refined_trajectories_norm") if self.use_refine else None),
+                refined_valid_mask=(inputs.get("refined_valid_mask") if self.use_refine else None),
             )
 
             loss_dict.update(bridge_logs)
@@ -1801,6 +1362,7 @@ class TimeSegModeDecoder23(SegModeDecoder23):
         pred_world_all = self._postprocess_prediction(pred_all)
 
         outputs = {
+            "prediction": None,
             "pred_all": pred_all,
             "prediction_all": pred_world_all,
             "mode_all": self._postprocess_prediction(mode_all),
@@ -1815,16 +1377,5 @@ class TimeSegModeDecoder23(SegModeDecoder23):
             "scorer_route_ctx": route_ctx.detach() if route_ctx is not None else None,
             # **score_dict,
         }
-
-        if self.use_arm_head:
-            pred_arm_world = self._postprocess_prediction(pred_arm)
-
-            outputs["prediction"] = pred_arm_world
-            outputs["prediction_arm"] = pred_arm_world
-
-            for k, v in arm_aux.items():
-                outputs[k] = v
-        else:
-            outputs["prediction"] = None # pred_best
 
         return outputs

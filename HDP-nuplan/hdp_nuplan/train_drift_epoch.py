@@ -35,6 +35,42 @@ def scalarize_loss_dict(loss_dict):
 
     return log_loss
 
+def _refined_positive_inputs(batch, norm, future_len, device,
+                             refined_pose=None, aug_valid=None):
+    """Convert NPZ refined to normalized inputs for both decoder variants.
+
+    The source-code policy is intentionally applied *after* augmentation.
+    source 0/3: successful generation (normal/relaxed), both accepted;
+    source 1: stationary GT reuse; 2: invalid fallback. No GT duplicates.
+    """
+    if len(batch) == 11:
+        return None, None
+    if len(batch) != 15:
+        raise ValueError(f"Expected 11 or 15 dataset fields; got {len(batch)}")
+    if refined_pose is None:
+        refined_pose = batch[11].to(device=device, dtype=torch.float32)
+    if aug_valid is None:
+        aug_valid = batch[12].to(device=device, dtype=torch.bool)
+    source = batch[13].to(device=device)
+    physics = batch[14].to(device=device, dtype=torch.bool)
+    B, R, T, D = refined_pose.shape
+    if (R, D) != (7, 3) or T < future_len or source.shape != (B, 7) \
+            or physics.shape != (B, 7) or aug_valid.shape != (B, 7):
+        raise ValueError("Refined NPZ expects [B,7,T>=future_len,3] plus masks [B,7]")
+    pose = refined_pose[:, :, :future_len]
+    valid = aug_valid & physics & ((source == 0) | (source == 3))
+    valid &= torch.isfinite(pose).all(dim=(-1, -2))
+    # Avoid NaNs in the normalization stage, even for unused positions.
+    pose = torch.where(valid[:, :, None, None], pose, torch.zeros_like(pose))
+    if hasattr(norm, "normalize_pose_trajectories"):
+        refine_norm = norm.normalize_pose_trajectories(pose)
+    else:
+        from hdp_nuplan.utils.normalizer import StateNormalizer
+        refine_norm = norm(StateNormalizer.pose_to_drift_features(pose))
+    refine_norm = torch.where(valid[:, :, None, None], refine_norm, torch.zeros_like(refine_norm))
+    return refine_norm.detach(), valid.detach()
+
+
 def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePerturbation = None, scorer=None):
     epoch_loss = []
     if scorer is None:
@@ -86,11 +122,33 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
 
             ego_future = batch[1].to(args.device)
             neighbors_future = batch[3].to(args.device)
+            use_refine = bool(getattr(args, "use_refine", False))
+            expected_fields = 15 if use_refine else 11
+            if len(batch) != expected_fields:
+                raise ValueError(
+                    f"use_refine={use_refine} requires a {expected_fields}-field "
+                    f"dataset batch, got {len(batch)} fields"
+                )
+            refined_pose, augmented_valid = None, None
+            if use_refine:
+                refined_pose = batch[11].to(args.device, dtype=ego_future.dtype)
+                augmented_valid = batch[12].to(args.device, dtype=torch.bool)
 
-            # Normalize to ego-centric
             if aug is not None:
-                inputs, ego_future, neighbors_future = aug(inputs, ego_future, neighbors_future)
-            
+                if refined_pose is None:
+                    inputs, ego_future, neighbors_future = aug(inputs, ego_future, neighbors_future)
+                else:
+                    inputs, ego_future, neighbors_future, refined_pose, augmented_valid = aug(
+                        inputs, ego_future, neighbors_future, refined_trajectories=refined_pose, refined_valid_mask=augmented_valid,)
+
+            refined_norm, refined_mask = None, None
+            if use_refine:
+                refined_norm, refined_mask = _refined_positive_inputs(
+                    batch=batch, norm=args.state_normalizer, future_len=args.future_len,
+                    device=args.device,
+                    refined_pose=refined_pose, aug_valid=augmented_valid,
+                )
+
             ego_current_state_raw = inputs["ego_current_state"].clone()
             neighbor_agents_past_raw = inputs["neighbor_agents_past"].clone()
 
@@ -140,6 +198,9 @@ def train_drift_epoch(data_loader, model, optimizer, args, ema, aug: StatePertur
             inputs["ego_current_state_raw"] = ego_current_state_raw
             inputs["neighbor_agents_past_raw"] = neighbor_agents_past_raw
             inputs["raw_inputs_for_pdm"] = raw_inputs_for_pdm
+            if refined_norm is not None:
+                inputs["refined_trajectories_norm"] = refined_norm
+                inputs["refined_valid_mask"] = refined_mask
 
             optimizer.zero_grad()
             loss = {}

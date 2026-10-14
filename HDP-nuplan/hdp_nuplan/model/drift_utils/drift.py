@@ -18,7 +18,7 @@ def _normalize_feature(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     Batch-level feature normalization used before cdist.
     x: [B, C]
     """
-    scale = x.detach().std(dim=0, keepdim=True).mean().clamp_min(eps)
+    scale = x.detach().std(dim=0, keepdim=True, unbiased=False).mean().clamp_min(eps)
     return x / scale
 
 
@@ -50,8 +50,13 @@ def compute_drift(
         pos_f = pos
 
     if normalize_feature:
-        gen_f = _normalize_feature(gen_f, eps=eps)
-        pos_f = _normalize_feature(pos_f, eps=eps)
+        # A shared coordinate scale is essential: normalizing generated and
+        # positive sets independently changes their relative geometry.
+        # unbiased=False avoids NaN for a single-sample input.
+        scale = torch.cat([gen_f.detach(), pos_f.detach()], dim=0).std(
+            dim=0, unbiased=False).mean().clamp_min(eps)
+        gen_f = gen_f / scale
+        pos_f = pos_f / scale
 
     # pairwise distances
     # d_pos: [Bg, Bp], d_neg: [Bg, Bg]
@@ -191,12 +196,31 @@ def official_drift_target(
     if weight_neg is None:
         weight_neg = gen.new_ones(B, C_n)
 
+    if not R_list or any(float(r) <= 0 or not math.isfinite(float(r)) for r in R_list):
+        raise ValueError("R_list must contain finite positive temperatures")
+    if fixed_pos.shape[1] < 1:
+        raise ValueError("At least one GT positive is required")
+    if weight_pos is not None and (weight_pos.shape != (B, C_p)):
+        raise ValueError(f"weight_pos must be [{B},{C_p}]")
+    if weight_gen is not None and weight_gen.shape != (B, C_g):
+        raise ValueError(f"weight_gen must be [{B},{C_g}]")
+    if weight_neg is not None and weight_neg.shape != (B, C_n):
+        raise ValueError(f"weight_neg must be [{B},{C_n}]")
     gen = gen.float()
     fixed_pos = fixed_pos.float()
     fixed_neg = fixed_neg.float()
     weight_gen = weight_gen.float()
     weight_pos = weight_pos.float()
     weight_neg = weight_neg.float()
+
+    if not torch.isfinite(gen).all() or not torch.isfinite(fixed_pos).all() or not torch.isfinite(fixed_neg).all():
+        raise ValueError("Drifting input must be finite; mask invalid refined poses before calling")
+    if not torch.isfinite(weight_pos).all() or not torch.isfinite(weight_gen).all() or not torch.isfinite(weight_neg).all():
+        raise ValueError("Drifting weights must be finite")
+    if bool((weight_pos < 0).any() or (weight_gen < 0).any() or (weight_neg < 0).any()):
+        raise ValueError("Drifting weights must be non-negative")
+    if not bool((weight_pos.sum(dim=1) > 0).all()):
+        raise ValueError("Each scene requires positive mass (GT is always valid)")
 
     old_gen = gen.detach()
     targets = torch.cat([old_gen, fixed_neg, fixed_pos], dim=1)         # [B, C_g+C_n+C_p, S]
@@ -228,8 +252,16 @@ def official_drift_target(
         force_across_R = torch.zeros_like(old_gen_scaled)
 
         split_idx = C_g + C_n
+        # The original operator applied softmax before multiplying weights.
+        # A zero-weight padded refined slot then changed the denominator even
+        # though its eventual force was zero. Exclude such slots from softmax.
+        # With no zero weights, this path is bitwise the same as before.
+        has_zero_weight = bool((targets_w == 0).any())
+        active_target = targets_w > 0
         for R in R_list:
             logits = -dist_normed / float(R)
+            if has_zero_weight:
+                logits = logits.masked_fill(~active_target[:, None, :], -1e9)
 
             affinity = torch.softmax(logits, dim=-1)
             aff_transpose = torch.softmax(logits, dim=-2)
