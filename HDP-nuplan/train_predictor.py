@@ -108,29 +108,24 @@ def get_args():
     parser.add_argument('--use_feature_drift', default=False, type=boolean)
     parser.add_argument('--soft_bog_tau', type=float, default=0.2)
     parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
-    parser.add_argument('--DECODER2', type=boolean, default=True)
     parser.add_argument('--use_drift_obj', type=boolean, default=False)
     parser.add_argument('--use_bridge_prior', type=boolean, default=False)
-    parser.add_argument('--use_refine', type=boolean, default=False,)
+    parser.add_argument('--use_refine', type=boolean, default=False)
     parser.add_argument('--prior_type', type=str, default='anchor_gaussian2', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
     
     
     parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_3.pt',)
     parser.add_argument('--num_modes', type=int, default=20)
-    parser.add_argument('--gen_per_label', type=int, default=-1)
-    parser.add_argument('--use_cfg_cond', type=boolean, default=False)
-    parser.add_argument('--pred_neighbor_weight', type=float, default=0.05)
-    parser.add_argument('--use_pred_neighbor', type=boolean, default=False)
     parser.add_argument('--mode_cls_weight', type=float, default=0.1)
     
     parser.add_argument('--enable_attn_dist', type=boolean, default=False)
     parser.add_argument('--enable_anchor_dist', type=boolean, default=False)
-    parser.add_argument('--ARM', type=boolean, default=False)
-    parser.add_argument('--arm_rec_weight', type=float, default=0.1)
     parser.add_argument('--use_top_supervision', type=boolean, default=False)
     
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
-    parser.add_argument('--residual_drift_loss', type=boolean, default=True)
+    parser.add_argument('--residual_drift_loss', type=boolean, default=False)
+    parser.add_argument('--use_matched_loss', type=boolean, default=False,
+                        help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
     
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
     parser.add_argument('--mode_uniform_weight', type=float, default=0.1)
@@ -164,14 +159,9 @@ def get_args():
     parser.add_argument("--drift_pos_tau", type=float, default=0.2)
     parser.add_argument("--drift_neg_tau", type=float, default=0.2)
 
-    parser.add_argument('--use_time_weight_rec', type=boolean, default=False)
-    parser.add_argument('--rec_front_steps', type=int, default=30)
-    parser.add_argument('--rec_tail_weight', type=float, default=0.3)
-
     parser.add_argument('--samples_per_anchor', type=int, default=2)
     parser.add_argument('--num_anchors', type=int, default=8)
 
-    parser.add_argument('--use_ja', type=boolean, default=False)
     parser.add_argument('--use_post_fusion', type=boolean, default=True)
     parser.add_argument('--epoch', type=int, default=0)
     parser.add_argument('--train_scorer', type=boolean, default=False)

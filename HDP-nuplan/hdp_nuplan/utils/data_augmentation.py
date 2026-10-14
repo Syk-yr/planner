@@ -83,13 +83,6 @@ class StatePerturbation():
 
     def __call__(self, inputs, ego_future, neighbors_future,
                  refined_trajectories=None, refined_valid_mask=None):
-        """Augment GT and optionally the refined positives consistently.
-
-        The quintic reconstruction changes GT geometry for augmented scenes.
-        Their original refined certificates do not apply, so only their
-        refined_valid_mask is cleared; GT remains a valid positive.
-        Backward-compatible 3-tuple without refined inputs; 5-tuple with them.
-        """
         aug_flag, aug_ego_current_state = self.augment(inputs)
         interpolated_ego_future = self.interpolation_future_trajectory(aug_ego_current_state, ego_future)
 
@@ -115,7 +108,7 @@ class StatePerturbation():
         ego_current_state = inputs['ego_current_state'].clone()
 
         B = ego_current_state.shape[0]
-        aug_flag = (torch.rand(B) >= self._augment_prob).bool().to(self._device) & ~(abs(ego_current_state[:, 4]) < 2.0)
+        aug_flag = (torch.rand(B) < self._augment_prob).bool().to(self._device) & ~(abs(ego_current_state[:, 4]) < 2.0)
 
         random_tensor = torch.rand(B, len(self._low)).to(self._device)
         scaled_random_tensor = self._low + (self._high - self._low) * random_tensor
