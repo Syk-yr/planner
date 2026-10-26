@@ -1,7 +1,7 @@
 # DiffusionDrive 编码 + HDP 双解码器
 
 参数基准为 `DiscoRL/2026-10-15-refine_matched_seg_scorer/args.json`。
-Drift 独立位于 `navsim/agents/drift/`，共享编码和PDM目标组件位于 `navsim/agents/common/`。
+Drift 独立位于 `navsim/agents/drift/`，PDM目标组件位于 `navsim/agents/common/`。
 本实现训练 planner，使用现有 PDM 评测函数选择候选；不迁移该文件的 scorer 训练阶段。
 输入为相机、LiDAR（激光雷达）、驾驶指令和自车状态，另保留明确指定的地图路线条件。
 不使用邻车真值矢量 Encoder，也没有毫米波雷达输入。
@@ -9,11 +9,17 @@ Drift 独立位于 `navsim/agents/drift/`，共享编码和PDM目标组件位于
 ## 输入、编码与输出
 
 相机拼接、LiDAR 直方图及 `status_feature` 直接使用 DiffusionDrive 的 feature builder。
-`navsim.agents.common.TransfuserSceneEncoder`（transfuser_scene.py）供原 DiffusionDrive 与 Drift 共用：多尺度传感器融合 →
+Drift 使用本目录的 `DriftSceneEncoder` 和 `DriftBackbone`：多尺度传感器融合 →
 8×8 BEV tokens + status token → 原 query Transformer → 31个256维 queries。
 Drift 仅增加一个256→192线性投影，将这些 queries 作为场景 cross-attention 条件。
-模块保持在模型根目录，原 DiffusionDrive 的 checkpoint 键名和初始化顺序不变。
+模块保持在模型根目录，既有 Drift checkpoint 的键名和初始化顺序不变。
 Drift 不构造未使用的感知输出头/FPN；原 DiffusionDrive 仍保留它们。
+
+恢复版本将所需的骨干、场景编码和学习率调度实现保留在 Drift 目录，
+保证 `image_pretrained=false` 生效，不修改 DiffusionDrive 文件。
+通用传感器配置和 feature builder 仍复用原实现，Drift 专用配置由 `DriftConfig` 声明。
+运行源码对齐测试时可设置 `HDP_SOURCE_ROOT` 指向 nuPlan 源码目录；
+缺少这份可选参考源码时只跳过对齐测试，不影响 Drift 运行。
 
 | 数据 | 每个样本形状 | 含义 |
 | --- | --- | --- |

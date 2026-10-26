@@ -1,12 +1,12 @@
 """DiffusionDrive scene encoder -> HDP Drift generator; external PDM selection."""
 import torch
 from torch import nn
-from navsim.agents.common.transfuser_scene import TransfuserSceneEncoder
+from navsim.agents.drift.drift_scene import DriftSceneEncoder
 from navsim.agents.drift.drift_loss import trajectory_to_drift_features, ego_planning_hybrid_loss
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
 
 
-class DriftModel(TransfuserSceneEncoder):
+class DriftModel(DriftSceneEncoder):
     def __init__(self, config):
         super().__init__(config)
         self._build_query_decoder()

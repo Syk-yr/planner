@@ -23,7 +23,7 @@ from navsim.agents.drift.drift_model import DriftModel
 from navsim.agents.drift.drift_training import DriftTrainingCallback
 from navsim.agents.drift.drift_targets import DriftTargetBuilder
 from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder
-from navsim.agents.diffusiondrive.modules.scheduler import WarmupCosLR
+from navsim.agents.drift.drift_scheduler import WarmupCosLR
 from navsim.common.dataclasses import AgentInput, SensorConfig, Trajectory
 from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
 import torch.optim as optim

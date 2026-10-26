@@ -1,7 +1,7 @@
 """DiffusionDrive sensor configuration and active HDP decoder parameters."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 import math
 from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
 
@@ -10,6 +10,10 @@ DEFAULT_ANCHOR_PATH = str(Path(__file__).resolve().parent / 'drift_assets' / 'an
 
 @dataclass
 class DriftConfig(TransfuserConfig):
+    # Drift owns these fields; baseline DiffusionDrive need not define them.
+    image_pretrained: bool = True
+    pdm_refined_cache_path: Optional[str] = None
+    refined_supervision: str = 'none'  # none | multimodal
     future_len: int = 40  # NAVSIM: four seconds, HDP: 0.1 s increments
     drift_dt: float = 0.1
     hidden_dim: int = 192
