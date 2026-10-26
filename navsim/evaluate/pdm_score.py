@@ -1,7 +1,7 @@
 import numpy as np
 import numpy.typing as npt
 
-from typing import List
+from typing import List, Tuple
 
 from nuplan.common.actor_state.state_representation import StateSE2, TimePoint
 from nuplan.common.actor_state.ego_state import EgoState
@@ -78,6 +78,37 @@ def get_trajectory_as_array(
     trajectory_ego_states: List[EgoState] = trajectory.get_state_at_times(time_points)
 
     return ego_states_to_state_array(trajectory_ego_states)
+
+
+def select_pdm_trajectory(
+    metric_cache: MetricCache,
+    model_trajectories: List[Trajectory],
+    future_sampling: TrajectorySampling,
+    simulator: PDMSimulator,
+    scorer: PDMScorer,
+) -> Tuple[Trajectory, PDMResults, int]:
+    """Rank candidates by the existing pairwise PDM score, with no learned head.
+
+    Each candidate uses the same cached PDM reference, so adding other candidates
+    cannot alter its progress normalization. Ties keep the first candidate.
+    This requires evaluation observations from metric_cache, not just sensors.
+    """
+    if metric_cache is None or not model_trajectories:
+        raise ValueError("PDM selection requires a metric cache and at least one candidate")
+    if not (future_sampling == simulator.proposal_sampling == scorer.proposal_sampling):
+        raise ValueError("PDM selection sampling must match the simulator and scorer")
+    for trajectory in model_trajectories:
+        if not np.isfinite(trajectory.poses).all():
+            raise ValueError("Non-finite PDM selection candidate")
+        if not np.isclose(trajectory.trajectory_sampling.time_horizon, future_sampling.time_horizon):
+            raise ValueError("Candidate horizon must match PDM selection sampling")
+    results = [pdm_score(metric_cache, trajectory, future_sampling, simulator, scorer)
+               for trajectory in model_trajectories]
+    scores = np.asarray([result.score for result in results])
+    if not np.isfinite(scores).all():
+        raise ValueError("Non-finite PDM candidate scores")
+    best_idx = int(scores.argmax())
+    return model_trajectories[best_idx], results[best_idx], best_idx
 
 
 def pdm_score(

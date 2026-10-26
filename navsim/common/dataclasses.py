@@ -46,11 +46,11 @@ class Cameras:
 
     cam_f0: Camera
     cam_l0: Camera
-    cam_l1: Camera
-    cam_l2: Camera
+    # cam_l1: Camera
+    # cam_l2: Camera
     cam_r0: Camera
-    cam_r1: Camera
-    cam_r2: Camera
+    # cam_r1: Camera
+    # cam_r2: Camera
     cam_b0: Camera
 
     @classmethod
@@ -86,11 +86,11 @@ class Cameras:
         return Cameras(
             cam_f0=data_dict["cam_f0"],
             cam_l0=data_dict["cam_l0"],
-            cam_l1=data_dict["cam_l1"],
-            cam_l2=data_dict["cam_l2"],
+            # cam_l1=data_dict["cam_l1"],
+            # cam_l2=data_dict["cam_l2"],
             cam_r0=data_dict["cam_r0"],
-            cam_r1=data_dict["cam_r1"],
-            cam_r2=data_dict["cam_r2"],
+            # cam_r1=data_dict["cam_r1"],
+            # cam_r2=data_dict["cam_r2"],
             cam_b0=data_dict["cam_b0"],
         )
 
@@ -146,6 +146,13 @@ class AgentInput:
     ego_statuses: List[EgoStatus]
     cameras: List[Cameras]
     lidars: List[Lidar]
+    # Optional navigation route, ``[route_num, lane_len, 4]`` in ego frame
+    # ``(x, y, dx, dy)``.  Filled by ``Scene.get_agent_input``.
+    route_lanes: Optional[npt.NDArray[np.float32]] = None
+    # Navigation metadata is kept lazy so non-route agents do not load HD maps.
+    route_roadblock_ids: Optional[List[str]] = None
+    route_map_name: Optional[str] = None
+    route_ego_pose: Optional[npt.NDArray[np.float64]] = None
 
     @classmethod
     def from_scene_dict_list(
@@ -211,7 +218,10 @@ class AgentInput:
                 )
             )
 
-        return AgentInput(ego_statuses, cameras, lidars)
+        current = scene_dict_list[num_history_frames - 1]
+        return AgentInput(ego_statuses, cameras, lidars,
+                          route_roadblock_ids=current.get("roadblock_ids"),
+                          route_map_name=current.get("map_location"), route_ego_pose=global_ego_poses[-1])
 
 
 @dataclass
@@ -363,7 +373,11 @@ class Scene:
             cameras.append(self.frames[frame_idx].cameras)
             lidars.append(self.frames[frame_idx].lidar)
 
-        return AgentInput(ego_statuses, cameras, lidars)
+        current_frame = self.frames[self.scene_metadata.num_history_frames - 1]
+        return AgentInput(ego_statuses, cameras, lidars,
+                          route_roadblock_ids=current_frame.roadblock_ids,
+                          route_map_name=self.scene_metadata.map_name,
+                          route_ego_pose=current_frame.ego_status.ego_pose)
 
     @classmethod
     def _build_map_api(cls, map_name: str) -> AbstractMap:
@@ -503,11 +517,11 @@ class SensorConfig:
     # - List[int]: For loading specific history steps
     cam_f0: Union[bool, List[int]]
     cam_l0: Union[bool, List[int]]
-    cam_l1: Union[bool, List[int]]
-    cam_l2: Union[bool, List[int]]
+    # cam_l1: Union[bool, List[int]]
+    # cam_l2: Union[bool, List[int]]
     cam_r0: Union[bool, List[int]]
-    cam_r1: Union[bool, List[int]]
-    cam_r2: Union[bool, List[int]]
+    # cam_r1: Union[bool, List[int]]
+    # cam_r2: Union[bool, List[int]]
     cam_b0: Union[bool, List[int]]
     lidar_pc: Union[bool, List[int]]
 
@@ -535,14 +549,21 @@ class SensorConfig:
         return SensorConfig(
             cam_f0=include,
             cam_l0=include,
-            cam_l1=include,
-            cam_l2=include,
+            # cam_l1=include,
+            # cam_l2=include,
             cam_r0=include,
-            cam_r1=include,
-            cam_r2=include,
-            cam_b0=include,
+            # cam_r1=include,
+            # cam_r2=include,
+            cam_b0=False,
             lidar_pc=include,
         )
+
+    @classmethod
+    def build_front_sensors(cls, include: Union[bool, List[int]] = True) -> SensorConfig:
+        """Load the front three cameras and LiDAR used by Transfuser features."""
+        config = cls.build_no_sensors()
+        config.cam_f0 = config.cam_l0 = config.cam_r0 = config.lidar_pc = include
+        return config
 
     @classmethod
     def build_no_sensors(cls) -> SensorConfig:

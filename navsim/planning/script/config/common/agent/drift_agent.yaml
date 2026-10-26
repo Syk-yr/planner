@@ -1,0 +1,26 @@
+_target_: navsim.agents.drift.drift_agent.DriftAgent
+_convert_: 'all'
+
+config:
+  _target_: navsim.agents.drift.drift_config.DriftConfig
+  _convert_: 'all'
+
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: 'all'
+    time_horizon: 4
+    interval_length: 0.5
+
+  # false: ModeDecoder23
+  # true:  SegModeDecoder23 (segment generator)
+  is_seg_decoder: true
+  train_epochs: ${oc.select:trainer.params.max_epochs,10}
+  image_pretrained: true  # set false for offline tests or full-checkpoint evaluation
+
+  # PDM-refined supervision (see run_pdm_refinement_caching.py)
+  pdm_refined_cache_path: null
+  refined_supervision: none  # none | multimodal (GT + diverse positives)
+
+checkpoint_path: null
+pretrained_path: null  # explicit partial initialization; checkpoint_path requires a full Drift checkpoint
+lr: 5e-4

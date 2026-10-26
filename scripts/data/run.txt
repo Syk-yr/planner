@@ -1,0 +1,23 @@
+export NAVSIM_DEVKIT_ROOT="/mnt/e/code/DiffusionDrive"
+export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
+export NUPLAN_MAPS_ROOT="/mnt/e/code/data/maps"
+export OPENSCENE_DATA_ROOT="/mnt/e/code/data"
+export NAVSIM_EXP_ROOT="/mnt/e/code/data/exp"
+export DRIFT_METRIC_CACHE="$HOME/navsim_workspace/metric_cache_navtrain"
+export DRIFT_TRAIN_CACHE="$NAVSIM_EXP_ROOT/drift_training_cache_v2"
+export OMP_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export OPENBLAS_NUM_THREADS=1
+
+python navsim/planning/script/run_drift_caching.py \
+  train_test_split=navtrain \
+  navsim_log_path="$HOME/navsim_workspace/navsim_logs/trainval" \
+  sensor_blobs_path="$OPENSCENE_DATA_ROOT/trainval_sensor_blobs/trainval" \
+  metric_cache_path="$DRIFT_METRIC_CACHE" \
+  cache_path="$DRIFT_TRAIN_CACHE" \
+  force_feature_computation=false \
+  force_cache_computation=false \
+  worker=single_machine_thread_pool \
+  worker.use_process_pool=true \
+  worker.max_workers=8

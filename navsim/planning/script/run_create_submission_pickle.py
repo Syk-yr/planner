@@ -30,6 +30,9 @@ def run_test_evaluation(
     :param sensor_blobs_path: pathlib path to sensor blobs
     :param save_path: pathlib path to folder where scores are stored as .csv
     """
+    if getattr(agent, "requires_metric_cache", False):
+        raise ValueError("PDM selection needs metric-cache observations, which are unavailable in "
+                         "sensor-only submissions. Use run_pdm_score.py for offline PDM selection.")
     if agent.requires_scene:
         raise ValueError(
             """

@@ -13,5 +13,10 @@ config:
 
   latent: False
 
+  # PDM-refined supervision (see run_pdm_refinement_caching.py)
+  pdm_refined_cache_path: null
+  refined_supervision: none  # none | refined | mixed
+  refined_mix_prob: 0.5
+
 checkpoint_path: null
 lr: 6e-4

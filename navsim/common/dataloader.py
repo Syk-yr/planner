@@ -174,10 +174,24 @@ class MetricCacheLoader:
         :return: dictionary of token and file path
         """
         metadata_dir = cache_path / "metadata"
-        metadata_file = [file for file in metadata_dir.iterdir() if ".csv" in str(file)][0]
-        with open(str(metadata_file), "r") as f:
-            cache_paths = f.read().splitlines()[1:]
-        metric_cache_dict = {cache_path.split("/")[-2]: cache_path for cache_path in cache_paths}
+        import csv
+
+        metadata_files = sorted(metadata_dir.glob("*.csv"))
+        if not metadata_files:
+            raise FileNotFoundError(f"No metric-cache metadata CSVs under {metadata_dir}")
+        metric_cache_dict = {}
+        for metadata_file in metadata_files:
+            with metadata_file.open(newline="", encoding="utf-8") as file:
+                rows = csv.reader(file)
+                next(rows, None)
+                for row in rows:
+                    if not row or not row[0].strip():
+                        continue
+                    cache_file = row[0].strip()
+                    token = cache_file.replace("\\", "/").split("/")[-2]
+                    if token in metric_cache_dict and metric_cache_dict[token] != cache_file:
+                        raise ValueError(f"Conflicting metric-cache paths for token {token}")
+                    metric_cache_dict[token] = cache_file
         return metric_cache_dict
 
     @property

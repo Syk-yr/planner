@@ -1,5 +1,6 @@
 from typing import Any, Dict, List, Optional, Union
 from pathlib import Path
+import gc
 import logging
 import uuid
 import os
@@ -91,8 +92,12 @@ def main(cfg: DictConfig) -> None:
         for log_file, tokens_list in scene_loader.get_tokens_list_per_log().items()
     ]
 
+    num_scenes = len(scene_loader)
+    # Workers reload scenes from tokens; release the discovery copy first.
+    del scene_loader
+    gc.collect()
     _ = worker_map(worker, cache_features, data_points)
-    logger.info(f"Finished caching {len(scene_loader)} scenarios for training/validation dataset")
+    logger.info(f"Finished caching {num_scenes} scenarios for training/validation dataset")
 
 
 if __name__ == "__main__":

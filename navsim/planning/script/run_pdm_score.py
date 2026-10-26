@@ -20,7 +20,7 @@ from nuplan.planning.utils.multithreading.worker_utils import worker_map
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataloader import SceneLoader, SceneFilter, MetricCacheLoader
 from navsim.common.dataclasses import SensorConfig
-from navsim.evaluate.pdm_score import pdm_score
+from navsim.evaluate.pdm_score import pdm_score, select_pdm_trajectory
 from navsim.planning.script.builders.worker_pool_builder import build_worker
 from navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import PDMSimulator
 from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import PDMScorer
@@ -52,6 +52,8 @@ def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[D
     ), "Simulator and scorer proposal sampling has to be identical"
     agent: AbstractAgent = instantiate(cfg.agent)
     agent.initialize()
+    if getattr(agent, "requires_metric_cache", False):
+        logger.info("PDM candidate selection uses metric-cache observations; results include offline reranking.")
 
     metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))
     scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
@@ -71,25 +73,32 @@ def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[D
             f"Processing scenario {idx + 1} / {len(tokens_to_evaluate)} in thread_id={thread_id}, node_id={node_id}"
         )
         score_row: Dict[str, Any] = {"token": token, "valid": True}
+        if getattr(agent, "requires_metric_cache", False):
+            score_row["pdm_selection"] = True
         try:
             metric_cache_path = metric_cache_loader.metric_cache_paths[token]
             with lzma.open(metric_cache_path, "rb") as f:
                 metric_cache: MetricCache = pickle.load(f)
 
             agent_input = scene_loader.get_agent_input_from_token(token)
-            if agent.requires_scene:
-                scene = scene_loader.get_scene_from_token(token)
-                trajectory = agent.compute_trajectory(agent_input, scene)
+            if getattr(agent, "requires_metric_cache", False):
+                _, pdm_result, _ = select_pdm_trajectory(
+                    metric_cache, agent.compute_trajectory_candidates(agent_input),
+                    simulator.proposal_sampling, simulator, scorer,
+                )
             else:
-                trajectory = agent.compute_trajectory(agent_input)
-
-            pdm_result = pdm_score(
-                metric_cache=metric_cache,
-                model_trajectory=trajectory,
-                future_sampling=simulator.proposal_sampling,
-                simulator=simulator,
-                scorer=scorer,
-            )
+                if agent.requires_scene:
+                    scene = scene_loader.get_scene_from_token(token)
+                    trajectory = agent.compute_trajectory(agent_input, scene)
+                else:
+                    trajectory = agent.compute_trajectory(agent_input)
+                pdm_result = pdm_score(
+                    metric_cache=metric_cache,
+                    model_trajectory=trajectory,
+                    future_sampling=simulator.proposal_sampling,
+                    simulator=simulator,
+                    scorer=scorer,
+                )
             score_row.update(asdict(pdm_result))
         except Exception as e:
             logger.warning(f"----------- Agent failed for token {token}:")

@@ -1,0 +1,31 @@
+hydra:
+  run:
+    dir: ${output_dir}
+  output_subdir: ${output_dir}/code/hydra
+  searchpath:
+    - pkg://navsim.planning.script.config.common
+  job:
+    chdir: False
+
+defaults:
+  - default_common
+  - default_evaluation
+  - refiner: pdm_refiner
+  - /agent: drift_agent
+  - override train_test_split: navtrain
+  - _self_
+
+experiment_name: drift_unified_caching
+cache_path: ${oc.env:NAVSIM_EXP_ROOT}/drift_training_cache_v2
+force_cache_computation: false
+metric_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/metric_cache_navtrain
+refined_cache_path: ${oc.env:NAVSIM_EXP_ROOT}/pdm_refined_cache_v3
+force_feature_computation: false
+
+# Read compatible existing intermediates, but never write new refine files.
+# Existing metric caches remain available for PDM selection/evaluation.
+agent:
+  config:
+    image_pretrained: false
+    refined_supervision: multimodal
+    pdm_refined_cache_path: ${refined_cache_path}

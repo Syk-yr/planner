@@ -139,6 +139,10 @@ def cache_data(cfg: DictConfig, worker: WorkerPool) -> None:
     ]
     logger.info("Starting metric caching of %s files...", str(len(data_points)))
 
+    # Workers reload scenes from tokens; release the discovery copy first.
+    del scene_loader
+    gc.collect()
+
     cache_results = worker_map(worker, cache_scenarios, data_points)
 
     num_success = sum(result.successes for result in cache_results)

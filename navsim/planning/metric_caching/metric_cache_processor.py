@@ -1,4 +1,7 @@
 import pathlib
+import lzma
+import logging
+import pickle
 from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
@@ -213,6 +216,19 @@ class MetricCacheProcessor:
         if file_name.exists() and not self._force_feature_computation:
             return CacheMetadataEntry(file_name)
 
+        self.load_or_compute_metric_cache(scenario)
+        return CacheMetadataEntry(file_name)
+
+    def load_or_compute_metric_cache(self, scenario: AbstractScenario) -> MetricCache:
+        """Return the cache in memory, writing newly computed data only once."""
+        file_name = self._cache_path / scenario.log_name / scenario.scenario_type / scenario.token / "metric_cache.pkl"
+        if file_name.exists() and not self._force_feature_computation:
+            try:
+                with lzma.open(file_name, "rb") as file:
+                    return pickle.load(file)
+            except (OSError, EOFError, pickle.UnpicklingError, lzma.LZMAError):
+                logging.getLogger(__name__).warning("Rebuilding unreadable metric cache: %s", file_name)
+
         # init and run PDM-Closed
         planner_input, planner_initialization = self._get_planner_inputs(scenario)
         self._pdm_closed.initialize(planner_initialization)
@@ -221,7 +237,7 @@ class MetricCacheProcessor:
         observation = self._interpolate_gt_observation(scenario)
 
         # save and dump features
-        MetricCache(
+        metric_cache = MetricCache(
             file_name,
             pdm_closed_trajectory,
             scenario.initial_ego_state,
@@ -229,7 +245,6 @@ class MetricCacheProcessor:
             self._pdm_closed._centerline,
             list(self._pdm_closed._route_lane_dict.keys()),
             self._pdm_closed._drivable_area_map,
-        ).dump()
-
-        # return metadata
-        return CacheMetadataEntry(file_name)
+        )
+        metric_cache.dump()
+        return metric_cache
