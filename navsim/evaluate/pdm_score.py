@@ -13,12 +13,25 @@ from nuplan.planning.simulation.planner.ml_planner.transform_utils import (
     _se2_vel_acc_to_ego_state,
 )
 
-from navsim.common.dataclasses import PDMResults, Trajectory
+from dataclasses import dataclass
+from navsim.common.dataclasses import Trajectory
 from navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import PDMSimulator
 from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import PDMScorer
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_array_representation import ego_states_to_state_array
 from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import MultiMetricIndex, WeightedMetricIndex
 from navsim.planning.metric_caching.metric_cache import MetricCache
+
+
+@dataclass
+class PDMResults:
+    """The seven metrics produced by this NAVSIM-v1 evaluator."""
+    no_at_fault_collisions: float
+    drivable_area_compliance: float
+    ego_progress: float
+    time_to_collision_within_bound: float
+    comfort: float
+    driving_direction_compliance: float
+    score: float
 
 
 def transform_trajectory(pred_trajectory: Trajectory, initial_ego_state: EgoState) -> InterpolatedTrajectory:

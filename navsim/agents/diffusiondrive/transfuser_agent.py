@@ -101,7 +101,9 @@ class TransfuserAgent(AbstractAgent):
         """Inherited, see superclass."""
         # Only the current frame (history index 3) is needed, and only the three
         # front cameras (L0/F0/R0) plus LiDAR are consumed by the feature builder.
-        return SensorConfig.build_front_sensors(include=[3])
+        config = SensorConfig.build_no_sensors()
+        config.cam_f0 = config.cam_l0 = config.cam_r0 = config.lidar_pc = [3]
+        return config
 
     def get_target_builders(self) -> List[AbstractTargetBuilder]:
         """Inherited, see superclass."""

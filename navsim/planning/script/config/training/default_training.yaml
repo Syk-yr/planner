@@ -12,13 +12,14 @@ defaults:
   - default_evaluation
   - default_train_val_test_log_split
   - agent: ego_status_mlp_agent
+  - override train_test_split: navtrain
   - _self_
 
 split: trainval
 cache_path: ${oc.env:NAVSIM_EXP_ROOT}/training_cache
 use_cache_without_dataset: false # load the training samples from the cache. scene-filter will be ignored
 force_cache_computation: true
-seed: 0
+seed: 3407
 
 dataloader:
   params:
@@ -49,3 +50,12 @@ trainer:
     gradient_clip_val: 0.0  # value to clip gradients
     gradient_clip_algorithm: norm  # [value, norm] method to clip gradients
     default_root_dir: ${output_dir}
+
+experiment_name: training_drift_agent
+ckpt_path: null  # Full Lightning model/optimizer/scheduler/EMA resume.
+agent:
+  config:
+    refined_supervision: none  # opt in only after auditing regenerated v3 pseudo-labels
+    # CacheOnlyDataset reads these labels from cache_path.
+    pdm_refined_cache_path: ${oc.env:REFINED_CACHE_PATH,${cache_path}}
+# Default effective global batch: 64 per device x 1 device x 8 accumulated steps.

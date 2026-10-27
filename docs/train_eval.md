@@ -4,7 +4,16 @@
 ```bash
 # cache dataset for training
 python navsim/planning/script/run_dataset_caching.py agent=diffusiondrive_agent experiment_name=training_diffusiondrive_agent train_test_split=navtrain
-
+python navsim/planning/script/run_drift_caching.py train_test_split=navtrain
+  # navsim_log_path="$OPENSCENE_DATA_ROOT/navsim_logs/trainval" \
+  # sensor_blobs_path="$OPENSCENE_DATA_ROOT/sensor_blobs/trainval" \
+  # metric_cache_path="$DRIFT_METRIC_CACHE" \
+  # cache_path="$DRIFT_TRAIN_CACHE" \
+  # force_feature_computation=false \
+  # force_cache_computation=false \
+  # worker=single_machine_thread_pool \
+  # worker.use_process_pool=true \
+  # worker.max_workers=24
 # cache dataset for evaluation
 python navsim/planning/script/run_metric_caching.py train_test_split=navtest cache.cache_path=$NAVSIM_EXP_ROOT/metric_cache
 ```
@@ -18,6 +27,16 @@ Before starting training, ensure that you correctly set the `bkb_path` to the pa
 python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
         agent=diffusiondrive_agent \
         experiment_name=training_diffusiondrive_agent  \
+        train_test_split=navtrain  \
+        split=trainval   \
+        trainer.params.max_epochs=100 \
+        cache_path="${NAVSIM_EXP_ROOT}/training_cache/" \
+        use_cache_without_dataset=True  \
+        force_cache_computation=False 
+
+python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_drift_caching.py \
+        agent=drift_agent \
+        experiment_name=training_drift_agent  \
         train_test_split=navtrain  \
         split=trainval   \
         trainer.params.max_epochs=100 \

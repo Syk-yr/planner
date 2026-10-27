@@ -26,8 +26,9 @@ from omegaconf import DictConfig, OmegaConf
 from nuplan.planning.script.builders.logging_builder import build_logger
 from nuplan.planning.utils.multithreading.worker_utils import worker_map
 
-from navsim.common.dataclasses import SensorConfig, Trajectory
-from navsim.common.dataloader import MetricCacheLoader, SceneFilter, SceneLoader
+from navsim.common.dataclasses import Trajectory
+from navsim.agents.drift.drift_dataclasses import SensorConfig
+from navsim.agents.drift.drift_dataloader import MetricCacheLoader, SceneFilter, SceneLoader
 from navsim.planning.script.builders.worker_pool_builder import build_worker
 from navsim.agents.common.pdm_refined_target import CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, QUALITY_PROTOCOL
 

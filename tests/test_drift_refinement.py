@@ -37,8 +37,9 @@ from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeD
 from navsim.agents.drift.drift_targets import interpolate_trajectory
 from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder, select_supervision_targets, CACHE_SCHEMA_VERSION
 from navsim.agents.common.pdm_trajectory_refiner import PDMTrajectoryRefiner
-from navsim.common.dataclasses import AgentInput, Trajectory
-from navsim.common.dataloader import MetricCacheLoader
+from navsim.common.dataclasses import Trajectory
+from navsim.agents.drift.drift_dataclasses import AgentInput
+from navsim.agents.drift.drift_dataloader import MetricCacheLoader
 from navsim.common.route_lanes import extract_route_lanes
 from navsim.evaluate.pdm_score import pdm_score, select_pdm_trajectory
 from navsim.planning.metric_caching.metric_cache import MetricCache

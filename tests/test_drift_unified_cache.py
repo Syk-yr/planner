@@ -22,7 +22,7 @@ from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder, CAC
 from navsim.planning.script import run_drift_caching as pipeline
 from navsim.planning.training.dataset import CacheOnlyDataset
 from navsim.planning.metric_caching import metric_cache_processor as metric_module
-from navsim.common.dataloader import MetricCacheLoader
+from navsim.agents.drift.drift_dataloader import MetricCacheLoader
 from nuplan.planning.training.experiments.cache_metadata_entry import CacheMetadataEntry, save_cache_metadata
 
 
@@ -197,7 +197,7 @@ class UnifiedCacheTest(unittest.TestCase):
         result = dict(written=1, skipped=0, failures=0, positives=1,
                       metadata=[CacheMetadataEntry(self.metric_path)])
         with patch.object(pipeline, 'build_logger'), patch.object(pipeline, 'build_worker'), \
-                patch.object(pipeline, 'worker_map', return_value=[result]):
+                patch.object(pipeline, 'run_cache_tasks', return_value=[result]):
             pipeline.main.__wrapped__(self.cfg)
         self.assertEqual(set(MetricCacheLoader(self.root / 'metric').tokens), {'old_token', 'token'})
 

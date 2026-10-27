@@ -16,6 +16,7 @@ import logging
 import os
 import pickle
 import uuid
+from concurrent.futures import as_completed
 from pathlib import Path
 
 import hydra
@@ -24,15 +25,16 @@ from omegaconf import DictConfig, OmegaConf
 
 from nuplan.planning.script.builders.logging_builder import build_logger
 from nuplan.planning.training.experiments.cache_metadata_entry import CacheMetadataEntry, save_cache_metadata
-from nuplan.planning.utils.multithreading.worker_utils import worker_map
+from nuplan.planning.utils.multithreading.worker_pool import Task
+from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
 from navsim.agents.drift.drift_features import DriftFeatureBuilder
 from navsim.agents.drift.drift_targets import DriftTargetBuilder
 from navsim.agents.common.pdm_refined_target import (
     CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, QUALITY_PROTOCOL, PDMRefinedTargetBuilder,
 )
-from navsim.common.dataclasses import SensorConfig
-from navsim.common.dataloader import MetricCacheLoader, SceneLoader
+from navsim.agents.drift.drift_dataclasses import SensorConfig
+from navsim.agents.drift.drift_dataloader import MetricCacheLoader, SceneLoader
 from navsim.planning.metric_caching.metric_cache_processor import MetricCacheProcessor
 from navsim.planning.scenario_builder.navsim_scenario import DUMMY_SCENARIO_TYPE, NavSimScenario
 from navsim.planning.script.builders.worker_pool_builder import build_worker
@@ -40,7 +42,8 @@ from navsim.planning.training.dataset import dump_feature_target_to_pickle
 
 logger = logging.getLogger(__name__)
 MANIFEST = "drift_cache_manifest.json"
-
+CONFIG_PATH = "config/training"
+CONFIG_NAME = "default_training"
 
 def fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
@@ -159,6 +162,7 @@ def cache_logs(args: list[dict]) -> list[dict]:
         loader = SceneLoader(
             Path(cfg.navsim_log_path), Path(cfg.sensor_blobs_path), scene_filter,
             SensorConfig.build_front_sensors(include=[3]),
+            show_progress=False,
         )
         log_source = source_identity(Path(cfg.navsim_log_path) / (task['log_file'] + '.pkl'))
         signature = fingerprint(dict(base_signature, log=log_source))
@@ -227,13 +231,42 @@ def cache_logs(args: list[dict]) -> list[dict]:
             except Exception:
                 stats["failures"] += 1
                 logger.exception("Unified caching failed: %s/%s", log_name, token)
-        logger.info("Completed log %s; cumulative stats: %s", task["log_file"], stats)
+        logger.debug("Completed log %s; stats: %s", task["log_file"], stats)
         del loader
         gc.collect()
     return [dict(stats, metadata=metadata)]
 
 
-@hydra.main(config_path="config/pdm_refinement", config_name="default_drift_caching", version_base=None)
+def run_cache_tasks(worker, tasks: list[dict]) -> list[dict]:
+    """Report whole-run log completions, including reused and failed scenes."""
+    futures = []
+    results = []
+    totals = dict(written=0, skipped=0, failures=0, positives=0)
+    logger.info("Caching logs: 0/%s", len(tasks))
+    try:
+        if isinstance(worker, Sequential):
+            completed = (cache_logs([task]) for task in tasks)
+        else:
+            # One future per log: count actual completions, not worker chunks
+            # or ordered results waiting behind a slow first log.
+            for task in tasks:
+                futures.append(worker.submit(Task(fn=cache_logs), [task]))
+            completed = (future.result() for future in as_completed(futures))
+        for count, group in enumerate(completed, 1):
+            results.extend(group)
+            for result in group:
+                for key in totals:
+                    totals[key] += result[key]
+            logger.info("Caching logs: %s/%s | scenes: written=%s reused=%s failed=%s | positives=%s",
+                        count, len(tasks), totals['written'], totals['skipped'],
+                        totals['failures'], totals['positives'])
+    finally:
+        for future in futures:
+            future.cancel()  # On error, cancel only this run's pending tasks.
+    return results
+
+
+@hydra.main(config_path=CONFIG_PATH, config_name="default_drift_caching", version_base=None)
 def main(cfg: DictConfig) -> None:
     build_logger(cfg)
     if cfg.agent.config.refined_supervision != "multimodal":
@@ -242,7 +275,8 @@ def main(cfg: DictConfig) -> None:
     scene_filter = instantiate(cfg.train_test_split.scene_filter)
     if scene_filter.max_scenes is not None:
         # Preserve the global cap for smoke tests; full runs load each log once.
-        loader = SceneLoader(Path(cfg.navsim_log_path), None, scene_filter, SensorConfig.build_no_sensors())
+        loader = SceneLoader(Path(cfg.navsim_log_path), None, scene_filter,
+                             SensorConfig.build_no_sensors(), show_progress=False)
         tasks = [{"cfg": cfg, "log_file": name, "tokens": tokens}
                  for name, tokens in loader.get_tokens_list_per_log().items()]
         del loader
@@ -254,7 +288,7 @@ def main(cfg: DictConfig) -> None:
     if not tasks:
         raise RuntimeError("No logs selected for unified caching")
     logger.info("Unified metric/refinement/training caching: %s logs", len(tasks))
-    results = worker_map(worker, cache_logs, tasks)
+    results = run_cache_tasks(worker, tasks)
     metadata = [entry for result in results for entry in result["metadata"]]
     if metadata:
         metric_root = Path(cfg.metric_cache_path)
