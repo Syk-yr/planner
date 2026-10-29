@@ -10,6 +10,20 @@ from navsim.agents.diffusiondrive.modules.multimodal_loss import LossComputer
 
 
 class DriftSelectionTests(unittest.TestCase):
+    def test_branch_matches_original_forward_and_feature_gradient(self):
+        from navsim.agents.diffusiondrive.transfuser_model_v2 import DiffMotionPlanningRefinementModule
+
+        original = DiffMotionPlanningRefinementModule(embed_dims=16)
+        head = TrajectorySelectionHead(16)
+        head.branch.load_state_dict(original.plan_cls_branch.state_dict(), strict=True)
+        features = torch.randn(2, 20, 16, requires_grad=True)
+        logits = head(features)
+        _, expected_logits = original(features)
+        torch.testing.assert_close(logits, expected_logits, rtol=0, atol=0)
+        gradient, = torch.autograd.grad(logits.sum(), features, retain_graph=True)
+        expected_gradient, = torch.autograd.grad(expected_logits.sum(), features)
+        torch.testing.assert_close(gradient, expected_gradient, rtol=0, atol=0)
+
     def test_matches_original_loss_and_gradient(self):
         generator = torch.Generator().manual_seed(3407)
         anchors = torch.randn(3, 20, 8, 2, generator=generator, requires_grad=True)

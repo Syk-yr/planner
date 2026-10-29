@@ -45,7 +45,6 @@ class DriftDecoderBase(nn.Module):
         self._num_modes = int(config.num_modes)
         self.selection_head = TrajectorySelectionHead(config.hidden_dim)
         self.selection_weight = float(config.trajectory_cls_weight) * float(config.trajectory_weight)
-        self.selection_label_source = config.selection_label_source
 
         self.rec_weight = float(config.rec_weight)
         self.drift_weight = float(config.drift_weight)
@@ -418,16 +417,14 @@ class DriftDecoderBase(nn.Module):
         if target_poses is None:
             target_poses = self._subsample(xycs_to_xyh(self._postprocess_prediction(gt_norm)))
         anchors_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(mode_all)))[..., :2]
-        label_xy = anchors_xy if self.selection_label_source == 'anchor' else outputs['trajectory_candidates'][..., :2].detach()
-        cls_loss, label_idx = trajectory_selection_loss(outputs['mode_logits'], label_xy, target_poses)
+        cls_loss, label_idx = trajectory_selection_loss(outputs['mode_logits'], anchors_xy, target_poses)
         weighted_cls = self.selection_weight * cls_loss
         with torch.no_grad():
             oracle_idx = (outputs['trajectory_candidates'][..., :2] - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1).argmin(1)
-            anchor_idx = (anchors_xy - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1).argmin(1)
             loss_dict.update({
                 'selection_focal_loss': cls_loss.detach(),
                 'loss_selection_cls': weighted_cls.detach(),
-                'selection_anchor_oracle_agreement': (anchor_idx == oracle_idx).float().mean(),
+                'selection_anchor_oracle_agreement': (label_idx == oracle_idx).float().mean(),
                 'selection_label_oracle_agreement': (label_idx == oracle_idx).float().mean(),
                 'selection_label_accuracy': (outputs['mode_logits'].argmax(1) == label_idx).float().mean(),
             })

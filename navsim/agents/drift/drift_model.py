@@ -36,7 +36,7 @@ class DriftModel(DriftSceneEncoder):
                 positives = torch.cat([gt[:, None], norm], dim=1)
                 valid = torch.cat([torch.ones((gt.shape[0], 1), device=gt.device, dtype=torch.bool), mask], dim=1)
         out = self._head(scene, features['route_lanes'], gt, positives, valid,
-                         target_poses=targets.get('trajectory') if self.training else None)
+                         target_poses=targets['trajectory'] if self.training else None)
         if self.training:
             pred_all = out.pop('prediction_for_hybrid')
             matched_idx = out.pop('matched_positive_idx')

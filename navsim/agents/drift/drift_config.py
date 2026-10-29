@@ -35,7 +35,7 @@ class DriftConfig(TransfuserConfig):
     rec_weight: float = 1.0
     drift_weight: float = 0.05
     planning_hybrid_loss: float = 0.01
-    selection_label_source: str = 'anchor'  # anchor | prediction (stop-gradient XY ADE)
+    selection_label_source: str = 'anchor'  # DiffusionDrive fixed-anchor GT matching only.
     planning_hybrid_gt_weight: float = 0.5  # Extra GT-winner mass; remaining mass is uniform over modes.
     temperatures: Tuple[float, ...] = (0.02, 0.05, 0.2)
     is_seg_decoder: bool = True
@@ -54,8 +54,8 @@ class DriftConfig(TransfuserConfig):
     use_bev_semantic: bool = False
 
     def __post_init__(self):
-        if self.selection_label_source not in ('anchor', 'prediction'):
-            raise ValueError('selection_label_source must be anchor or prediction')
+        if self.selection_label_source != 'anchor':
+            raise ValueError("selection_label_source must be 'anchor': DiffusionDrive Select uses fixed-anchor GT labels")
         if self.latent or not self.transformer_decoder_join:
             raise ValueError('Drift requires camera/LiDAR spatial fusion')
         if self.detect_boxes or self.use_bev_semantic:

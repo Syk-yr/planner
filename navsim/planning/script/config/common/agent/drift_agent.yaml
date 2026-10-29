@@ -17,6 +17,12 @@ config:
   train_epochs: ${oc.select:trainer.params.max_epochs,10}
   image_pretrained: true  # set false for offline tests or full-checkpoint evaluation
 
+  # Same fixed-anchor labels and focal-loss weights as DiffusionDrive Select.
+  # Drift retains its own anchor bank and trajectory-generation losses.
+  selection_label_source: anchor
+  trajectory_cls_weight: 10.0
+  trajectory_weight: 12.0
+
   # PDM-refined supervision (see run_pdm_refinement_caching.py)
   # Cache-only training reads packed labels from cache_path; raw-data caching
   # needs REFINED_CACHE_PATH (or an explicit override) for refinement payloads.

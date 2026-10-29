@@ -6,8 +6,9 @@ from unittest.mock import patch
 import numpy as np
 import torch
 from torch import nn
-from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
 from navsim.agents.drift.drift_agent import DriftAgent
+from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
+from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 from navsim.planning.script import run_create_submission_pickle
 
 
@@ -27,7 +28,7 @@ def agent_instance():
     nn.Module.__init__(agent)
     agent.requires_scene = False
     agent._model = Model()
-    agent._config = SimpleNamespace(trajectory_sampling=TrajectorySampling(num_poses=8, interval_length=0.5))
+    agent._config = TransfuserConfig()
     agent._checkpoint_path = None
     agent.get_feature_builders = lambda: [SimpleNamespace(compute_features=lambda _: {"status_feature": torch.zeros(8)})]
     return agent
@@ -97,7 +98,7 @@ def test_pdm_uses_learned_trajectory_not_cache_reranking(tmp_path):
     assert np.all(score.call_args.kwargs["model_trajectory"].poses[:, 0] == 3)
 
 
-def test_validation_reports_selected_ade_without_changing_loss():
+def test_validation_uses_original_selected_trajectory_loss():
     agent = agent_instance()
     predictions = agent.forward({"status_feature": torch.zeros(1, 8)})
     target = {"trajectory": torch.zeros(1, 8, 3)}
@@ -106,7 +107,13 @@ def test_validation_reports_selected_ade_without_changing_loss():
     torch.testing.assert_close(result["oracle_ade"], torch.tensor(0.0))
     torch.testing.assert_close(result["all_mode_ade"], torch.tensor(1.5))
     torch.testing.assert_close(result["worst_mode_ade"], torch.tensor(3.0))
-    torch.testing.assert_close(result["loss"], result["all_mode_ade"])
+    # Perception losses belong to DiffusionDrive, not to the Select comparison.
+    reference_predictions = {**predictions, "bev_semantic_map": torch.zeros(1, 1, 1, 1)}
+    reference_targets = {**target, "bev_semantic_map": torch.zeros(1, 1, 1, dtype=torch.long)}
+    with patch("navsim.agents.diffusiondrive.transfuser_loss._agent_loss", return_value=(0, 0)):
+        expected = transfuser_loss(reference_targets, reference_predictions, agent._config)
+    torch.testing.assert_close(result["loss"], expected["trajectory_loss"])
+    torch.testing.assert_close(result["trajectory_loss"], torch.tensor(12.0))
 
 
 def test_eval_hydra_agent_requires_no_refine_path_but_training_does(monkeypatch):

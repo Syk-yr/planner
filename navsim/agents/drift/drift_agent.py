@@ -11,6 +11,7 @@ import copy
 from typing import Any, Dict, List, Optional, Union
 
 import torch
+import torch.nn.functional as F
 import pytorch_lightning as pl
 from omegaconf import DictConfig, OmegaConf, open_dict
 from torch.optim import Optimizer
@@ -128,13 +129,16 @@ class DriftAgent(AbstractAgent):
                     loss_dict[key] = value.detach()
             return loss_dict
 
-        # Cached training batches have no PDM context. Report distribution
-        # diagnostics, without presenting an ADE oracle as a selected trajectory.
+        # Same validation trajectory term as DiffusionDrive: L1 of the logit-
+        # selected trajectory, with the outer trajectory_weight. ADEs are diagnostics.
+        trajectory_loss = self._config.trajectory_weight * F.l1_loss(
+            predictions["trajectory"], targets["trajectory"])
         error = predictions["trajectory_candidates"] - targets["trajectory"][:, None]
         heading = torch.atan2(error[..., 2].sin(), error[..., 2].cos()).abs().mean()
         all_ade = error[..., :2].norm(dim=-1).mean(dim=-1)
         selected_ade = (predictions["trajectory"][..., :2] - targets["trajectory"][..., :2]).norm(dim=-1).mean()
-        return {"loss": all_ade.mean(), "selected_ade": selected_ade, "all_mode_heading_error": heading,
+        return {"loss": trajectory_loss, "trajectory_loss": trajectory_loss,
+                "selected_ade": selected_ade, "all_mode_heading_error": heading,
                 "oracle_ade": all_ade.min(dim=1).values.mean(), "all_mode_ade": all_ade.mean(),
                 "worst_mode_ade": all_ade.max(dim=1).values.mean()}
 

@@ -2,7 +2,7 @@
 
 参数基准为 `DiscoRL/2026-10-15-refine_matched_seg_scorer/args.json`。
 Drift 独立位于 `navsim/agents/drift/`，PDM目标组件位于 `navsim/agents/common/`。
-本实现训练 planner，使用现有 PDM 评测函数选择候选；不迁移该文件的 scorer 训练阶段。
+本实现训练 planner 和 Select 分类头，由 Select 选择轨迹，使用现有 PDM 函数评测已选轨迹。
 输入为相机、LiDAR（激光雷达）、驾驶指令和自车状态，另保留明确指定的地图路线条件。
 不使用邻车真值矢量 Encoder，也没有毫米波雷达输入。
 
@@ -86,7 +86,7 @@ GT winner始终回归GT；其余mode可靠近GT或可信refine，不强制给每
 drift和rec在禁用autocast的FP32下计算；非有限有效标签、预测或loss均报错，padding不参与计算。
 
 当前 `drift_agent.yaml` 默认 `refined_supervision=multimodal`，需要对应v3缓存；只用GT时指定 `agent.config.refined_supervision=none`。GT不被替换。
-验证记录oracle/all/worst-mode ADE；训练新增all/worst-mode support rec、refine使用比例及全mode监督比例。
+验证记录selected/oracle/all/worst-mode ADE；训练新增all/worst-mode support rec、refine使用比例及全mode监督比例。
 有吸引力不等于保证所有轨迹安全或训练不会发散，仍需无GT bridge的真实数据验证。
 
 ## 轨迹选择与评测
@@ -95,16 +95,31 @@ seg和非seg均使用decoder场景条件特征为每个mode生成logit，按最�
 `trajectory`；`trajectory_candidates`仍返回全部候选。训练分类分支与DiffusionDrive
 相同：2层Linear/ReLU/LayerNorm、末层bias=logit(0.01)，sigmoid focal loss
 （gamma=2、alpha=0.25、所有mode取均值），默认权重为
-`trajectory_weight * trajectory_cls_weight = 12 * 10 = 120`。这个默认系数可能
-主导现有Drift训练，应监测 `loss_selection_cls` 及其他loss并做权重消融。
+`trajectory_weight * trajectory_cls_weight = 12 * 10 = 120`，与原版相同。
 
-`selection_label_source=anchor`（默认）完全沿用原版标签：固定anchor的8个0.5秒
-XY点对GT的平均L2最近mode为正类；`prediction` 则使用当前最终候选的8点XY
-最近GT mode，目标选择不反传。对于已训练Drift，候选可能偏离固定anchor，
-应比较 `selection_anchor_oracle_agreement`、`selection_label_oracle_agreement`、
-`selection_label_accuracy`及验证阶段 `selected_ade`；原GT bridge训练和无GT
-bridge推理的分布差异也需关注。可通过
-`+agent.config.selection_label_source=prediction` 切换标签。
+`selection_label_source=anchor` 是唯一支持的标签规则：先将固定、未加噪的
+Drift anchor 逆归一化并累计到物理位置，抽取8个0.5秒XY点；对原始
+`targets["trajectory"]` 计算逐点L2的时间均值，最近mode为唯一正类。
+其余mode均为负类，one-hot标签不反传。GT/refine匹配、当前预测和PDM分数
+都不参与Select标签生成。`selection_label_source=prediction` 现在会明确报错。
+训练和推理返回的 `trajectory` 均由最大logit选择，训练输出也不会用GT选轨迹。
+
+按确认的范围，Drift保留自己的anchor资产、生成器、matched/hybrid/consistency损失，
+在最终输出特征上训练Select。原DiffusionDrive有两级生成输出，每级分别计算分类和
+anchor-mode回归并相加；Drift未增加这两级生成结构或对应回归项。
+因此对齐的是标签公式、分类分支、每个输出阶段的focal权重和最终选择规则，
+两种planner的anchor坐标、特征维度及整套生成损失仍有区别。
+参考源码为 `/home/syk/workspace/planner-navsim/DiffusionDrive`；运行只导入
+主仓库 `navsim.agents.diffusiondrive`，不依赖可删除的参考目录。
+
+训练日志保留 `selection_focal_loss`、`loss_selection_cls`、
+`selection_anchor_oracle_agreement`、`selection_label_oracle_agreement` 和
+`selection_label_accuracy`。固定anchor下两个agreement指标相同，保留旧名称便于读日志。
+验证 `loss` / `trajectory_loss` 使用原DiffusionDrive的轨迹项：
+`12 * L1(最高logit选出的8×3轨迹, 原始GT)`；不计算训练focal或GT最优候选损失。
+`selected_ade`、`oracle_ade`、`all_mode_ade`、`worst_mode_ade`作为诊断指标保留。
+这与旧版 `val/loss=all_mode_ade` 的含义不同，比较历史曲线时须区分。
+Drift的GT bridge训练与无GT bridge推理也继续沿用现有实现。
 
 `compute_trajectory(agent_input)`在不提供GT和metric cache的情况下直接返回
 分类头选中的轨迹，仓库submission入口通过DriftSceneLoader提供路线后可使用该接口。
@@ -147,8 +162,17 @@ export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export NAVSIM_EXP_ROOT="$NAVSIM_DEVKIT_ROOT/exp"
 cd "$NAVSIM_DEVKIT_ROOT"
 
-# SegModeDecoder23：默认分段配置
-bash scripts/training/run_drift_training.sh agent.config.is_seg_decoder=true
+# 从头训练Seg和Select：保留预训练图像骨干，不载入旧Drift模型或训练状态
+bash scripts/training/run_drift_training.sh \
+  experiment_name=training_drift_seg_imagenet_anchor_select \
+  seed=3407 \
+  agent.config.is_seg_decoder=true \
+  agent.config.image_pretrained=true \
+  agent.config.selection_label_source=anchor \
+  agent.config.trajectory_cls_weight=10.0 \
+  agent.config.trajectory_weight=12.0 \
+  agent.pretrained_path=null agent.checkpoint_path=null ckpt_path=null \
+  +trainer.params.devices=1 dataloader.params.batch_size=8
 
 # ModeDecoder23：相同编码和loss，切换生成结构
 bash scripts/training/run_drift_training.sh \
