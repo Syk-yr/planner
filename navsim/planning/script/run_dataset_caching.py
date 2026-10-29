@@ -41,9 +41,10 @@ def cache_features(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[
     scene_filter: SceneFilter = instantiate(cfg.train_test_split.scene_filter)
     scene_filter.log_names = log_names
     scene_filter.tokens = tokens
-    scene_loader = SceneLoader(
-        sensor_blobs_path=Path(cfg.sensor_blobs_path),
+    loader_class = getattr(agent, "scene_loader_class", SceneLoader)
+    scene_loader = loader_class(
         data_path=Path(cfg.navsim_log_path),
+        sensor_blobs_path=Path(cfg.sensor_blobs_path),
         scene_filter=scene_filter,
         sensor_config=agent.get_sensor_config(),
     )

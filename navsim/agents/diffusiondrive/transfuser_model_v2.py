@@ -4,7 +4,7 @@ import torch
 import torch.nn as nn
 import copy
 from navsim.agents.diffusiondrive.transfuser_config import TransfuserConfig
-from navsim.agents.common.transfuser_scene import TransfuserSceneEncoder
+from navsim.agents.diffusiondrive.transfuser_backbone import TransfuserBackbone
 from navsim.agents.diffusiondrive.transfuser_features import BoundingBox2DIndex
 from navsim.common.enums import StateSE2Index
 from diffusers.schedulers import DDIMScheduler
@@ -14,7 +14,7 @@ from navsim.agents.diffusiondrive.modules.blocks import linear_relu_ln,bias_init
 from navsim.agents.diffusiondrive.modules.multimodal_loss import LossComputer
 from torch.nn import TransformerDecoder,TransformerDecoderLayer
 from typing import Any, List, Dict, Optional, Union
-class V2TransfuserModel(TransfuserSceneEncoder):
+class V2TransfuserModel(nn.Module):
     """Torch module for Transfuser."""
 
     def __init__(self, config: TransfuserConfig):
@@ -23,7 +23,22 @@ class V2TransfuserModel(TransfuserSceneEncoder):
         :param config: global config dataclass of TransFuser.
         """
 
-        super().__init__(config)
+        super().__init__()
+
+        self._query_splits = [
+            1,
+            config.num_bounding_boxes,
+        ]
+
+        self._config = config
+        self._backbone = TransfuserBackbone(config)
+
+        self._keyval_embedding = nn.Embedding(8**2 + 1, config.tf_d_model)  # 8x8 feature grid + trajectory
+        self._query_embedding = nn.Embedding(sum(self._query_splits), config.tf_d_model)
+
+        # usually, the BEV features are variable in size.
+        self._bev_downscale = nn.Conv2d(512, config.tf_d_model, kernel_size=1)
+        self._status_encoding = nn.Linear(4 + 2 + 2, config.tf_d_model)
 
         self._bev_semantic_head = nn.Sequential(
             nn.Conv2d(
@@ -50,7 +65,15 @@ class V2TransfuserModel(TransfuserSceneEncoder):
             ),
         )
 
-        self._build_query_decoder()
+        tf_decoder_layer = nn.TransformerDecoderLayer(
+            d_model=config.tf_d_model,
+            nhead=config.tf_num_head,
+            dim_feedforward=config.tf_d_ffn,
+            dropout=config.tf_dropout,
+            batch_first=True,
+        )
+
+        self._tf_decoder = nn.TransformerDecoder(tf_decoder_layer, config.tf_num_layers)
         self._agent_head = AgentHead(
             num_agents=config.num_bounding_boxes,
             d_ffn=config.tf_d_ffn,
@@ -72,10 +95,22 @@ class V2TransfuserModel(TransfuserSceneEncoder):
     def forward(self, features: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor]=None) -> Dict[str, torch.Tensor]:
         """Torch module forward pass."""
 
-        bev_feature_upscale, concat_cross_bev_shape, keyval, status_encoding = self._encode_sensor_features(features)
-        batch_size = status_encoding.shape[0]
+        camera_feature: torch.Tensor = features["camera_feature"]
+        lidar_feature: torch.Tensor = features["lidar_feature"]
+        status_feature: torch.Tensor = features["status_feature"]
+
+        batch_size = status_feature.shape[0]
+
+        bev_feature_upscale, bev_feature, _ = self._backbone(camera_feature, lidar_feature)
         cross_bev_feature = bev_feature_upscale
         bev_spatial_shape = bev_feature_upscale.shape[2:]
+        concat_cross_bev_shape = bev_feature.shape[2:]
+        bev_feature = self._bev_downscale(bev_feature).flatten(-2, -1)
+        bev_feature = bev_feature.permute(0, 2, 1)
+        status_encoding = self._status_encoding(status_feature)
+
+        keyval = torch.concatenate([bev_feature, status_encoding[:, None]], dim=1)
+        keyval += self._keyval_embedding.weight[None, ...]
 
         concat_cross_bev = keyval[:,:-1].permute(0,2,1).contiguous().view(batch_size, -1, concat_cross_bev_shape[0], concat_cross_bev_shape[1])
         # upsample to the same shape as bev_feature_upscale
@@ -86,7 +121,8 @@ class V2TransfuserModel(TransfuserSceneEncoder):
 
         cross_bev_feature = self.bev_proj(cross_bev_feature.flatten(-2,-1).permute(0,2,1))
         cross_bev_feature = cross_bev_feature.permute(0,2,1).contiguous().view(batch_size, -1, bev_spatial_shape[0], bev_spatial_shape[1])
-        query_out = self._encode_queries(keyval)
+        query = self._query_embedding.weight[None, ...].repeat(batch_size, 1, 1)
+        query_out = self._tf_decoder(query, keyval)
 
         bev_semantic_map = self._bev_semantic_head(bev_feature_upscale)
         trajectory_query, agents_query = query_out.split(self._query_splits, dim=1)

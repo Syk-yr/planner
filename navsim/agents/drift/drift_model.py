@@ -1,4 +1,4 @@
-"""DiffusionDrive scene encoder -> HDP Drift generator; external PDM selection."""
+"""DiffusionDrive scene encoder, Drift generator and learned mode selection."""
 import torch
 from torch import nn
 from navsim.agents.drift.drift_scene import DriftSceneEncoder
@@ -22,6 +22,7 @@ class DriftModel(DriftSceneEncoder):
                 raise ValueError('Training requires GT targets')
             head = self._head
             gt = trajectory_to_drift_features(targets['trajectory_drift'], head.state_mean, head.state_std)
+            hybrid_targets = targets['trajectory_drift'][:, None]
             if self._config.use_refine and self._config.refined_supervision == 'multimodal':
                 refined = targets['refined_trajectories_drift']
                 mask = targets['refined_trajectories_valid'].bool()
@@ -30,14 +31,20 @@ class DriftModel(DriftSceneEncoder):
                 if not torch.isfinite(refined[mask]).all():
                     raise ValueError('Non-finite valid refined supervision; regenerate the cache')
                 refined = refined.masked_fill(~mask[..., None, None], 0.)
+                hybrid_targets = torch.cat([hybrid_targets, refined], dim=1)
                 norm = trajectory_to_drift_features(refined, head.state_mean, head.state_std)
                 positives = torch.cat([gt[:, None], norm], dim=1)
                 valid = torch.cat([torch.ones((gt.shape[0], 1), device=gt.device, dtype=torch.bool), mask], dim=1)
-        out = self._head(scene, features['route_lanes'], gt, positives, valid)
+        out = self._head(scene, features['route_lanes'], gt, positives, valid,
+                         target_poses=targets.get('trajectory') if self.training else None)
         if self.training:
-            chosen = out.pop('prediction_for_hybrid')
-            hybrid = ego_planning_hybrid_loss(chosen, targets['trajectory_drift'],
-                                             self._head.state_mean, self._head.state_std)
+            pred_all = out.pop('prediction_for_hybrid')
+            matched_idx = out.pop('matched_positive_idx')
+            matched_poses = hybrid_targets.gather(
+                1, matched_idx[..., None, None].expand(-1, -1, pred_all.shape[-2], 3))
+            hybrid = ego_planning_hybrid_loss(
+                pred_all, matched_poses, self._head.state_mean, self._head.state_std,
+                gt_idx=out['matched_gt_idx'], gt_weight=self._config.planning_hybrid_gt_weight)
             out['ego_planning_loss'] = out['loss'].detach()
             out['ego_planning_hybrid_loss'] = hybrid.detach()
             out['loss_hybrid'] = self._config.planning_hybrid_loss * hybrid.detach()

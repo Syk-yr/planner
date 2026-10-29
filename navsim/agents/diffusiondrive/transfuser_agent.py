@@ -1,6 +1,7 @@
 from typing import Any, List, Dict, Optional, Union
 
 import torch
+import torch.nn as nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 import pytorch_lightning as pl
@@ -13,12 +14,12 @@ from navsim.agents.diffusiondrive.transfuser_model_v2 import V2TransfuserModel a
 from navsim.agents.diffusiondrive.transfuser_callback import TransfuserCallback 
 from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 from navsim.agents.diffusiondrive.transfuser_features import TransfuserFeatureBuilder, TransfuserTargetBuilder
-from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder, select_supervision_targets
+from navsim.common.dataclasses import SensorConfig
 from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
 from navsim.agents.diffusiondrive.modules.scheduler import WarmupCosLR
 from omegaconf import DictConfig, OmegaConf, open_dict
 import torch.optim as optim
-from navsim.common.dataclasses import SensorConfig
+from navsim.common.dataclasses import AgentInput, Trajectory, SensorConfig
 def build_from_configs(obj, cfg: DictConfig, **kwargs):
     if cfg is None:
         return None
@@ -50,15 +51,7 @@ class TransfuserAgent(AbstractAgent):
 
         self._checkpoint_path = checkpoint_path
         self._transfuser_model = TransfuserModel(config)
-        self._validate_refined_supervision()
         self.init_from_pretrained()
-
-    def _validate_refined_supervision(self) -> None:
-        mode = getattr(self._config, "refined_supervision", "none")
-        if mode not in ("none", "refined", "mixed"):
-            raise ValueError(f"refined_supervision must be none/refined/mixed, got {mode!r}")
-        if mode != "none" and not getattr(self._config, "pdm_refined_cache_path", None):
-            raise ValueError("pdm_refined_cache_path is required when refined_supervision is enabled")
 
     def init_from_pretrained(self):
         # import ipdb; ipdb.set_trace()
@@ -99,18 +92,11 @@ class TransfuserAgent(AbstractAgent):
 
     def get_sensor_config(self) -> SensorConfig:
         """Inherited, see superclass."""
-        # Only the current frame (history index 3) is needed, and only the three
-        # front cameras (L0/F0/R0) plus LiDAR are consumed by the feature builder.
-        config = SensorConfig.build_no_sensors()
-        config.cam_f0 = config.cam_l0 = config.cam_r0 = config.lidar_pc = [3]
-        return config
+        return SensorConfig.build_all_sensors(include=[3])
 
     def get_target_builders(self) -> List[AbstractTargetBuilder]:
         """Inherited, see superclass."""
-        builders = [TransfuserTargetBuilder(config=self._config)]
-        if getattr(self._config, "refined_supervision", "none") != "none":
-            builders.append(PDMRefinedTargetBuilder(config=self._config))
-        return builders
+        return [TransfuserTargetBuilder(config=self._config)]
 
     def get_feature_builders(self) -> List[AbstractFeatureBuilder]:
         """Inherited, see superclass."""
@@ -118,12 +104,6 @@ class TransfuserAgent(AbstractAgent):
 
     def forward(self, features: Dict[str, torch.Tensor], targets: Dict[str, torch.Tensor]=None) -> Dict[str, torch.Tensor]:
         """Inherited, see superclass."""
-        if targets is not None and self.training:
-            targets = select_supervision_targets(
-                targets,
-                mode=getattr(self._config, "refined_supervision", "none"),
-                mix_prob=getattr(self._config, "refined_mix_prob", 0.5),
-            )
         return self._transfuser_model(features,targets=targets)
         
     def compute_loss(

@@ -17,12 +17,12 @@ class SupportRecTests(unittest.TestCase):
         labels = torch.stack([gt, ref], 1).requires_grad_()
         rec, drift, info, winner = matched_trajectory_loss(
             pred, labels, torch.tensor([[.6, .4]]), metric, drift_weight=0.)
-        self.assertAlmostEqual(rec.item(), .95*.1 + .05*(.1+.1+2+3)/4, places=6)
+        self.assertAlmostEqual(rec.item(), .9*.1 + .1*(.1+.1+2+3)/4, places=6)
         self.assertEqual(winner.tolist(), [0])
         self.assertEqual(drift.item(), 0)
         self.assertEqual(info['rec_supervised_mode_fraction'].item(), 1)
         rec.backward()
-        for mode, mass in enumerate((.95+.05/4, .05/4, .05/4, .05/4)):
+        for mode, mass in enumerate((.9+.1/4, .1/4, .1/4, .1/4)):
             torch.testing.assert_close(pred.grad[:, mode], torch.full_like(gt, mass/160))
         self.assertIsNone(labels.grad)
 
@@ -46,7 +46,7 @@ class SupportRecTests(unittest.TestCase):
         pred = torch.tensor([.1, 10., 1e6]).view(1, 3, 1, 1).requires_grad_()
         rec, _, _, _ = matched_trajectory_loss(pred, torch.zeros(1, 1, 1, 1), torch.ones(1, 1), metric, drift_weight=0.)
         gradient, = torch.autograd.grad(rec, pred)
-        torch.testing.assert_close(gradient[0, 1:], torch.full_like(gradient[0, 1:], .05/3))
+        torch.testing.assert_close(gradient[0, 1:], torch.full_like(gradient[0, 1:], .1/3))
 
     def test_nonfinite_valid_labels_fail_instead_of_becoming_padding(self):
         from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23

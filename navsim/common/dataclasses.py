@@ -838,7 +838,7 @@ class SensorConfig:
 
 
 @dataclass
-class PDMResults:
+class PDMResultsV2:
     """Helper dataclass to record PDM results."""
 
     no_at_fault_collisions: float
@@ -858,12 +858,12 @@ class PDMResults:
     pdm_score: float
 
     @classmethod
-    def get_empty_results(cls) -> PDMResults:
+    def get_empty_results(cls) -> PDMResultsV2:
         """
         Returns an instance of the class where all values are NaN.
         :return: empty PDM results dataclass.
         """
-        return PDMResults(
+        return PDMResultsV2(
             no_at_fault_collisions=np.nan,
             drivable_area_compliance=np.nan,
             driving_direction_compliance=np.nan,
@@ -877,3 +877,15 @@ class PDMResults:
             weighted_metrics_array=np.nan,
             pdm_score=np.nan,
         )
+
+@dataclass
+class PDMResults:
+    """NAVSIM-v1 scoring result retained for DiffusionDrive compatibility."""
+
+    no_at_fault_collisions: float
+    drivable_area_compliance: float
+    ego_progress: float
+    time_to_collision_within_bound: float
+    comfort: float
+    driving_direction_compliance: float
+    score: float

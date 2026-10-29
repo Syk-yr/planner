@@ -3,16 +3,21 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 import pytorch_lightning as pl
 from hydra import compose, initialize_config_dir
 from hydra.utils import instantiate
+from omegaconf import OmegaConf
 from navsim.agents.drift.drift_config import DriftConfig
 from navsim.agents.drift.drift_agent import DriftAgent
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
 from navsim.agents.drift.drift_training import DriftTrainingCallback
+from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder
+from navsim.planning.script import run_training
+from navsim.planning.training.dataset import dump_feature_target_to_pickle
 
 
 class TinyTrainingModule(pl.LightningModule):
@@ -101,15 +106,29 @@ class TrainingTests(unittest.TestCase):
         root=Path(__file__).resolve().parents[1]
         config_dir=root/'navsim/planning/script/config/training'
         with initialize_config_dir(config_dir=str(config_dir),version_base=None):
-            cfg=compose(config_name='default_drift_training', overrides=[
+            cfg=compose(config_name='default_training', overrides=[
+                'agent=drift_agent', 'experiment_name=training_drift_agent',
+                'train_test_split=navtrain', 'split=trainval', 'trainer.params.max_epochs=100', 'seed=3407',
+                'cache_path=/tmp/navsim-training-test',
+                'use_cache_without_dataset=True', 'force_cache_computation=False',
                 'hydra.searchpath=[file://' + (root/'navsim/planning/script/config/common').as_posix() + ']'])
+            baseline=compose(config_name='default_training', overrides=['agent=diffusiondrive_agent', 'train_test_split=navtrain'])
+            mlp=compose(config_name='default_training', overrides=['agent=ego_status_mlp_agent', 'train_test_split=navtrain'])
         self.assertEqual(cfg.agent.lr,5e-4)
         self.assertEqual(cfg.seed,3407)
-        self.assertEqual(cfg.trainer.params.max_epochs,10)
-        self.assertEqual(cfg.dataloader.params.batch_size*cfg.trainer.params.devices*cfg.trainer.params.accumulate_grad_batches,512)
+        self.assertEqual(baseline.seed,0)
+        self.assertEqual(cfg.trainer.params.max_epochs,100)
+        self.assertEqual(cfg.dataloader.params,baseline.dataloader.params)
+        self.assertEqual(cfg.trainer.params,baseline.trainer.params)
+        self.assertTrue(cfg.use_cache_without_dataset)
+        self.assertFalse(cfg.force_cache_computation)
+        self.assertNotIn('config',mlp.agent)
+        instantiate(mlp.agent)
+        self.assertNotIn('pdm_refined_cache_path', baseline.agent.config)
         self.assertTrue(cfg.agent.config.is_seg_decoder)
-        self.assertEqual(cfg.agent.config.refined_supervision,'none')
+        self.assertEqual(cfg.agent.config.refined_supervision,'multimodal')
         parsed=instantiate(cfg.agent.config)
+        self.assertEqual(parsed.train_epochs,cfg.trainer.params.max_epochs)
         self.assertEqual(parsed.warm_up_epoch,5)
         self.assertTrue(parsed.use_matched_loss and parsed.use_refine and parsed.use_bridge_prior)
         # Segment tiling is a constraint only for the segmented generator.
@@ -118,6 +137,42 @@ class TrainingTests(unittest.TestCase):
             DriftConfig(is_seg_decoder=True,action_len=17,action_overlap=8)
         for removed in ('bev_token_grid','abs_drift_gate_strength','drift_rec_ratio','mode_refine_tau','mode_uniform_weight'):
             self.assertFalse(hasattr(parsed,removed),removed)
+
+    def test_shared_entry_reads_drift_cache_and_forwards_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config=DriftConfig(image_pretrained=False,refined_supervision='multimodal',
+                               pdm_refined_cache_path=tmp)
+            with patch('navsim.agents.drift.drift_agent.DriftModel',return_value=nn.Linear(1,1)):
+                agent=DriftAgent(config,lr=5e-4)
+            features={'camera_feature':torch.zeros(3,2,2),'route_lanes':torch.zeros(25,20,4)}
+            targets={'trajectory':torch.zeros(8,3),'trajectory_drift':torch.zeros(40,3)}
+            refined=PDMRefinedTargetBuilder(config)._empty_target(8)
+            builders=agent.get_feature_builders()+agent.get_target_builders()
+            for split in ('train','val'):
+                path=Path(tmp)/split/(split+'-token')
+                path.mkdir(parents=True)
+                for builder,payload in zip(builders,(features,targets,refined)):
+                    dump_feature_target_to_pickle(path/(builder.get_unique_name()+'.gz'),payload)
+            cfg=OmegaConf.create(dict(seed=3407,output_dir=tmp,agent={},cache_path=tmp,
+                use_cache_without_dataset=True,force_cache_computation=False,
+                train_logs=['train'],val_logs=['val'],
+                dataloader={'params':{'batch_size':1,'num_workers':0}},trainer={'params':{}},
+                ckpt_path=str(Path(tmp)/'resume.ckpt')))
+            for mode in ('none','multimodal'):
+                with self.subTest(mode=mode), \
+                     patch.object(run_training,'instantiate',return_value=agent), \
+                     patch.object(run_training,'build_datasets',side_effect=AssertionError('cache-only')), \
+                     patch.object(run_training.pl,'Trainer') as trainer:
+                    config.refined_supervision=mode
+                    run_training.main.__wrapped__(cfg)
+                    fit=trainer.return_value.fit.call_args.kwargs
+                    self.assertEqual(fit['ckpt_path'],cfg.ckpt_path)
+                    for split,key in [('train','train_dataloaders'),('val','val_dataloaders')]:
+                        self.assertEqual(fit[key].dataset.tokens,[split+'-token'])
+                        actual_features,actual_targets=next(iter(fit[key]))
+                        self.assertEqual(actual_features['route_lanes'].shape,(1,25,20,4))
+                        self.assertEqual(actual_targets['trajectory_drift'].shape,(1,40,3))
+                        self.assertEqual('refined_trajectories_drift' in actual_targets,mode=='multimodal')
 
 
 if __name__=='__main__': unittest.main()

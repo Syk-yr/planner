@@ -61,7 +61,9 @@ def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[D
     scene_filter.tokens = tokens
     loader_class = getattr(agent, "scene_loader_class", SceneLoader)
     scene_loader = loader_class(
-        Path(cfg.navsim_log_path), Path(cfg.sensor_blobs_path), scene_filter,
+        data_path=Path(cfg.navsim_log_path),
+        sensor_blobs_path=Path(cfg.sensor_blobs_path),
+        scene_filter=scene_filter,
         sensor_config=agent.get_sensor_config(),
     )
 
@@ -121,7 +123,9 @@ def main(cfg: DictConfig) -> None:
     # Extract scenes based on scene-loader to know which tokens to distribute across workers
     # TODO: infer the tokens per log from metadata, to not have to load metric cache and scenes here
     scene_loader = SceneLoader(
-        Path(cfg.navsim_log_path), None, instantiate(cfg.train_test_split.scene_filter),
+        data_path=Path(cfg.navsim_log_path),
+        sensor_blobs_path=None,
+        scene_filter=instantiate(cfg.train_test_split.scene_filter),
         sensor_config=SensorConfig.build_no_sensors(),
     )
     metric_cache_loader = MetricCacheLoader(Path(cfg.metric_cache_path))

@@ -28,7 +28,7 @@ export NUPLAN_MAPS_ROOT="/mnt/e/code/data/maps"
 export OPENSCENE_DATA_ROOT="/mnt/e/code/data"
 export NAVSIM_EXP_ROOT="/mnt/e/code/data/exp"
 export DRIFT_METRIC_CACHE="$HOME/navsim_workspace/metric_cache_navtrain"
-export DRIFT_TRAIN_CACHE="$NAVSIM_EXP_ROOT/drift_training_cache_v2"
+export DRIFT_TRAIN_CACHE="$NAVSIM_EXP_ROOT/training_cache"
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
@@ -51,12 +51,18 @@ python navsim/planning/script/run_drift_caching.py \
 不需要导出 `REFINED_CACHE_PATH`，也不需要先运行 `run_pdm_refinement_caching.py` 或再运行 `run_dataset_caching.py`。
 不要和原缓存作业同时写同一目录；可以等待旧作业结束，再复用它已写好的 metric 文件。
 
-完成全部缓存后，使用 Drift 的训练默认配置：
+完成全部缓存后，复用 DiffusionDrive 的公共训练入口和配置：
 
 ```bash
 python navsim/planning/script/run_training.py \
-  --config-name=default_drift_training \
-  cache_path="$DRIFT_TRAIN_CACHE"
+  agent=drift_agent \
+  experiment_name=training_drift_agent \
+  train_test_split=navtrain \
+  split=trainval \
+  trainer.params.max_epochs=100 \
+  cache_path="$DRIFT_TRAIN_CACHE" \
+  use_cache_without_dataset=True \
+  force_cache_computation=False
 ```
 
 默认启用GT-only、SegModeDecoder23。完成v3标签质量审核后追加 `agent.config.refined_supervision=multimodal`；普通解码器追加 `agent.config.is_seg_decoder=false`。

@@ -55,7 +55,7 @@ def matched_trajectory_loss(
     batch, modes, steps, dims = pred.shape
     size = steps * dims
     batch_idx = torch.arange(batch, device=pred.device)
-    eps = 0.05  # inherited relaxed-rec budget; no new tunable parameter
+    eps = 0.1  # inherited relaxed-rec budget; no new tunable parameter
     with torch.no_grad():
         costs = torch.stack([
             rec_metric(pred.detach(), target[:, None].expand_as(pred))
@@ -77,6 +77,7 @@ def matched_trajectory_loss(
         rec_norm = rec_grad.flatten(1).norm(dim=1)
         gt_rec = errors[batch_idx, gt_idx]
         info = {
+            'matched_positive_idx': nearest,
             'matched_gt_rec': gt_rec.mean(),
             'rec_gt_contribution': (1. - eps) * rec_weight * gt_rec.mean(),
             'rec_support_contribution': eps * rec_weight * errors.mean(),

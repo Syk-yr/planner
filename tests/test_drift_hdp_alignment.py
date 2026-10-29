@@ -73,13 +73,17 @@ class HDPAlignmentTests(unittest.TestCase):
                     torch.manual_seed(190)
                     actual = dest(scene, route, gt, positives if refined else None, valid if refined else None)
                     torch.testing.assert_close(actual['prediction_all'], source._postprocess_prediction(expected['prediction_all']), rtol=2e-5, atol=2e-5)
-                    torch.testing.assert_close(actual['prediction_for_hybrid'], expected['prediction'], rtol=2e-5, atol=2e-5)
+                    winner_pred = actual['prediction_for_hybrid'][torch.arange(len(gt)), actual['matched_gt_idx']]
+                    torch.testing.assert_close(winner_pred, expected['prediction'], rtol=2e-5, atol=2e-5)
                     torch.testing.assert_close(actual['matched_gt_idx'], expected['matched_gt_idx'])
                     torch.testing.assert_close(actual['loss_consistency'], expected['loss_consistency'])
                     physical_gt = source._postprocess_prediction(gt)
                     inv = normalizer.inverse(expected['prediction'])
                     expected_hybrid = (original_integral(inv[...,:2], 10)-physical_gt[...,:2]).square().sum(-1).mean()
-                    hybrid = ego_planning_hybrid_loss(actual['prediction_for_hybrid'], physical_gt, dest.state_mean, dest.state_std)
+                    hybrid_targets = physical_gt[:, None, :, :3].expand(-1, actual['prediction_for_hybrid'].shape[1], -1, -1)
+                    hybrid = ego_planning_hybrid_loss(
+                        actual['prediction_for_hybrid'], hybrid_targets, dest.state_mean, dest.state_std,
+                        gt_idx=actual['matched_gt_idx'], gt_weight=1.)
                     torch.testing.assert_close(hybrid, expected_hybrid, rtol=2e-5, atol=2e-5)
                     # Compare identical probes, not intentionally changed training losses.
                     probe = torch.randn_like(actual['prediction_all'])
@@ -101,6 +105,36 @@ class HDPAlignmentTests(unittest.TestCase):
                     torch.testing.assert_close(a['trajectory_candidates'], b['trajectory_candidates'], rtol=0, atol=0)
                     self.assertEqual(a['trajectory_candidates'].shape, (2,20,8,3))
                     self.assertNotIn('mode_logits', a)
+
+    def test_hybrid_all_mode_matching_and_late_gradient(self):
+        batch, modes, steps = 2, 4, 40
+        mean, std = torch.zeros(4), torch.tensor([.5, .5, 1., 1.])
+        gt = torch.zeros(batch, steps, 4)
+        gt[..., 2] = 1.
+        refine = gt.clone()
+        refine[..., 0] = .2
+        positives = torch.stack([gt, refine, torch.full_like(gt, float('nan'))], dim=1)
+        pred = refine[:, None].expand(-1, modes, -1, -1).clone()
+        pred[..., 0] += .02
+        pred[:, 2, :, 0] = .12  # Closest to GT but closer still to refine: GT winner is forced to GT.
+        pred.requires_grad_()
+        weights = torch.tensor([[.6, .4, 0.], [1., 0., 0.]])
+        metric = lambda x, y: (x - y).abs().mean((-1, -2))
+        _, _, info, idx = matched_trajectory_loss(pred, positives, weights, metric, drift_weight=0.)
+        nearest = info['matched_positive_idx']
+        torch.testing.assert_close(idx, torch.tensor([2, 2]))
+        self.assertTrue((nearest[torch.arange(batch), idx] == 0).all())
+        self.assertTrue((nearest[0, [0, 1, 3]] == 1).all())
+        self.assertTrue((nearest[1] == 0).all())
+        poses = torch.zeros(batch, 3, steps, 3)
+        poses[:, 1, :, 0] = torch.arange(1, steps + 1) * .1
+        poses[:, 2] = float('nan')
+        targets = poses.gather(1, nearest[..., None, None].expand(-1, -1, steps, 3))
+        loss = ego_planning_hybrid_loss(pred, targets, mean, std, gt_idx=idx)
+        grad, = torch.autograd.grad(loss, pred)
+        self.assertTrue(torch.isfinite(loss) and torch.isfinite(grad).all())
+        self.assertTrue((grad.flatten(2).norm(dim=-1) > 0).all())
+        self.assertTrue((grad[..., -10:, :2].flatten(2).norm(dim=-1) > 0).all())
 
     def test_hybrid_gradient_window_and_projection(self):
         x=torch.randn(2,25,2,dtype=torch.float64,requires_grad=True)

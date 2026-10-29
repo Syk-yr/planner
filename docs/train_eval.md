@@ -15,7 +15,9 @@ python navsim/planning/script/run_drift_caching.py train_test_split=navtrain
   # worker.use_process_pool=true \
   # worker.max_workers=24
 # cache dataset for evaluation
-python navsim/planning/script/run_metric_caching.py train_test_split=navtest cache.cache_path=$NAVSIM_EXP_ROOT/metric_cache
+python navsim/planning/script/run_metric_caching.py train_test_split=navtest cache.cache_path=$NAVSIM_EXP_ROOT/metric_cache 
+sensor_blobs_path=$OPENSCENE_DATA_ROOT/sensor_blobs/test
+ 
 ```
 
 ## 2. Training
@@ -34,13 +36,24 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
         use_cache_without_dataset=True  \
         force_cache_computation=False 
 
-python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_drift_caching.py \
+#export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
+#export NUPLAN_MAPS_ROOT="/home/syk/workspace/Planner/dataset/nuplan/maps"
+#export NAVSIM_EXP_ROOT="/home/syk/workspace/planner-navsim/exp"
+#export NAVSIM_DEVKIT_ROOT="/home/syk/workspace/planner-navsim"
+#export OPENSCENE_DATA_ROOT="/mnt/F/navsim"
+export NUPLAN_MAP_VERSION="nuplan-maps-v1.0"
+export NUPLAN_MAPS_ROOT="/root/autodl-tmp/maps"
+export NAVSIM_EXP_ROOT="/root/planner_navsim/exp"
+export NAVSIM_DEVKIT_ROOT="/root/planner_navsim"
+export OPENSCENE_DATA_ROOT="/root/autodl-tmp"
+
+python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
         agent=drift_agent \
         experiment_name=training_drift_agent  \
         train_test_split=navtrain  \
         split=trainval   \
         trainer.params.max_epochs=100 \
-        cache_path="${NAVSIM_EXP_ROOT}/training_cache/" \
+        cache_path="${OPENSCENE_DATA_ROOT}/training_cache/" \
         use_cache_without_dataset=True  \
         force_cache_computation=False 
 ```
@@ -48,11 +61,12 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_drift_caching.py \
 ## 3. Evaluation
 You can use the following command to evaluate the trained model `export CKPT=/path/to/your/checkpoint.pth`, for example, you can download the our provided checkpoint from [huggingface](https://huggingface.co/hustvl/DiffusionDrive), and set `CKPT=/path/to/downloaded/huggingface_diffusiondrive_agent_ckpt/diffusiondrive_navsim_88p1_PDMS.pth`:
 ```bash
+export CKPT=/home/syk/workspace/planner-navsim/exp/training_drift_agent/20261025/lightning_logs/version_0/checkpoints/epoch99-step16700.ckpt
 python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py \
         train_test_split=navtest \
-        agent=diffusiondrive_agent \
+        agent=drift_agent \
         worker=ray_distributed \
         agent.checkpoint_path=$CKPT \
-        experiment_name=diffusiondrive_agent_eval
+        experiment_name=drift_agent_eval
 ```
 

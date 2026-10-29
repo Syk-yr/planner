@@ -35,6 +35,8 @@ class DriftConfig(TransfuserConfig):
     rec_weight: float = 1.0
     drift_weight: float = 0.05
     planning_hybrid_loss: float = 0.01
+    selection_label_source: str = 'anchor'  # anchor | prediction (stop-gradient XY ADE)
+    planning_hybrid_gt_weight: float = 0.5  # Extra GT-winner mass; remaining mass is uniform over modes.
     temperatures: Tuple[float, ...] = (0.02, 0.05, 0.2)
     is_seg_decoder: bool = True
     seg_tokenization: str = 'vector'
@@ -52,6 +54,8 @@ class DriftConfig(TransfuserConfig):
     use_bev_semantic: bool = False
 
     def __post_init__(self):
+        if self.selection_label_source not in ('anchor', 'prediction'):
+            raise ValueError('selection_label_source must be anchor or prediction')
         if self.latent or not self.transformer_decoder_join:
             raise ValueError('Drift requires camera/LiDAR spatial fusion')
         if self.detect_boxes or self.use_bev_semantic:
@@ -66,9 +70,12 @@ class DriftConfig(TransfuserConfig):
             raise ValueError('Require 0 < warm_up_epoch < train_epochs')
         if any(not math.isfinite(s) or s <= 0 for s in self.state_std):
             raise ValueError('state_std must be finite and positive')
-        for name in ('rec_weight', 'drift_weight', 'planning_hybrid_loss', 'consistency_weight', 'noise_std'):
+        for name in ('rec_weight', 'drift_weight', 'planning_hybrid_loss', 'consistency_weight', 'noise_std',
+                     'trajectory_weight', 'trajectory_cls_weight'):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f'{name} must be finite and non-negative')
+        if not math.isfinite(self.planning_hybrid_gt_weight) or not 0 <= self.planning_hybrid_gt_weight <= 1:
+            raise ValueError('planning_hybrid_gt_weight must be finite and in [0,1]')
         if self.drift_dt != .1 or abs(self.trajectory_sampling.interval_length - .5) > 1e-6:
             raise ValueError('Drift increments use 0.1 s; NAVSIM output uses 0.5 s')
         if self.future_len != round(self.trajectory_sampling.time_horizon / self.drift_dt):

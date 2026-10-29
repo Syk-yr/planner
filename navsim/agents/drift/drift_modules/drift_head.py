@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from navsim.agents.drift.drift_matched_loss import matched_trajectory_loss
+from navsim.agents.drift.drift_selection import TrajectorySelectionHead, trajectory_selection_loss
 from navsim.agents.drift.drift_modules.drift_blocks import (
     RouteEncoder,
     assemble_segments,
@@ -42,6 +43,9 @@ class DriftDecoderBase(nn.Module):
         self._config = config
         self._future_len = int(config.future_len)
         self._num_modes = int(config.num_modes)
+        self.selection_head = TrajectorySelectionHead(config.hidden_dim)
+        self.selection_weight = float(config.trajectory_cls_weight) * float(config.trajectory_weight)
+        self.selection_label_source = config.selection_label_source
 
         self.rec_weight = float(config.rec_weight)
         self.drift_weight = float(config.drift_weight)
@@ -232,7 +236,9 @@ class DriftDecoderBase(nn.Module):
         noise = self._sample_bridge_lowfreq_noise(prior_all, self.mode_bank_std[None])
         prior = lam * prior_all + (1.0 - lam) * gt_norm[:, None]
         prior = prior + 0.3 * (lam * (1.0 - lam)).sqrt() * noise
-        return torch.cat([prior[..., :2], F.normalize(prior[..., 2:4], dim=-1, eps=1e-6)], dim=-1)
+        prior = torch.cat([prior[..., :2], F.normalize(prior[..., 2:4], dim=-1, eps=1e-6)], dim=-1)
+        use_bridge = (torch.rand(prior_all.shape[0], 1, 1, 1, device=prior_all.device) < 0.2)
+        return torch.where(use_bridge, prior, prior_all)
 
     # ------------------------------------------------------------------
     # representation / metrics
@@ -357,7 +363,7 @@ class DriftDecoderBase(nn.Module):
         return {
             'loss': loss, 'loss_ego_rec': rec.detach(), 'loss_drift': drift.detach(),
             'loss_consistency': consistency.detach(), 'matched_gt_idx': gt_idx,
-            'prediction_for_hybrid': pred_all[torch.arange(len(gt_idx), device=gt_idx.device), gt_idx],
+            'prediction_for_hybrid': pred_all,
             'oracle_ade': ade.min(1).values.mean(), 'all_mode_ade': ade.mean(),
             'worst_mode_ade': ade.max(1).values.mean(),
             'raw_drift': info['raw'], 'drift_scale_inputs': info['scale_inputs'],
@@ -397,6 +403,8 @@ class DriftDecoderBase(nn.Module):
         pred_segments: Optional[torch.Tensor] = None,
         positive_norm: Optional[torch.Tensor] = None,
         positive_mask: Optional[torch.Tensor] = None,
+        mode_features: Optional[torch.Tensor] = None,
+        target_poses: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         loss_dict = self._compute_train_loss(
             mode_all=mode_all,
@@ -406,16 +414,43 @@ class DriftDecoderBase(nn.Module):
             positive_norm=positive_norm,
             positive_mask=positive_mask,
         )
-        return {**self._candidate_outputs(pred_all), **loss_dict}
+        outputs = self._candidate_outputs(pred_all, mode_features)
+        if target_poses is None:
+            target_poses = self._subsample(xycs_to_xyh(self._postprocess_prediction(gt_norm)))
+        anchors_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(mode_all)))[..., :2]
+        label_xy = anchors_xy if self.selection_label_source == 'anchor' else outputs['trajectory_candidates'][..., :2].detach()
+        cls_loss, label_idx = trajectory_selection_loss(outputs['mode_logits'], label_xy, target_poses)
+        weighted_cls = self.selection_weight * cls_loss
+        with torch.no_grad():
+            oracle_idx = (outputs['trajectory_candidates'][..., :2] - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1).argmin(1)
+            anchor_idx = (anchors_xy - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1).argmin(1)
+            loss_dict.update({
+                'selection_focal_loss': cls_loss.detach(),
+                'loss_selection_cls': weighted_cls.detach(),
+                'selection_anchor_oracle_agreement': (anchor_idx == oracle_idx).float().mean(),
+                'selection_label_oracle_agreement': (label_idx == oracle_idx).float().mean(),
+                'selection_label_accuracy': (outputs['mode_logits'].argmax(1) == label_idx).float().mean(),
+            })
+        loss_dict['loss'] = loss_dict['loss'] + weighted_cls
+        if not torch.isfinite(loss_dict['loss']):
+            raise ValueError('Non-finite selection or Drift training loss')
+        return {**outputs, **loss_dict}
 
-    def _candidate_outputs(self, pred_all: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """Return every candidate; PDM selection happens outside the generator."""
+    def _candidate_outputs(self, pred_all: torch.Tensor, mode_features: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Return all candidates and the trajectory selected by learned logits."""
         if not torch.isfinite(pred_all).all():
             raise ValueError("Non-finite Drift candidates")
         pred_world_all = self._postprocess_prediction(pred_all)
+        candidates = self._subsample(xycs_to_xyh(pred_world_all))
+        logits = self.selection_head(mode_features)
+        if not torch.isfinite(logits).all():
+            raise ValueError("Non-finite Drift selection logits")
+        index = logits.argmax(dim=1)
         return {
-            "trajectory_candidates": self._subsample(xycs_to_xyh(pred_world_all)),
+            "trajectory_candidates": candidates,
             "prediction_all": pred_world_all,
+            "mode_logits": logits,
+            "trajectory": candidates[torch.arange(len(index), device=index.device), index],
         }
 
 
@@ -453,6 +488,7 @@ class ModeDecoder23(DriftDecoderBase):
         gt_norm: Optional[torch.Tensor] = None,
         positive_norm: Optional[torch.Tensor] = None,
         positive_mask: Optional[torch.Tensor] = None,
+        target_poses: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """``scene_tokens``: [B, N, H], ``route_lanes``: [B, P, V, 4]."""
         B, M, T = scene_tokens.shape[0], self.full_num_modes, self._future_len
@@ -464,16 +500,18 @@ class ModeDecoder23(DriftDecoderBase):
             if gt_norm is None:
                 raise ValueError('Training requires normalized GT')
             prior_all = self._build_bridge_prior(prior_all, gt_norm)
-        delta_all = self.drift_net.forward_modes(
-            z=prior_all, cross_c=scene_tokens, route_encoding=route_ctx
-        ).reshape(B, M, T, 4)
+        delta_all, mode_features = self.drift_net.forward_modes(
+            z=prior_all, cross_c=scene_tokens, route_encoding=route_ctx, return_features=True
+        )
+        delta_all = delta_all.reshape(B, M, T, 4)
         pred_all = prior_all + delta_all
 
         if self.training:
             if gt_norm is None:
                 raise ValueError("Training forward requires the normalized GT trajectory")
-            return self._train_outputs(mode_all, pred_all, gt_norm, positive_norm=positive_norm, positive_mask=positive_mask)
-        return self._candidate_outputs(pred_all)
+            return self._train_outputs(mode_all, pred_all, gt_norm, positive_norm=positive_norm, positive_mask=positive_mask,
+                                       mode_features=mode_features, target_poses=target_poses)
+        return self._candidate_outputs(pred_all, mode_features)
 
 
 class SegModeDecoder23(ModeDecoder23):
@@ -515,6 +553,7 @@ class SegModeDecoder23(ModeDecoder23):
         gt_norm: Optional[torch.Tensor] = None,
         positive_norm: Optional[torch.Tensor] = None,
         positive_mask: Optional[torch.Tensor] = None,
+        target_poses: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         B, M, T = scene_tokens.shape[0], self.full_num_modes, self._future_len
         mode_all = self._expand_mode_bank(B)
@@ -527,8 +566,8 @@ class SegModeDecoder23(ModeDecoder23):
             prior_all = self._build_bridge_prior(prior_all, gt_norm)
         prior_seg_all = segmentize_full_modes(prior_all, self.segment_starts, self.action_len)
 
-        delta_seg = self.drift_net.forward_modes(
-            z_seg=prior_seg_all, cross_c=scene_tokens, route_encoding=route_ctx
+        delta_seg, mode_features = self.drift_net.forward_modes(
+            z_seg=prior_seg_all, cross_c=scene_tokens, route_encoding=route_ctx, return_features=True
         )
         pred_seg_all = prior_seg_all + delta_seg
 
@@ -541,5 +580,6 @@ class SegModeDecoder23(ModeDecoder23):
             if gt_norm is None:
                 raise ValueError("Training forward requires the normalized GT trajectory")
             return self._train_outputs(mode_all, pred_all, gt_norm, pred_segments=pred_seg_all,
-                                       positive_norm=positive_norm, positive_mask=positive_mask)
-        return self._candidate_outputs(pred_all)
+                                       positive_norm=positive_norm, positive_mask=positive_mask,
+                                       mode_features=mode_features, target_poses=target_poses)
+        return self._candidate_outputs(pred_all, mode_features)

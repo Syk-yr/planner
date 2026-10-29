@@ -107,6 +107,7 @@ class DriftTransformer(nn.Module):
         z: torch.Tensor,
         cross_c: torch.Tensor,
         route_encoding: torch.Tensor,
+        return_features: bool = False,
     ) -> torch.Tensor:
         """``z``: [B, G, T, 4], ``cross_c``: [B, N, H] -> [B*G, T, 4]."""
         B, G, T, _ = z.shape
@@ -118,7 +119,8 @@ class DriftTransformer(nn.Module):
 
         x_flat = x.reshape(B * G, T, -1)
         y_flat = y[:, None].expand(B, G, -1).reshape(B * G, -1)
-        return self.final_layer(x_flat, y_flat)
+        output = self.final_layer(x_flat, y_flat)
+        return (output, x.mean(dim=2)) if return_features else output
 
 
 class DriftTransformerSeg2(nn.Module):
@@ -221,6 +223,7 @@ class DriftTransformerSegMode(DriftTransformerSeg2):
         z_seg: torch.Tensor,
         cross_c: torch.Tensor,
         route_encoding: torch.Tensor,
+        return_features: bool = False,
     ) -> torch.Tensor:
         B, M, P, L, D = z_seg.shape
         if L != self.action_len or D != self.state_dim:
@@ -234,4 +237,5 @@ class DriftTransformerSegMode(DriftTransformerSeg2):
 
         x_flat = x.reshape(B * M, P, -1)
         y_flat = y[:, None].expand(B, M, -1).reshape(B * M, -1)
-        return self.final_layer(x_flat, y_flat).reshape(B, M, P, self.action_len, self.state_dim)
+        output = self.final_layer(x_flat, y_flat).reshape(B, M, P, self.action_len, self.state_dim)
+        return (output, x.mean(dim=2)) if return_features else output

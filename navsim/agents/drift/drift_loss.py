@@ -149,19 +149,35 @@ def detached_integral(u: torch.Tensor, detach_window_size: int = 10) -> torch.Te
 
 def ego_planning_hybrid_loss(
     prediction_norm: torch.Tensor, target_poses: torch.Tensor, mean: torch.Tensor, std: torch.Tensor,
+    *, gt_idx: torch.Tensor, gt_weight: float = 0.5,
 ) -> torch.Tensor:
-    """HDP position loss on the GT-matched normalized-increment prediction.
+    """Integrated XY supervision for every mode, with extra GT-winner mass.
 
-    Sum squared XY errors, then average over batch/time (no division by 2).
-    Compute in FP32 under mixed precision; the selected prediction retains its
-    gradient, while GT-based candidate selection itself is discrete.
+    Predictions are [B,M,T,4]; targets are the reconstruction-matched absolute
+    poses [B,M,T,3]. The GT winner must target GT; other modes target their
+    nearest valid GT/refine, using the same frozen whole-trajectory assignment.
+    Average squared XY distance over time, then mix gt_weight * winner with
+    (1 - gt_weight) * all-mode mean. At M=20 and gt_weight=.5, the winner has
+    mass .525 and each other mode .025. Total mode mass stays one.
+    FP32 positions cover the full horizon; gradients retain the 10-step window.
     """
-    if prediction_norm.shape[:-1] != target_poses.shape[:-1] or prediction_norm.shape[-1] != 4:
-        raise ValueError("Hybrid prediction and GT must share batch/time dimensions")
+    if (prediction_norm.ndim != 4 or prediction_norm.shape[-1] != 4 or
+            min(prediction_norm.shape) < 1 or
+            target_poses.shape != (*prediction_norm.shape[:-1], 3)):
+        raise ValueError("Hybrid prediction/targets must be [B,M,T,4/3] with shared B,M,T")
+    batch, modes = prediction_norm.shape[:2]
+    if (gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
+            gt_idx.device != prediction_norm.device or
+            (gt_idx < 0).any() or (gt_idx >= modes).any()):
+        raise ValueError("Hybrid GT winner indices must be valid int64 [B] on the prediction device")
+    if not math.isfinite(gt_weight) or not 0 <= gt_weight <= 1:
+        raise ValueError("Hybrid gt_weight must be finite and in [0,1]")
     with torch.autocast(device_type=prediction_norm.device.type, enabled=False):
         increments = prediction_norm.float() * std.float() + mean.float()
         positions = detached_integral(increments[..., :2], detach_window_size=10)
-        return (positions - target_poses[..., :2].float()).square().sum(dim=-1).mean()
+        errors = (positions - target_poses[..., :2].detach().float()).square().sum(dim=-1).mean(dim=-1)
+        winner = errors.gather(1, gt_idx[:, None]).mean()
+        return gt_weight * winner + (1 - gt_weight) * errors.mean()
 
 
 def trajectory_to_drift_features(

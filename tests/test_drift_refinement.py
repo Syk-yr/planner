@@ -111,7 +111,7 @@ class DriftRefinementTests(unittest.TestCase):
         result = interpolate_trajectory(wrapped, 10, 0.1, 0.5)
         self.assertGreater(abs(result[6, 2]), 3.0)
 
-    def test_both_decoders_multimodal_backward_without_scoring_head(self):
+    def test_both_decoders_multimodal_backward_with_selection_head(self):
         for segmented in (False, True):
             with self.subTest(segmented=segmented):
                 config = DriftConfig(hidden_dim=24, num_heads=4, decoder_depth=1, num_modes=4,
@@ -124,10 +124,11 @@ class DriftRefinementTests(unittest.TestCase):
                 mask = torch.tensor([[True, True, False], [True, False, False]])
                 result = head(scene, route, gt, positives, mask)
                 self.assertEqual(result["trajectory_candidates"].shape, (2, 4, 8, 3))
-                self.assertNotIn("trajectory", result)
-                self.assertNotIn("loss_score", result)
-                self.assertNotIn("mode_logits", result)
-                self.assertFalse(any("score_head" in name for name, _ in head.named_parameters()))
+                self.assertEqual(result["mode_logits"].shape, (2, 4))
+                self.assertEqual(result["trajectory"].shape, (2, 8, 3))
+                selected = result["mode_logits"].argmax(1)
+                torch.testing.assert_close(result["trajectory"], result["trajectory_candidates"][torch.arange(2), selected])
+                self.assertTrue(torch.isfinite(result["loss_selection_cls"]))
                 self.assertEqual(result["loss_drift"].item(), 0.0)
                 result["loss"].backward()
                 self.assertTrue(torch.isfinite(scene.grad).all())
@@ -138,7 +139,8 @@ class DriftRefinementTests(unittest.TestCase):
                 with torch.no_grad():
                     a, b = head(scene, route), head(scene, route, gt * 100)
                 torch.testing.assert_close(a["trajectory_candidates"], b["trajectory_candidates"])
-                self.assertNotIn("best_idx", a)
+                torch.testing.assert_close(a["mode_logits"], b["mode_logits"])
+                torch.testing.assert_close(a["trajectory"], b["trajectory"])
 
     def test_sensor_model_and_optimizer_contract(self):
         for segmented in (False, True):
@@ -176,18 +178,18 @@ class DriftRefinementTests(unittest.TestCase):
             outputs = agent(features)
         metrics = agent.compute_loss(features, targets, outputs)
         self.assertLessEqual(metrics["oracle_ade"], metrics["all_mode_ade"] + 1e-5)
-        self.assertNotIn("selected_ade", metrics)
-        with self.assertRaisesRegex(ValueError, "metric_cache"):
-            agent.compute_trajectory(None)
-        # Exercise actual sensor -> candidate-list conversion without a real dataset.
+        self.assertLessEqual(metrics["oracle_ade"], metrics["selected_ade"] + 1e-5)
+        self.assertLessEqual(metrics["selected_ade"], metrics["worst_mode_ade"] + 1e-5)
+        # Exercise real decoder selection and candidate conversion without a real dataset.
         builder = SimpleNamespace(compute_features=lambda _: {key: value[0].detach() for key, value in features.items()})
         with patch.object(agent, "get_feature_builders", return_value=[builder]):
             candidates = agent.compute_trajectory_candidates(None)
+            selected = agent.compute_trajectory(None)
+            inference = agent._compute_trajectory_outputs(None)
         self.assertEqual(len(candidates), 4)
         self.assertEqual(candidates[0].poses.shape, (8, 3))
-        cache, gt = straight_scene()
-        with patch.object(agent, "compute_trajectory_candidates", return_value=[Trajectory(np.zeros_like(gt.poses)), gt]):
-            self.assertIs(agent.compute_trajectory(None, metric_cache=cache), gt)
+        index = inference["mode_logits"].argmax(1).item()
+        np.testing.assert_allclose(selected.poses, candidates[index].poses, atol=1e-6)
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = Path(directory) / "partial.pt"
             torch.save({"state_dict": {"agent._model._head.state_mean": agent._model._head.state_mean.detach()}}, checkpoint)

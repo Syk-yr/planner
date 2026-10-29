@@ -44,16 +44,17 @@ def build_datasets(cfg: DictConfig, agent: AbstractAgent) -> Tuple[Dataset, Data
     data_path = Path(cfg.navsim_log_path)
     sensor_blobs_path = Path(cfg.sensor_blobs_path)
 
-    train_scene_loader = SceneLoader(
-        sensor_blobs_path=sensor_blobs_path,
+    loader_class = getattr(agent, "scene_loader_class", SceneLoader)
+    train_scene_loader = loader_class(
         data_path=data_path,
+        sensor_blobs_path=sensor_blobs_path,
         scene_filter=train_scene_filter,
         sensor_config=agent.get_sensor_config(),
     )
 
-    val_scene_loader = SceneLoader(
-        sensor_blobs_path=sensor_blobs_path,
+    val_scene_loader = loader_class(
         data_path=data_path,
+        sensor_blobs_path=sensor_blobs_path,
         scene_filter=val_scene_filter,
         sensor_config=agent.get_sensor_config(),
     )
@@ -135,6 +136,7 @@ def main(cfg: DictConfig) -> None:
         model=lightning_module,
         train_dataloaders=train_dataloader,
         val_dataloaders=val_dataloader,
+        ckpt_path=cfg.ckpt_path,
     )
 
 

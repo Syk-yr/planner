@@ -44,7 +44,7 @@ def build_from_configs(obj, cfg: DictConfig, **kwargs):
 class DriftAgent(AbstractAgent):
     """Agent interface for the Drift planner."""
 
-    requires_metric_cache = True  # PDM selection is external to the sensor generator.
+    requires_metric_cache = False  # Learned mode selection uses only model inputs.
 
     scene_loader_class = DriftSceneLoader
 
@@ -72,8 +72,6 @@ class DriftAgent(AbstractAgent):
         mode = getattr(self._config, "refined_supervision", "none")
         if mode not in ("none", "multimodal"):
             raise ValueError(f"Unknown refined_supervision: {mode!r}")
-        if self._config.use_refine and mode != "none" and not getattr(self._config, "pdm_refined_cache_path", None):
-            raise ValueError("pdm_refined_cache_path is required when refined_supervision is enabled")
 
     def name(self) -> str:
         """Inherited, see superclass."""
@@ -97,8 +95,11 @@ class DriftAgent(AbstractAgent):
 
     def get_target_builders(self) -> List[AbstractTargetBuilder]:
         """Inherited, see superclass."""
+        self._validate_refined_supervision()
         builders = [DriftTargetBuilder(config=self._config)]
         if self._config.use_refine and self._config.refined_supervision == "multimodal":
+            if not getattr(self._config, "pdm_refined_cache_path", None):
+                raise ValueError("pdm_refined_cache_path is required when refined_supervision is enabled")
             builders.append(PDMRefinedTargetBuilder(config=self._config))
         return builders
 
@@ -132,46 +133,33 @@ class DriftAgent(AbstractAgent):
         error = predictions["trajectory_candidates"] - targets["trajectory"][:, None]
         heading = torch.atan2(error[..., 2].sin(), error[..., 2].cos()).abs().mean()
         all_ade = error[..., :2].norm(dim=-1).mean(dim=-1)
-        return {"loss": all_ade.mean(), "all_mode_heading_error": heading,
+        selected_ade = (predictions["trajectory"][..., :2] - targets["trajectory"][..., :2]).norm(dim=-1).mean()
+        return {"loss": all_ade.mean(), "selected_ade": selected_ade, "all_mode_heading_error": heading,
                 "oracle_ade": all_ade.min(dim=1).values.mean(), "all_mode_ade": all_ade.mean(),
                 "worst_mode_ade": all_ade.max(dim=1).values.mean()}
 
-    def compute_trajectory_candidates(self, agent_input: AgentInput) -> List[Trajectory]:
-        """Generate candidates from sensors/navigation, without GT or PDM context."""
+    def _compute_trajectory_outputs(self, agent_input: AgentInput) -> Dict[str, torch.Tensor]:
+        """Run sensor-only inference once for either selected or candidate trajectories."""
         self.eval()
         features: Dict[str, torch.Tensor] = {}
         for builder in self.get_feature_builders():
             features.update(builder.compute_features(agent_input))
         device = next(self._model.parameters()).device
         features = {key: value.unsqueeze(0).to(device) for key, value in features.items()}
-
         with torch.no_grad():
-            predictions = self.forward(features)
-            poses = predictions["trajectory_candidates"].squeeze(0).cpu().numpy()
+            return self.forward(features)
 
+    def compute_trajectory_candidates(self, agent_input: AgentInput) -> List[Trajectory]:
+        """Return all generated trajectories without GT or metric-cache context."""
+        predictions = self._compute_trajectory_outputs(agent_input)
+        poses = predictions["trajectory_candidates"].squeeze(0).cpu().numpy()
         return [Trajectory(candidate, self._config.trajectory_sampling) for candidate in poses]
 
-    def compute_trajectory(self, agent_input: AgentInput, metric_cache=None,
-                           simulator=None, scorer=None) -> Trajectory:
-        """Select with the existing PDM evaluator; never fall back to mode 0."""
-        if metric_cache is None:
-            raise ValueError("Drift PDM selection requires metric_cache; use run_pdm_score.py "
-                             "or compute_trajectory_candidates() for sensor-only candidate generation")
-        from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
-        from navsim.evaluate.pdm_score import select_pdm_trajectory
-        from navsim.planning.simulation.planner.pdm_planner.simulation.pdm_simulator import PDMSimulator
-        from navsim.planning.simulation.planner.pdm_planner.scoring.pdm_scorer import PDMScorer
-
-        if (simulator is None) != (scorer is None):
-            raise ValueError("Pass both simulator and scorer, or neither")
-        if simulator is None:
-            sampling = TrajectorySampling(num_poses=self._config.future_len, interval_length=self._config.drift_dt)
-            simulator, scorer = PDMSimulator(sampling), PDMScorer(sampling)
-        trajectory, _, _ = select_pdm_trajectory(
-            metric_cache, self.compute_trajectory_candidates(agent_input),
-            simulator.proposal_sampling, simulator, scorer,
-        )
-        return trajectory
+    def compute_trajectory(self, agent_input: AgentInput) -> Trajectory:
+        """Return the trajectory selected by the learned classification head."""
+        predictions = self._compute_trajectory_outputs(agent_input)
+        poses = predictions["trajectory"].squeeze(0).cpu().numpy()
+        return Trajectory(poses, self._config.trajectory_sampling)
 
     # ------------------------------------------------------------------
     # optimisation
@@ -252,7 +240,14 @@ class DriftAgent(AbstractAgent):
         state_dict = self._remap_state_dict(checkpoint)
         if strict:
             # Evaluation/resume must never silently leave the backbone or decoder random.
-            self.load_state_dict(state_dict, strict=True)
+            try:
+                self.load_state_dict(state_dict, strict=True)
+            except RuntimeError as error:
+                raise RuntimeError(
+                    "Drift checkpoint does not match this model. Older checkpoints without "
+                    "the learned selector require pretrained_path for partial initialization "
+                    "and training of the selector before evaluation.\n" + str(error)
+                ) from error
             return
         own_state = self.state_dict()
         # Explicit partial initialization loads learned parameters only. Anchor

@@ -41,7 +41,8 @@ def run_test_evaluation(
             """
         )
     logger.info("Building Agent Input Loader")
-    input_loader = SceneLoader(
+    loader_class = getattr(agent, "scene_loader_class", SceneLoader)
+    input_loader = loader_class(
         data_path=data_path,
         scene_filter=scene_filter,
         sensor_blobs_path=sensor_blobs_path,

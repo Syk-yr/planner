@@ -18,8 +18,10 @@ config:
   image_pretrained: true  # set false for offline tests or full-checkpoint evaluation
 
   # PDM-refined supervision (see run_pdm_refinement_caching.py)
-  pdm_refined_cache_path: null
-  refined_supervision: none  # none | multimodal (GT + diverse positives)
+  # Cache-only training reads packed labels from cache_path; raw-data caching
+  # needs REFINED_CACHE_PATH (or an explicit override) for refinement payloads.
+  pdm_refined_cache_path: ${oc.env:REFINED_CACHE_PATH,${oc.select:cache_path,null}}
+  refined_supervision: multimodal  # none | multimodal (GT + diverse positives)
 
 checkpoint_path: null
 pretrained_path: null  # explicit partial initialization; checkpoint_path requires a full Drift checkpoint
