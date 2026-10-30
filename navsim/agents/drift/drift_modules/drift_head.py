@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from navsim.agents.drift.drift_matched_loss import matched_trajectory_loss
+from navsim.agents.drift.drift_loss import drift_features_to_trajectory,matched_trajectory_loss
 from navsim.agents.drift.drift_selection import TrajectorySelectionHead, trajectory_selection_loss
 from navsim.agents.drift.drift_modules.drift_blocks import (
     RouteEncoder,
@@ -244,14 +244,7 @@ class DriftDecoderBase(nn.Module):
     # ------------------------------------------------------------------
     def _postprocess_prediction(self, pred_norm: torch.Tensor) -> torch.Tensor:
         """Normalized increments -> accumulated ego-frame ``(x, y, cos, sin)``."""
-        original_shape = pred_norm.shape
-        pred = pred_norm.reshape(-1, original_shape[-2], 4).float()
-
-        mean = self.state_mean.to(device=pred.device, dtype=pred.dtype)
-        std = self.state_std.to(device=pred.device, dtype=pred.dtype)
-        increments = pred * std + mean
-        out = torch.cat([torch.cumsum(increments[..., :2], dim=-2), increments[..., 2:]], dim=-1)
-        return out.reshape(*original_shape[:-2], original_shape[-2], 4)
+        return drift_features_to_trajectory(pred_norm, self.state_mean, self.state_std)
 
     @staticmethod
     def _rec_matrix(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -323,7 +316,7 @@ class DriftDecoderBase(nn.Module):
         }
         return positives, weights, stats
 
-    def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None):
+    def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None, *, gt_idx):
 
         positives, weights, info = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
         if weights is None:
@@ -333,12 +326,20 @@ class DriftDecoderBase(nn.Module):
             rec_weight=self.rec_weight,
             drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
             temperatures=self.temperatures,
+            gt_idx=gt_idx, state_mean=self.state_mean, state_std=self.state_std,
         )
         info.update(diagnostics)
         return rec, drift, info, gt_idx
 
     def _compute_train_loss(self, mode_all, pred_all, gt_norm, pred_segments=None,
-                            positive_norm=None, positive_mask=None):
+                            positive_norm=None, positive_mask=None, *, gt_idx=None):
+        if gt_idx is None:
+            # Direct loss callers use the same fixed 2 Hz anchor rule. The main
+            # training path passes the label computed from the original 2 Hz GT.
+            with torch.no_grad():
+                anchors_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(mode_all)))[..., :2]
+                gt_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(gt_norm)))[..., :2]
+                gt_idx = (anchors_xy - gt_xy[:, None]).norm(dim=-1).mean(-1).argmin(1)
         refined = mask = None
         if positive_norm is not None:
             if positive_mask is None or positive_mask.shape != positive_norm.shape[:2]:
@@ -348,7 +349,7 @@ class DriftDecoderBase(nn.Module):
             refined, mask = positive_norm[:, 1:], positive_mask[:, 1:]
         with torch.autocast(device_type=pred_all.device.type, enabled=False):
             pred_all, gt_norm = pred_all.float(), gt_norm.float()
-            rec, drift, info, gt_idx = self._compute_matched_loss(pred_all, gt_norm, refined, mask)
+            rec, drift, info, gt_idx = self._compute_matched_loss(pred_all, gt_norm, refined, mask, gt_idx=gt_idx)
             consistency = pred_all.new_zeros(())
             if pred_segments is not None:
                 consistency = self.consistency_weight * self._segment_consistency_matrix(pred_segments.float()).mean()
@@ -405,6 +406,11 @@ class DriftDecoderBase(nn.Module):
         mode_features: Optional[torch.Tensor] = None,
         target_poses: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
+        outputs = self._candidate_outputs(pred_all, mode_features)
+        if target_poses is None:
+            target_poses = self._subsample(xycs_to_xyh(self._postprocess_prediction(gt_norm)))
+        anchors_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(mode_all)))[..., :2]
+        cls_loss, label_idx = trajectory_selection_loss(outputs['mode_logits'], anchors_xy, target_poses)
         loss_dict = self._compute_train_loss(
             mode_all=mode_all,
             pred_all=pred_all,
@@ -412,21 +418,20 @@ class DriftDecoderBase(nn.Module):
             pred_segments=pred_segments,
             positive_norm=positive_norm,
             positive_mask=positive_mask,
+            gt_idx=label_idx,
         )
-        outputs = self._candidate_outputs(pred_all, mode_features)
-        if target_poses is None:
-            target_poses = self._subsample(xycs_to_xyh(self._postprocess_prediction(gt_norm)))
-        anchors_xy = self._subsample(xycs_to_xyh(self._postprocess_prediction(mode_all)))[..., :2]
-        cls_loss, label_idx = trajectory_selection_loss(outputs['mode_logits'], anchors_xy, target_poses)
         weighted_cls = self.selection_weight * cls_loss
         with torch.no_grad():
-            oracle_idx = (outputs['trajectory_candidates'][..., :2] - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1).argmin(1)
+            candidate_ade = (outputs['trajectory_candidates'][..., :2] - target_poses[:, None, :, :2]).norm(dim=-1).mean(-1)
+            oracle_idx = candidate_ade.argmin(1)
             loss_dict.update({
                 'selection_focal_loss': cls_loss.detach(),
                 'loss_selection_cls': weighted_cls.detach(),
                 'selection_anchor_oracle_agreement': (label_idx == oracle_idx).float().mean(),
                 'selection_label_oracle_agreement': (label_idx == oracle_idx).float().mean(),
                 'selection_label_accuracy': (outputs['mode_logits'].argmax(1) == label_idx).float().mean(),
+                'selection_label_ade': candidate_ade.gather(1, label_idx[:, None]).mean(),
+                'selection_label_oracle_ade_gap': (candidate_ade.gather(1, label_idx[:, None]).squeeze(1) - candidate_ade.min(1).values).mean(),
             })
         loss_dict['loss'] = loss_dict['loss'] + weighted_cls
         if not torch.isfinite(loss_dict['loss']):
