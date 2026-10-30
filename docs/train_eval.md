@@ -49,7 +49,7 @@ export OPENSCENE_DATA_ROOT="/root/autodl-tmp"
 
 python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
         agent=drift_agent \
-        experiment_name=training_drift_agent  \
+        experiment_name=drift_agent_train  \
         train_test_split=navtrain  \
         split=trainval   \
         trainer.params.max_epochs=100 \
@@ -61,7 +61,7 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py \
 ## 3. Evaluation
 You can use the following command to evaluate the trained model `export CKPT=/path/to/your/checkpoint.pth`, for example, you can download the our provided checkpoint from [huggingface](https://huggingface.co/hustvl/DiffusionDrive), and set `CKPT=/path/to/downloaded/huggingface_diffusiondrive_agent_ckpt/diffusiondrive_navsim_88p1_PDMS.pth`:
 ```bash
-export CKPT=/home/syk/workspace/planner-navsim/exp/training_drift_agent/20261025/lightning_logs/version_0/checkpoints/epoch99-step16700.ckpt
+export CKPT=/home/syk/workspace/planner-navsim/exp/drift_agent_train/2026.10.29.21.35-seg_select/lightning_logs/version_0/checkpoints/epoch99-step16700.ckpt
 python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py \
         train_test_split=navtest \
         agent=drift_agent \
