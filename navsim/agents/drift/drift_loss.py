@@ -208,133 +208,76 @@ def trajectory_to_drift_features(
     return (features - mean) / std
 
 def matched_trajectory_loss(
-    pred, positives, weights, rec_metric, *, rec_weight=1.0,
+    pred, positives, weights, *, gt_idx, rec_weight=1.0,
     drift_weight=0.05, temperatures=(0.02, 0.05, 0.2),
-    gt_idx=None, state_mean=None, state_std=None,
 ):
-    """Return rec, drift, diagnostics and GT winner indices [B].
+    """DD pose L1 with existing all-mode matching; drift only on full XY.
 
-    rec_metric is mean L1 over time and the four normalized increment features.
-    The decoder supplies the fixed-anchor Select label as gt_idx. The optional
-    nearest-prediction fallback only supports standalone loss callers. Other
-    modes target their closest valid support; assignments are detached.
-    A .1 weak-rec budget covers all modes. With the decoder's normalizer, drift
-    uses complete physical ego-frame XY/cos/sin, not increments or segments.
+    Poses are physical [B,M,8,3] (x,y,heading). The fixed-anchor class is
+    bound to human GT; other modes match valid supports by mean XY distance.
+    No interpolated labels, heading field, hybrid loss or extra loss weight.
     """
-    if pred.ndim != 4 or positives.ndim != 4 or pred.shape[0] != positives.shape[0] or pred.shape[2:] != positives.shape[2:]:
-        raise ValueError('pred/positives must be [B,M/P,T,D] with shared B,T,D')
-    if min(*pred.shape, positives.shape[1]) < 1:
-        raise ValueError('batch, modes, positives, time and features must be non-empty')
+    if (pred.ndim != 4 or pred.shape[-2:] != (8, 3) or positives.ndim != 4 or
+            positives.shape[0] != pred.shape[0] or positives.shape[2:] != (8, 3) or
+            min(*pred.shape, positives.shape[1]) < 1):
+        raise ValueError('Expected physical poses [B,M/P,8,3]')
+    batch, modes, steps, dims = pred.shape
     if weights.shape != positives.shape[:2]:
-        raise ValueError('positive weights must be [B,P]')
-    for name, value in [('rec_weight', rec_weight), ('drift_weight', drift_weight)]:
-        if not math.isfinite(float(value)) or float(value) < 0:
-            raise ValueError(f'{name} must be finite and non-negative')
+        raise ValueError('Positive weights must be [B,P]')
+    if (gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
+            gt_idx.device != pred.device or (gt_idx < 0).any() or (gt_idx >= modes).any()):
+        raise ValueError('gt_idx must contain one fixed-anchor label per scene')
+    for value in (rec_weight, drift_weight):
+        if not math.isfinite(float(value)) or value < 0:
+            raise ValueError('Loss weights must be finite and non-negative')
     pred = pred.float()
-    positives = positives.detach().to(pred)
-    weights = weights.detach().to(pred)
+    positives, weights = positives.detach().to(pred), weights.detach().to(pred)
     if not torch.isfinite(weights).all() or (weights < 0).any() or not (weights[:, 0] > 0).all():
-        raise ValueError('weights must be finite, non-negative, with positive GT mass')
+        raise ValueError('Positive weights must be finite, non-negative and include GT')
     valid = weights > 0
     if not torch.isfinite(pred).all() or not torch.isfinite(positives[valid]).all():
-        raise ValueError('predictions and valid positives must be finite')
+        raise ValueError('Non-finite predicted or valid target poses')
     positives = positives.masked_fill(~valid[..., None, None], 0.)
-    batch, modes, steps, dims = pred.shape
-    size = steps * dims
-    if (state_mean is None) != (state_std is None):
-        raise ValueError('Provide both state_mean and state_std for trajectory-space drift')
-    if state_std is not None:
-        if (dims != 4 or state_mean.shape != (4,) or state_std.shape != (4,) or
-                not torch.isfinite(state_mean).all() or not torch.isfinite(state_std).all() or
-                (state_std <= 0).any()):
-            raise ValueError('Trajectory normalizer must contain four finite values and positive std')
-    if gt_idx is not None and (gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
-                              gt_idx.device != pred.device or (gt_idx < 0).any() or (gt_idx >= modes).any()):
-        raise ValueError('gt_idx must contain one valid anchor label per scene')
     batch_idx = torch.arange(batch, device=pred.device)
-    eps = 0.1  # inherited relaxed-rec budget; no new tunable parameter
     with torch.no_grad():
-        costs = torch.stack([
-            rec_metric(pred.detach(), target[:, None].expand_as(pred))
-            for target in positives.unbind(1)
-        ], dim=-1).masked_fill(~valid[:, None], torch.inf)
-        oracle_idx = costs[:, :, 0].argmin(1)
-        gt_idx = oracle_idx if gt_idx is None else gt_idx.detach()
+        costs = (pred.detach()[:, :, None, :, :2] - positives[:, None, :, :, :2]).norm(dim=-1).mean(-1)
+        costs = costs.masked_fill(~valid[:, None], torch.inf)
         nearest = costs.argmin(-1)
-        nearest[batch_idx, gt_idx] = 0  # Select's labelled mode must regress to GT.
+        nearest[batch_idx, gt_idx] = 0
         targets = positives.gather(1, nearest[..., None, None].expand(-1, -1, steps, dims))
+        eps = 0.1  # Existing weak reconstruction budget.
         mass = pred.new_full((batch, modes), eps / modes)
         mass[batch_idx, gt_idx] += 1. - eps
-
-    errors = rec_metric(pred, targets)
-    loss_rec = (errors * mass).sum(1).mean() * rec_weight
+    errors = (pred - targets).abs().mean(dim=(-2, -1))
+    loss_rec = rec_weight * (errors * mass).sum(1).mean()
+    gen = pred[..., :2].flatten(2)
+    loss_drift = gen.sum() * 0.
+    info = {}
+    field_gradient = torch.zeros_like(pred)
+    if drift_weight:
+        target, scale, info = official_drift_target(
+            gen, positives[..., :2].flatten(2), weight_pos=weights, R_list=temperatures)
+        diff = (gen - target) / scale
+        loss_drift = drift_weight * diff.square().mean()
+        # Per-scene gradients (omit common 1/B) for comparison with pose L1.
+        field_gradient[..., :2] = (2 * drift_weight * diff.detach() /
+                                    (modes * steps * 2 * scale)).reshape(batch, modes, steps, 2)
+        info.update(raw=diff.detach().square().mean(), scale_inputs=scale)
+    else:
+        info.update(raw=pred.new_zeros(()), scale_inputs=pred.new_zeros(()))
     with torch.no_grad():
-        rec_grad = ((pred.detach() - targets).sign() * mass[..., None, None]
-                    * (rec_weight / size)).flatten(2)
-        rec_norm = rec_grad.flatten(1).norm(dim=1)
-        gt_rec = errors[batch_idx, gt_idx]
-        info = {
-            'matched_positive_idx': nearest,
-            'matched_gt_rec': gt_rec.mean(),
-            'matched_gt_oracle_gap': (gt_rec - costs[:, :, 0].min(1).values).mean(),
-            'matched_gt_nonoracle_fraction': (gt_idx != oracle_idx).float().mean(),
-            'rec_gt_contribution': (1. - eps) * rec_weight * gt_rec.mean(),
-            'rec_support_contribution': eps * rec_weight * errors.mean(),
-            'all_mode_support_rec': errors.mean(),
-            'worst_mode_support_rec': errors.max(1).values.mean(),
-            'rec_refine_mode_fraction': (nearest > 0).float().mean(),
-            'rec_supervised_mode_fraction': (mass > 0).float().mean() * (rec_weight > 0),
-            'matched_rec_output_grad_norm': rec_norm.mean(),
-        }
-    zeros = ('raw', 'projected_raw', 'effective_weight', 'output_grad_norm',
-             'output_grad_rec_ratio', 'rec_grad_cosine_before', 'rec_grad_cosine',
-             'gt_rec_grad_cosine_before', 'gt_rec_grad_cosine',
-             'projection_fraction', 'retained_grad_norm_ratio', 'scale_inputs')
-    info.update({key: pred.new_zeros(()) for key in zeros})
-    loss_drift = pred.flatten()[0] * 0.
-    if drift_weight == 0:
-        return loss_rec, loss_drift, info, gt_idx
-
-    field_pred, field_pos = pred, positives
-    if state_std is not None:
-        field_pred = drift_features_to_trajectory(pred, state_mean, state_std)
-        field_pos = drift_features_to_trajectory(positives, state_mean, state_std)
-    gen = field_pred.flatten(2)
-    target, scale, drift_info = official_drift_target(
-        gen=gen, fixed_pos=field_pos.flatten(2), weight_pos=weights,
-        R_list=temperatures,
-    )
-    diff = (gen - target) / scale
-    loss_drift = diff.square().mean() * drift_weight
-
-    with torch.no_grad():
-        def cosine(a, b):
-            denominator = a.norm(dim=-1) * b.norm(dim=-1)
-            return (a * b).sum(-1) / torch.where(denominator > 0, denominator, torch.ones_like(denominator))
-
-        factor = 2 * drift_weight / (modes * size * scale)
-        gradient = (diff.detach() * factor).reshape_as(pred)
-        if state_std is not None:
-            # Adjoint of the full cumulative integral, in decoder increment
-            # coordinates, so drift/rec gradient diagnostics remain comparable.
-            xy_grad = gradient[..., :2].flip(-2).cumsum(-2).flip(-2)
-            gradient = torch.cat([xy_grad, gradient[..., 2:]], -1) * state_std.to(pred)
-        gradient = gradient.flatten(2)
-        grad_norm = gradient.flatten(1).norm(dim=1)
-        ratio = grad_norm / torch.where(rec_norm > 0, rec_norm, torch.ones_like(rec_norm))
-        info.update(drift_info)
-        info.update({
-            'raw': diff.detach().square().mean(),
-            'projected_raw': diff.detach().square().mean(),  # Legacy log name; no projection.
-            'effective_weight': pred.new_tensor(drift_weight),
-            'output_grad_norm': grad_norm.mean(),
-            'output_grad_rec_ratio': (ratio * (rec_norm > 0)).sum() / (rec_norm > 0).sum().clamp_min(1),
-            'rec_grad_cosine_before': cosine(gradient.flatten(1), rec_grad.flatten(1)).mean(),
-            'rec_grad_cosine': cosine(gradient.flatten(1), rec_grad.flatten(1)).mean(),
-            'gt_rec_grad_cosine_before': cosine(gradient[batch_idx, gt_idx], rec_grad[batch_idx, gt_idx]).mean(),
-            'gt_rec_grad_cosine': cosine(gradient[batch_idx, gt_idx], rec_grad[batch_idx, gt_idx]).mean(),
-            'projection_fraction': pred.new_zeros(()),
-            'retained_grad_norm_ratio': pred.new_ones(()),
-            'scale_inputs': scale,
-        })
+        rec_gradient = (pred - targets).sign() * mass[..., None, None] * rec_weight / (steps * dims)
+        rec_flat, field_flat = rec_gradient.flatten(1), field_gradient.flatten(1)
+        rec_norm, field_norm = rec_flat.norm(dim=-1), field_flat.norm(dim=-1)
+        ratio = field_norm / rec_norm.clamp_min(1e-12)
+        cosine = F.cosine_similarity(rec_flat, field_flat, dim=-1)
+        info.update(
+            matched_positive_idx=nearest, matched_gt_rec=errors[batch_idx, gt_idx].mean(),
+            all_mode_support_rec=errors.mean(), worst_mode_support_rec=errors.max(1).values.mean(),
+            rec_refine_mode_fraction=(nearest > 0).float().mean(),
+            rec_supervised_mode_fraction=pred.new_tensor(float(rec_weight > 0)),
+            matched_rec_output_grad_norm=rec_norm.mean(), output_grad_norm=field_norm.mean(),
+            output_grad_rec_ratio=ratio.mean(), rec_grad_cosine=cosine.mean(),
+            effective_weight=pred.new_tensor(drift_weight),
+        )
     return loss_rec, loss_drift, info, gt_idx

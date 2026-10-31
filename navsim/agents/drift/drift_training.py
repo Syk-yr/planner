@@ -37,7 +37,7 @@ class DriftTrainingCallback(pl.Callback):
             # selected anchor and normalization identity exact in checkpoints.
             head = getattr(pl_module.agent._model, '_head', None)
             if head is not None:
-                for name in ('mode_bank', 'mode_bank_std', 'state_mean', 'state_std'):
+                for name in ('mode_bank', 'mode_bank_std', 'state_mean', 'state_std', 'representation_version'):
                     getattr(self.ema.module._head, name).copy_(getattr(head, name))
         self._last_step = trainer.global_step
 

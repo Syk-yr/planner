@@ -2,8 +2,9 @@
 
 Keep NAVSIM metric caches for scoring, pass new metric/refinement results in
 memory, and write the standard training tensors without a refine intermediate.
-No model or pretrained weights are loaded. Existing three-stage caches remain
-readable; use run_training.py with use_cache_without_dataset=true afterwards.
+No model or pretrained weights are loaded. Native DD feature/target caches
+can be reused; old Drift-only targets must gain perception labels. Afterwards,
+use run_training.py with use_cache_without_dataset=true.
 """
 
 from __future__ import annotations
@@ -31,10 +32,12 @@ from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 from navsim.agents.drift.drift_features import DriftFeatureBuilder
 from navsim.agents.drift.drift_targets import DriftTargetBuilder
 from navsim.agents.common.pdm_refined_target import (
-    CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, QUALITY_PROTOCOL, PDMRefinedTargetBuilder,
+    CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, QUALITY_PROTOCOL,
 )
 from navsim.agents.drift.drift_dataclasses import SensorConfig
-from navsim.agents.drift.drift_dataloader import MetricCacheLoader, SceneLoader
+from navsim.agents.drift.drift_targets import DriftRefinedTargetBuilder as PDMRefinedTargetBuilder
+from navsim.agents.drift.drift_dataloader import MetricCacheLoader
+from navsim.common.dataloader import SceneLoader
 from navsim.planning.metric_caching.metric_cache_processor import MetricCacheProcessor
 from navsim.planning.scenario_builder.navsim_scenario import DUMMY_SCENARIO_TYPE, NavSimScenario
 from navsim.planning.script.builders.worker_pool_builder import build_worker
@@ -92,12 +95,15 @@ def existing_refinement(path: Path, refiner_config: dict, metric_source: list):
 
 
 def builder_input_config(config) -> dict:
-    """Only values consumed by sensor/route/trajectory builders invalidate data."""
+    """Only sensor, perception-target and trajectory settings invalidate data."""
     names = ('lidar_min_x', 'lidar_max_x', 'lidar_min_y', 'lidar_max_y',
              'pixels_per_meter', 'hist_max_per_pixel', 'max_height_lidar',
-             'lidar_split_height', 'use_ground_plane', 'route_num', 'lane_len',
+             'lidar_split_height', 'use_ground_plane', 'num_bounding_boxes',
+             'bev_pixel_size', 'lidar_resolution_height', 'lidar_resolution_width', 'num_bev_classes',
              'future_len', 'drift_dt', 'max_refined_trajectories')
     result = {key: getattr(config, key) for key in names}
+    result['bev_semantic_classes'] = {str(label): [kind, [getattr(v, 'name', v) for v in classes]]
+                                     for label, (kind, classes) in config.bev_semantic_classes.items()}
     result['trajectory_sampling'] = {'num_poses': config.trajectory_sampling.num_poses,
                                     'interval_length': config.trajectory_sampling.interval_length}
     return result
@@ -144,7 +150,7 @@ def cache_logs(args: list[dict]) -> list[dict]:
     training_root = Path(cfg.cache_path).resolve()
     builder_config = builder_input_config(config)
     base_signature = {
-        "version": 2, "builder_config": builder_config,
+        "version": 3, "builder_config": builder_config,
         "sensors": str(Path(cfg.sensor_blobs_path).resolve()),
         "maps": os.environ["NUPLAN_MAPS_ROOT"],
         "map_version": os.environ.get("NUPLAN_MAP_VERSION", "nuplan-maps-v1.0"),
@@ -162,7 +168,6 @@ def cache_logs(args: list[dict]) -> list[dict]:
         loader = SceneLoader(
             Path(cfg.navsim_log_path), Path(cfg.sensor_blobs_path), scene_filter,
             SensorConfig.build_front_sensors(include=[3]),
-            show_progress=False,
         )
         log_source = source_identity(Path(cfg.navsim_log_path) / (task['log_file'] + '.pkl'))
         signature = fingerprint(dict(base_signature, log=log_source))
@@ -276,7 +281,7 @@ def main(cfg: DictConfig) -> None:
     if scene_filter.max_scenes is not None:
         # Preserve the global cap for smoke tests; full runs load each log once.
         loader = SceneLoader(Path(cfg.navsim_log_path), None, scene_filter,
-                             SensorConfig.build_no_sensors(), show_progress=False)
+                             SensorConfig.build_no_sensors())
         tasks = [{"cfg": cfg, "log_file": name, "tokens": tokens}
                  for name, tokens in loader.get_tokens_list_per_log().items()]
         del loader

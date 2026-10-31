@@ -27,24 +27,21 @@ from navsim.agents.drift.drift_modules.drift_blocks import (
 class DriftTransformer(nn.Module):
     """One-step conditional trajectory generator (one token per mode/time).
 
-    ``[B, M, T, 4]`` prior + scene tokens + route condition -> residual
-    ``[B, M, T, 4]``.  The computation is identical to the Drift original.
+    Native XY prior + scene tokens + ego status -> XY residual and heading logits.
     """
 
     def __init__(
         self,
-        route_encoder: nn.Module,
         depth: int,
         output_dim: int,
         hidden_dim: int = 192,
         heads: int = 6,
         dropout: float = 0.1,
         mlp_ratio: float = 4.0,
-        future_length: int = 40,
-        latent_dim: int = 4,
+        future_length: int = 8,
+        latent_dim: int = 2,
     ):
         super().__init__()
-        self.route_encoder = route_encoder
         self.agent_embedding = nn.Embedding(future_length, hidden_dim)
         self.preproj = Mlp(
             in_features=latent_dim, hidden_features=512, out_features=hidden_dim, act_layer=nn.GELU, drop=0.0
@@ -58,8 +55,8 @@ class DriftTransformer(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
 
-    def _build_cond_y(self, route_encoding: torch.Tensor) -> torch.Tensor:
-        return self.cond_proj(route_encoding)
+    def _build_cond_y(self, status_encoding: torch.Tensor) -> torch.Tensor:
+        return self.cond_proj(status_encoding)
 
     def _forward_block_modes(
         self,
@@ -106,13 +103,15 @@ class DriftTransformer(nn.Module):
         self,
         z: torch.Tensor,
         cross_c: torch.Tensor,
-        route_encoding: torch.Tensor,
+        status_encoding: torch.Tensor,
+        mode_context: torch.Tensor,
         return_features: bool = False,
     ) -> torch.Tensor:
-        """``z``: [B, G, T, 4], ``cross_c``: [B, N, H] -> [B*G, T, 4]."""
+        """XY prior [B,G,T,2] and scene tokens [B,N,H] -> [B*G,T,3]."""
         B, G, T, _ = z.shape
         x = self.preproj(z) + self.agent_embedding.weight[None, None, :T, :].to(dtype=z.dtype)
-        y = self._build_cond_y(route_encoding)
+        x = x + mode_context[:, :, None]
+        y = self._build_cond_y(status_encoding)
 
         for block in self.blocks:
             x = self._forward_block_modes(block=block, x=x, cond=cross_c, y=y)
@@ -128,28 +127,28 @@ class DriftTransformerSeg2(nn.Module):
 
     def __init__(
         self,
-        route_encoder: nn.Module,
         depth: int,
         action_len: int,
         action_overlap: int,
         num_segments: int,
-        state_dim: int = 4,
+        state_dim: int = 2,
+        output_state_dim: int = 3,
         hidden_dim: int = 192,
         heads: int = 6,
         dropout: float = 0.1,
         mlp_ratio: float = 4.0,
     ):
         super().__init__()
-        self.route_encoder = route_encoder
         self.action_len = action_len
         self.action_overlap = action_overlap
         self.num_segments = num_segments
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim
-        self.output_dim = action_len * state_dim
+        self.output_state_dim = output_state_dim
+        self.output_dim = action_len * output_state_dim
 
         self.preproj = Mlp(
-            in_features=self.output_dim,
+            in_features=action_len * state_dim,
             hidden_features=max(512, hidden_dim * 2),
             out_features=hidden_dim,
             act_layer=nn.GELU,
@@ -222,7 +221,8 @@ class DriftTransformerSegMode(DriftTransformerSeg2):
         self,
         z_seg: torch.Tensor,
         cross_c: torch.Tensor,
-        route_encoding: torch.Tensor,
+        status_encoding: torch.Tensor,
+        mode_context: torch.Tensor,
         return_features: bool = False,
     ) -> torch.Tensor:
         B, M, P, L, D = z_seg.shape
@@ -230,12 +230,13 @@ class DriftTransformerSegMode(DriftTransformerSeg2):
             raise ValueError(f"Expected segment [{L},{D}]=[{self.action_len},{self.state_dim}], got [{L},{D}]")
 
         x = self.preproj(z_seg.reshape(B, M, P, L * D)) + self._get_segment_pe(P)[:, None, :, :].to(z_seg.dtype)
-        y = self.cond_proj(route_encoding)
+        x = x + mode_context[:, :, None]
+        y = self.cond_proj(status_encoding)
 
         for block in self.blocks:
             x = self._forward_block_modes(block=block, x=x, cond=cross_c, y=y)
 
         x_flat = x.reshape(B * M, P, -1)
         y_flat = y[:, None].expand(B, M, -1).reshape(B * M, -1)
-        output = self.final_layer(x_flat, y_flat).reshape(B, M, P, self.action_len, self.state_dim)
+        output = self.final_layer(x_flat, y_flat).reshape(B, M, P, self.action_len, self.output_state_dim)
         return (output, x.mean(dim=2)) if return_features else output

@@ -1,54 +1,71 @@
-"""DiffusionDrive scene encoder, Drift generator and learned mode selection."""
+"""DD sensor/perception pipeline with a native eight-pose Drift head."""
 import torch
 from torch import nn
+from torch.nn import functional as F
 from navsim.agents.drift.drift_scene import DriftSceneEncoder
-from navsim.agents.drift.drift_loss import trajectory_to_drift_features, ego_planning_hybrid_loss
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
+from navsim.agents.diffusiondrive.transfuser_model_v2 import AgentHead
+from navsim.agents.diffusiondrive.modules.blocks import linear_relu_ln
+from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 
 
 class DriftModel(DriftSceneEncoder):
     def __init__(self, config):
         super().__init__(config)
+        self._bev_semantic_head = nn.Sequential(
+            nn.Conv2d(
+                config.bev_features_channels,
+                config.bev_features_channels,
+                kernel_size=(3, 3),
+                stride=1,
+                padding=(1, 1),
+                bias=True,
+            ),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(
+                config.bev_features_channels,
+                config.num_bev_classes,
+                kernel_size=(1, 1),
+                stride=1,
+                padding=0,
+                bias=True,
+            ),
+            nn.Upsample(
+                size=(config.lidar_resolution_height // 2, config.lidar_resolution_width),
+                mode="bilinear",
+                align_corners=False,
+            ),
+        )
+
         self._build_query_decoder()
+        self._agent_head = AgentHead(config.num_bounding_boxes, config.tf_d_ffn, config.tf_d_model)
+        self.bev_proj = nn.Sequential(*linear_relu_ln(config.tf_d_model, 1, 1,
+            config.tf_d_model + config.bev_features_channels))
         self._scene_projection = nn.Linear(config.tf_d_model, config.hidden_dim)
+        self._status_projection = nn.Linear(config.tf_d_model, config.hidden_dim)
         self._head = (SegModeDecoder23 if config.is_seg_decoder else ModeDecoder23)(config)
 
     def forward(self, features, targets=None):
-        _, _, keyval, _ = self._encode_sensor_features(features)
-        scene = self._scene_projection(self._encode_queries(keyval))
-        gt = positives = valid = None
+        if self.training and (targets is None or any(
+                key not in targets for key in ('trajectory', 'agent_states', 'agent_labels', 'bev_semantic_map'))):
+            raise ValueError('Native Drift requires transfuser_target perception labels; rebuild target caches')
+        upscale, shape, keyval, status = self._encode_sensor_features(features)
+        coarse = keyval[:, :-1].transpose(1, 2).reshape(len(keyval), -1, *shape)
+        coarse = F.interpolate(coarse, size=upscale.shape[-2:], mode='bilinear', align_corners=False)
+        bev = torch.cat((coarse, upscale), dim=1)
+        bev = self.bev_proj(bev.flatten(-2).transpose(1, 2)).transpose(1, 2).reshape(len(keyval), -1, *upscale.shape[-2:])
+        queries = self._encode_queries(keyval)
+        output = {'bev_semantic_map': self._bev_semantic_head(upscale)}
+        output.update(self._agent_head(queries[:, 1:]))
+        output.update(self._head(self._scene_projection(queries), self._status_projection(status), bev,
+                                 targets=targets if self.training else None))
         if self.training:
-            if targets is None:
-                raise ValueError('Training requires GT targets')
-            head = self._head
-            gt = trajectory_to_drift_features(targets['trajectory_drift'], head.state_mean, head.state_std)
-            hybrid_targets = targets['trajectory_drift'][:, None]
-            if self._config.use_refine and self._config.refined_supervision == 'multimodal':
-                refined = targets['refined_trajectories_drift']
-                mask = targets['refined_trajectories_valid'].bool()
-                if refined.shape != (gt.shape[0], mask.shape[1], gt.shape[1], 3):
-                    raise ValueError('Refined trajectories and masks have incompatible shapes')
-                if not torch.isfinite(refined[mask]).all():
-                    raise ValueError('Non-finite valid refined supervision; regenerate the cache')
-                refined = refined.masked_fill(~mask[..., None, None], 0.)
-                hybrid_targets = torch.cat([hybrid_targets, refined], dim=1)
-                norm = trajectory_to_drift_features(refined, head.state_mean, head.state_std)
-                positives = torch.cat([gt[:, None], norm], dim=1)
-                valid = torch.cat([torch.ones((gt.shape[0], 1), device=gt.device, dtype=torch.bool), mask], dim=1)
-        out = self._head(scene, features['route_lanes'], gt, positives, valid,
-                         target_poses=targets['trajectory'] if self.training else None)
-        if self.training:
-            pred_all = out.pop('prediction_for_hybrid')
-            matched_idx = out.pop('matched_positive_idx')
-            matched_poses = hybrid_targets.gather(
-                1, matched_idx[..., None, None].expand(-1, -1, pred_all.shape[-2], 3))
-            hybrid = ego_planning_hybrid_loss(
-                pred_all, matched_poses, self._head.state_mean, self._head.state_std,
-                gt_idx=out['matched_gt_idx'], gt_weight=self._config.planning_hybrid_gt_weight)
-            out['ego_planning_loss'] = out['loss'].detach()
-            out['ego_planning_hybrid_loss'] = hybrid.detach()
-            out['loss_hybrid'] = self._config.planning_hybrid_loss * hybrid.detach()
-            out['loss'] = out['loss'] + self._config.planning_hybrid_loss * hybrid
-            if not torch.isfinite(out['loss']):
-                raise ValueError('Non-finite Drift loss')
-        return out
+            # Use DD's exact detection/Hungarian and semantic losses. Its
+            # trajectory term is already computed by Drift and must not repeat.
+            perception = transfuser_loss(targets, {**output, 'trajectory_loss': output['loss'].new_zeros(())}, self._config)
+            output['loss'] = output['loss'] + perception['loss']
+            for key in ('agent_class_loss', 'agent_box_loss', 'bev_semantic_loss'):
+                output[key] = perception[key].detach()
+            if not torch.isfinite(output['loss']):
+                raise ValueError('Non-finite native Drift loss')
+        return output

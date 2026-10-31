@@ -11,7 +11,6 @@ import copy
 from typing import Any, Dict, List, Optional, Union
 
 import torch
-import torch.nn.functional as F
 import pytorch_lightning as pl
 from omegaconf import DictConfig, OmegaConf, open_dict
 from torch.optim import Optimizer
@@ -23,11 +22,13 @@ from navsim.agents.drift.drift_features import DriftFeatureBuilder
 from navsim.agents.drift.drift_model import DriftModel
 from navsim.agents.drift.drift_training import DriftTrainingCallback
 from navsim.agents.drift.drift_targets import DriftTargetBuilder
-from navsim.agents.common.pdm_refined_target import PDMRefinedTargetBuilder
+from navsim.agents.drift.drift_targets import DriftRefinedTargetBuilder
+from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 from navsim.agents.drift.drift_scheduler import WarmupCosLR
 from navsim.common.dataclasses import Trajectory
-from navsim.agents.drift.drift_dataclasses import AgentInput, SensorConfig
-from navsim.agents.drift.drift_dataloader import SceneLoader as DriftSceneLoader
+from navsim.common.dataclasses import AgentInput
+from navsim.agents.drift.drift_dataclasses import SensorConfig
+from navsim.common.dataloader import SceneLoader
 from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
 import torch.optim as optim
 
@@ -47,7 +48,7 @@ class DriftAgent(AbstractAgent):
 
     requires_metric_cache = False  # Learned mode selection uses only model inputs.
 
-    scene_loader_class = DriftSceneLoader
+    scene_loader_class = SceneLoader
 
     def __init__(
         self,
@@ -101,7 +102,7 @@ class DriftAgent(AbstractAgent):
         if self._config.use_refine and self._config.refined_supervision == "multimodal":
             if not getattr(self._config, "pdm_refined_cache_path", None):
                 raise ValueError("pdm_refined_cache_path is required when refined_supervision is enabled")
-            builders.append(PDMRefinedTargetBuilder(config=self._config))
+            builders.append(DriftRefinedTargetBuilder(config=self._config))
         return builders
 
     def forward(
@@ -131,13 +132,12 @@ class DriftAgent(AbstractAgent):
 
         # Same validation trajectory term as DiffusionDrive: L1 of the logit-
         # selected trajectory, with the outer trajectory_weight. ADEs are diagnostics.
-        trajectory_loss = self._config.trajectory_weight * F.l1_loss(
-            predictions["trajectory"], targets["trajectory"])
+        losses = transfuser_loss(targets, predictions, self._config)
         error = predictions["trajectory_candidates"] - targets["trajectory"][:, None]
         heading = torch.atan2(error[..., 2].sin(), error[..., 2].cos()).abs().mean()
         all_ade = error[..., :2].norm(dim=-1).mean(dim=-1)
         selected_ade = (predictions["trajectory"][..., :2] - targets["trajectory"][..., :2]).norm(dim=-1).mean()
-        return {"loss": trajectory_loss, "trajectory_loss": trajectory_loss,
+        return {**losses,
                 "selected_ade": selected_ade, "all_mode_heading_error": heading,
                 "oracle_ade": all_ade.min(dim=1).values.mean(), "all_mode_ade": all_ade.mean(),
                 "worst_mode_ade": all_ade.max(dim=1).values.mean()}
@@ -248,16 +248,16 @@ class DriftAgent(AbstractAgent):
                 self.load_state_dict(state_dict, strict=True)
             except RuntimeError as error:
                 raise RuntimeError(
-                    "Drift checkpoint does not match this model. Older checkpoints without "
-                    "the learned selector require pretrained_path for partial initialization "
-                    "and training of the selector before evaluation.\n" + str(error)
+                    "Native eight-pose Drift requires a newly trained checkpoint. Old 40-step "
+                    "checkpoints are not valid for evaluation/resume; pretrained_path is "
+                    "explicit partial initialization only.\n" + str(error)
                 ) from error
             return
         own_state = self.state_dict()
         # Explicit partial initialization loads learned parameters only. Anchor
         # and normalizer buffers always come from this run's selected asset.
         state_dict = {k: v for k, v in state_dict.items()
-                      if k.rsplit('.', 1)[-1] not in ('mode_bank', 'mode_bank_std', 'state_mean', 'state_std')}
+                      if k.rsplit('.', 1)[-1] not in ('mode_bank', 'mode_bank_std', 'state_mean', 'state_std', 'representation_version')}
         compatible = {key: value for key, value in state_dict.items() if key in own_state and own_state[key].shape == value.shape}
         if not compatible:
             raise ValueError(f"No compatible Drift parameters in {checkpoint_path}")
