@@ -20,6 +20,18 @@ except ImportError:  # pragma: no cover - older timm
     from timm.models.layers import Mlp
 
 
+def linear_relu_ln(embed_dims, in_loops, out_loops, input_dims=None):
+    if input_dims is None:
+        input_dims = embed_dims
+    layers = []
+    for _ in range(out_loops):
+        for _ in range(in_loops):
+            layers.append(nn.Linear(input_dims, embed_dims))
+            layers.append(nn.ReLU(inplace=True))
+            input_dims = embed_dims
+        layers.append(nn.LayerNorm(embed_dims))
+    return layers
+
 def modulate(x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """adaLN modulation used by every DiT block (same as the Drift original)."""
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)

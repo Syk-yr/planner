@@ -4,8 +4,8 @@ from torch import nn
 from torch.nn import functional as F
 from navsim.agents.drift.drift_scene import DriftSceneEncoder
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
-from navsim.agents.diffusiondrive.transfuser_model_v2 import AgentHead
-from navsim.agents.diffusiondrive.modules.blocks import linear_relu_ln
+from navsim.agents.drift.drift_modules.drift_head import AgentHead
+from navsim.agents.drift.drift_modules.drift_blocks import linear_relu_ln
 from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 
 

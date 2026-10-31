@@ -16,7 +16,7 @@ config:
   is_seg_decoder: true
   train_epochs: ${oc.select:trainer.params.max_epochs,10}
   image_pretrained: true  # set false for offline tests or full-checkpoint evaluation
-  use_perception_supervision: true  # false: no perception heads or losses
+  use_perception_supervision: false  # false: no perception heads or losses
 
   # Same fixed-anchor labels and focal formula as DiffusionDrive Select.
   # Keep Drift's calibrated coefficient (12 * 0.5); DD's default is larger.

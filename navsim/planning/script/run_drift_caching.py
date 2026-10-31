@@ -29,13 +29,12 @@ from nuplan.planning.training.experiments.cache_metadata_entry import CacheMetad
 from nuplan.planning.utils.multithreading.worker_pool import Task
 from nuplan.planning.utils.multithreading.worker_sequential import Sequential
 
-from navsim.agents.drift.drift_features import DriftFeatureBuilder
-from navsim.agents.drift.drift_targets import DriftTargetBuilder
+from navsim.agents.drift.drift_features import DriftFeatureBuilder,DriftTargetBuilder
 from navsim.agents.common.pdm_refined_target import (
     CACHE_FILE_NAME, CACHE_SCHEMA_VERSION, QUALITY_PROTOCOL,
 )
 from navsim.agents.drift.drift_dataclasses import SensorConfig
-from navsim.agents.drift.drift_targets import DriftRefinedTargetBuilder as PDMRefinedTargetBuilder
+from navsim.agents.drift.drift_features import DriftRefinedTargetBuilder as PDMRefinedTargetBuilder
 from navsim.agents.drift.drift_dataloader import MetricCacheLoader
 from navsim.common.dataloader import SceneLoader
 from navsim.planning.metric_caching.metric_cache_processor import MetricCacheProcessor

@@ -18,11 +18,9 @@ from torch.optim.lr_scheduler import LRScheduler
 
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.agents.drift.drift_config import DriftConfig
-from navsim.agents.drift.drift_features import DriftFeatureBuilder
+from navsim.agents.drift.drift_features import DriftFeatureBuilder,DriftTargetBuilder,DriftRefinedTargetBuilder
 from navsim.agents.drift.drift_model import DriftModel
 from navsim.agents.drift.drift_training import DriftTrainingCallback
-from navsim.agents.drift.drift_targets import DriftTargetBuilder
-from navsim.agents.drift.drift_targets import DriftRefinedTargetBuilder
 from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
 from navsim.agents.drift.drift_scheduler import WarmupCosLR
 from navsim.common.dataclasses import Trajectory
