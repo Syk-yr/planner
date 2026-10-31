@@ -51,17 +51,19 @@ pdm_refined_target_v3_8x0.5_k8.gz    # multimodal 时需要
 
 以下为 Linux 运行环境示例，需要已有 NAVSIM/nuPlan 依赖、地图和原始数据。先设置 `NAVSIM_DEVKIT_ROOT`、`NAVSIM_EXP_ROOT`、`OPENSCENE_DATA_ROOT`、`NUPLAN_MAPS_ROOT`；图像权重需要可下载，或通过现有 `bkb_path` 指定实际文件。
 
-使用原始 DD 数据缓存入口先生成共享特征/感知标签：
+使用与 DD 相同的数据缓存入口生成共享特征、感知标签和多模态 refine：
 
 ```bash
 python navsim/planning/script/run_dataset_caching.py \
   agent=drift_agent train_test_split=navtrain \
   experiment_name=caching_drift_native8 \
   cache_path="$NAVSIM_EXP_ROOT/training_native8" \
-  agent.config.refined_supervision=none
+  force_cache_computation=false \
+  agent.config.refined_supervision=multimodal \
+  agent.config.image_pretrained=false
 ```
 
-若使用 multimodal refine，沿用项目既有 PDM refinement 缓存流程，令 `REFINED_CACHE_PATH` 指向含原始 `pdm_refined_target.gz` 的目录，再以 `agent.config.refined_supervision=multimodal` 运行上述缓存入口。既有 `run_drift_caching.py` 统一流程也已适配新 builder；refiner/metric-cache 参数与旧入口一致。
+入口会复用或生成 metric cache，再生成并筛选 refine，将训练需要的全部标签写入 `cache_path`，不需要先生成独立的 `pdm_refined_target.gz`。默认 metric 路径为 `$NAVSIM_EXP_ROOT/metric_cache_navtrain`；如需指定已有 metric 目录，追加 `+metric_cache_path=/实际路径`。如有兼容的旧原始 refine 缓存，可设置 `REFINED_CACHE_PATH` 复用；不设置时缺失部分会自动生成。`image_pretrained=false` 仅影响缓存命令，训练仍可加载预训练 backbone。
 
 ```bash
 python navsim/planning/script/run_training.py \

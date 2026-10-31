@@ -45,8 +45,8 @@ from navsim.planning.training.dataset import dump_feature_target_to_pickle
 
 logger = logging.getLogger(__name__)
 MANIFEST = "drift_cache_manifest.json"
-CONFIG_PATH = "config/training"
-CONFIG_NAME = "default_training"
+CONFIG_PATH = "config/pdm_refinement"
+CONFIG_NAME = "default_drift_caching"
 
 def fingerprint(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
@@ -176,6 +176,7 @@ def cache_logs(args: list[dict]) -> list[dict]:
             log_name = loader.scene_frames_dicts[token][0]["log_name"]
             token_path = training_root / log_name / token
             paths = [token_path / (builder.get_unique_name() + ".gz") for builder in builders]
+            diagnostics_path = token_path / 'drift_refine_diagnostics.json'
             manifest_path = token_path / MANIFEST
             metric_path = metric_root / log_name / DUMMY_SCENARIO_TYPE / token / "metric_cache.pkl"
             try:
@@ -191,7 +192,7 @@ def cache_logs(args: list[dict]) -> list[dict]:
                     write_atomic(manifest_path, expected, json_file=True)
                 if (not cfg.force_cache_computation and not cfg.force_feature_computation
                         and metric_source is not None and previous == expected
-                        and all(path.is_file() for path in paths)):
+                        and all(path.is_file() for path in paths) and diagnostics_path.is_file()):
                     metadata.append(CacheMetadataEntry(metric_path))
                     stats["skipped"] += 1
                     continue
@@ -228,6 +229,7 @@ def cache_logs(args: list[dict]) -> list[dict]:
                     write_atomic(paths[1], gt_builder.compute_targets(scene))
                 refined_targets = refined_builder.targets_from_payload(payload)
                 write_atomic(paths[2], refined_targets)
+                write_atomic(diagnostics_path, payload.get('diagnostics') or {'available': False}, json_file=True)
                 expected["metric_source"] = fingerprint(metric_source)
                 write_atomic(manifest_path, expected, json_file=True)
                 stats["written"] += 1
@@ -271,7 +273,7 @@ def run_cache_tasks(worker, tasks: list[dict]) -> list[dict]:
     return results
 
 
-@hydra.main(config_path=CONFIG_PATH, config_name="default_drift_caching", version_base=None)
+@hydra.main(config_path=CONFIG_PATH, config_name=CONFIG_NAME, version_base=None)
 def main(cfg: DictConfig) -> None:
     build_logger(cfg)
     if cfg.agent.config.refined_supervision != "multimodal":

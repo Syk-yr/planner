@@ -65,6 +65,7 @@ class PDMRefineResult:
     refined_trajectory_dense: npt.NDArray[np.float32]
     refined_trajectories_dense: npt.NDArray[np.float32]
     dense_interval_length: float
+    diagnostics: Optional[dict] = None
 
     def to_dict(self) -> dict:
         return {
@@ -82,6 +83,7 @@ class PDMRefineResult:
             "gt_deviation": float(self.gt_deviation),
             "selected_source": str(self.selected_source),
             "num_candidates": int(self.num_candidates),
+            "diagnostics": self.diagnostics,
             "refined_trajectories": self.refined_trajectories.astype(np.float32),
             "refined_scores": self.refined_scores.astype(np.float32),
             "refined_deviations": self.refined_deviations.astype(np.float32),
@@ -117,6 +119,7 @@ class PDMTrajectoryRefiner:
         require_ttc: bool = True,
         require_driving_direction: bool = True,
         max_tracking_error: float = 0.5,
+        pool_require_gt_score: bool = False,
     ):
         if proposal_sampling.interval_length != trajectory_sampling.interval_length:
             raise ValueError("proposal_sampling and trajectory_sampling must share the interval length")
@@ -156,6 +159,9 @@ class PDMTrajectoryRefiner:
         self._gt_lateral_offsets = list(gt_lateral_offsets) if gt_lateral_offsets is not None else [-0.5, 0.0, 0.5]
         self._gt_time_scales = list(gt_time_scales) if gt_time_scales is not None else [0.9, 1.0, 1.1]
         self._max_tracking_error = float(max_tracking_error)
+        if not isinstance(pool_require_gt_score, bool):
+            raise ValueError('pool_require_gt_score must be a boolean')
+        self._pool_require_gt_score = pool_require_gt_score
         if not all((require_no_collision, require_drivable, require_ttc, require_driving_direction)):
             raise ValueError('Refine supervision requires all feasibility checks; relaxed labels are not supported')
         if not np.isfinite(self._max_tracking_error) or self._max_tracking_error <= 0:
@@ -234,17 +240,26 @@ class PDMTrajectoryRefiner:
         # Score the exact 2 Hz labels after re-tracking them. Pair each with the
         # same cached PDM reference, as navsim.evaluate.pdm_score does; scoring
         # the entire candidate pool changes the progress denominator.
+        self._last_label_checks = None
         scores, feasible = self._score_labels(candidates, metric_cache, dense_candidates)
         eligible = feasible & np.isfinite(scores) & np.isfinite(deviations) & (deviations <= self._max_gt_deviation)
+        sources = ["gt"] + ["pdm"] * len(proposal_states) + ["gt_neighbourhood"] * len(neighbours)
+        diagnostics = self._diagnose_candidates(scores, feasible, deviations, eligible, sources)
+        diagnostics['initial_speed_mps'] = float(np.linalg.norm(ego_state.dynamic_car_state.rear_axle_velocity_2d.array))
+        diagnostics['gt_endpoint_m'] = float(np.linalg.norm(gt_poses[-1, :2]))
         if not eligible.any():
-            return self._fallback(gt_poses, "fallback_gt", num_candidates=len(candidates), gt_score=float(scores[0]))
+            return self._fallback(gt_poses, "fallback_gt", num_candidates=len(candidates), gt_score=float(scores[0]), diagnostics=diagnostics)
 
         indices = self._select_diverse_indices(candidates, scores, deviations, eligible)
         selected_eligible = np.zeros_like(eligible)
         selected_eligible[indices] = True
         selected_eligible[0] = eligible[0]
         best_idx = self._select_candidate_index(scores, deviations, selected_eligible) if selected_eligible.any() else 0
-        sources = ["gt"] + ["pdm"] * len(proposal_states) + ["gt_neighbourhood"] * len(neighbours)
+        diagnostics['selected_pool'] = len(indices)
+        diagnostics['pool_score_rejected'] = diagnostics['feasible_below_gt_score_count'] if self._pool_require_gt_score else 0
+        diagnostics['diversity_or_capacity_rejected'] = diagnostics['eligible_count'] - len(indices) - diagnostics['pool_score_rejected']
+        diagnostics['selected_by_source'] = {source: sum(sources[i] == source for i in indices)
+                                             for source in ('pdm', 'gt_neighbourhood')}
         return PDMRefineResult(
             refined_trajectory=candidates[best_idx].astype(np.float32),
             refined_valid=best_idx != 0,
@@ -261,6 +276,7 @@ class PDMTrajectoryRefiner:
             refined_trajectory_dense=dense_candidates[best_idx],
             refined_trajectories_dense=dense_candidates[indices],
             dense_interval_length=float(self._proposal_sampling.interval_length),
+            diagnostics=diagnostics,
         )
 
     def _select_candidate_index(
@@ -285,7 +301,7 @@ class PDMTrajectoryRefiner:
         for idx in np.argsort(-objective, kind="stable"):
             if idx == 0 or not eligible[idx]:
                 continue
-            if eligible[0] and scores[idx] < scores[0] + self._min_score_gain:
+            if self._pool_require_gt_score and eligible[0] and scores[idx] < scores[0] + self._min_score_gain:
                 continue
             distances = np.linalg.norm(candidates[[0] + chosen, :, :2] - candidates[idx, :, :2], axis=-1).mean(axis=-1)
             if (distances < self._min_pairwise_distance).any():
@@ -294,6 +310,33 @@ class PDMTrajectoryRefiner:
             if len(chosen) == self._max_refined:
                 break
         return chosen
+
+    def _diagnose_candidates(self, scores, feasible, deviations, eligible, sources):
+        """Per-scene overlapping rejection counts, excluding the human GT."""
+        checks = self._last_label_checks
+        result = {
+            'candidate_count': len(scores) - 1,
+            'gt_feasible': bool(feasible[0]),
+            'gt_score': float(scores[0]),
+            'feasible_count': int(feasible[1:].sum()),
+            'eligible_count': int(eligible[1:].sum()),
+            'over_gt_deviation_count': int((deviations[1:] > self._max_gt_deviation).sum()),
+            'feasible_below_gt_score_count': int((eligible[1:] & (scores[1:] < scores[0] + self._min_score_gain)).sum()) if eligible[0] else 0,
+            'source_count': {source: sources.count(source) for source in ('pdm', 'gt_neighbourhood')},
+            'selected_pool': 0,
+            'pool_score_rejected': 0,
+            'diversity_or_capacity_rejected': 0,
+            'selected_by_source': {'pdm': 0, 'gt_neighbourhood': 0},
+        }
+        if checks is not None:
+            for key in ('tracking_pass', 'raw_contact_free', 'tracked_contact_free'):
+                result[key + '_failed'] = int((~checks[key][1:]).sum())
+            for key in ('raw_metrics', 'tracked_metrics'):
+                metric = checks[key][1:]
+                result[f'{key}_nonfinite_failed'] = int((~np.isfinite(metric).all(axis=1)).sum())
+                for i, name in enumerate(('collision', 'drivable', 'ttc', 'direction')):
+                    result[f'{key}_{name}_failed'] = int((~np.isfinite(metric[:, i]) | (metric[:, i] < 1.)).sum())
+        return result
 
     def _gt_neighbourhood(self, gt_poses) -> List[np.ndarray]:
         """Smooth lateral offsets and time warps around the human trajectory."""
@@ -486,6 +529,7 @@ class PDMTrajectoryRefiner:
         source: str,
         num_candidates: int,
         gt_score: float = 0.0,
+        diagnostics: Optional[dict] = None,
     ) -> PDMRefineResult:
         return PDMRefineResult(
             refined_trajectory=gt_poses.astype(np.float32),
@@ -504,4 +548,5 @@ class PDMTrajectoryRefiner:
                 self._proposal_sampling.interval_length, self.output_sampling.interval_length),
             refined_trajectories_dense=np.empty((0, self._proposal_sampling.num_poses, 3), dtype=np.float32),
             dense_interval_length=float(self._proposal_sampling.interval_length),
+            diagnostics=diagnostics,
         )

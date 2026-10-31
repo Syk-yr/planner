@@ -7,7 +7,7 @@ import os
 
 import hydra
 from hydra.utils import instantiate
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 import pytorch_lightning as pl
 
 from nuplan.planning.utils.multithreading.worker_pool import WorkerPool
@@ -22,6 +22,19 @@ logger = logging.getLogger(__name__)
 
 CONFIG_PATH = "config/training"
 CONFIG_NAME = "default_training"
+
+
+def _drift_multimodal_config(cfg: DictConfig) -> DictConfig:
+    """Add the existing offline-refiner defaults to the public cache config."""
+    defaults = OmegaConf.create({
+        "metric_cache_path": "${oc.env:NAVSIM_EXP_ROOT}/metric_cache_navtrain",
+        "refined_cache_path": "${oc.env:REFINED_CACHE_PATH,${oc.env:NAVSIM_EXP_ROOT}/pdm_refined_cache_v3}",
+        "force_feature_computation": False,
+    })
+    defaults.refiner = OmegaConf.load(
+        Path(__file__).parent / "config/pdm_refinement/refiner/pdm_refiner.yaml"
+    )
+    return OmegaConf.merge(defaults, cfg)
 
 
 def cache_features(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[Optional[Any]]:
@@ -68,6 +81,14 @@ def main(cfg: DictConfig) -> None:
     """
     logger.info("Global Seed set to 0")
     pl.seed_everything(0, workers=True)
+
+    if (OmegaConf.select(cfg, "agent._target_") == "navsim.agents.drift.drift_agent.DriftAgent"
+            and OmegaConf.select(cfg, "agent.config.refined_supervision") == "multimodal"
+            and OmegaConf.select(cfg, "agent.config.use_refine", default=True)):
+        from navsim.planning.script import run_drift_caching
+
+        logger.info("Caching Drift features, perception labels, metrics and refined trajectories in one pass")
+        return run_drift_caching.main.__wrapped__(_drift_multimodal_config(cfg))
 
     logger.info("Building Worker")
     worker: WorkerPool = instantiate(cfg.worker)

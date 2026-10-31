@@ -1,6 +1,6 @@
 # Drift 统一缓存
 
-`run_drift_caching.py` 用一次作业完成 metric → PDM refine → Drift 特征和标签缓存。
+`run_dataset_caching.py agent=drift_agent agent.config.refined_supervision=multimodal` 用一次作业完成 metric → PDM refine → Drift 特征和标签缓存，复用原有统一缓存实现。
 全量模式按日志分发，每个 worker 每次只加载一个日志；同一场景的 metric 和 refine 结果在内存中传递。
 设置 `max_scenes` 的调试模式仍先发现 token，以保留全局样本上限。
 
@@ -34,21 +34,23 @@ export MKL_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 
 cd "$NAVSIM_DEVKIT_ROOT"
-python navsim/planning/script/run_drift_caching.py \
-  train_test_split=navtrain \
+python navsim/planning/script/run_dataset_caching.py \
+  agent=drift_agent train_test_split=navtrain \
+  experiment_name=caching_drift_native8 \
   navsim_log_path="$HOME/navsim_workspace/navsim_logs/trainval" \
   sensor_blobs_path="$OPENSCENE_DATA_ROOT/trainval_sensor_blobs/trainval" \
-  metric_cache_path="$DRIFT_METRIC_CACHE" \
+  +metric_cache_path="$DRIFT_METRIC_CACHE" \
   cache_path="$DRIFT_TRAIN_CACHE" \
-  force_feature_computation=false \
+  agent.config.refined_supervision=multimodal \
+  agent.config.image_pretrained=false \
   force_cache_computation=false \
   worker=single_machine_thread_pool \
   worker.use_process_pool=true \
   worker.max_workers=2
 ```
 
-该命令默认从 `$NAVSIM_EXP_ROOT/pdm_refined_cache_v3` 读取已有中间缓存；若旧文件位于其他位置，追加 `refined_cache_path=/实际路径`。
-不需要导出 `REFINED_CACHE_PATH`，也不需要先运行 `run_pdm_refinement_caching.py` 或再运行 `run_dataset_caching.py`。
+该命令默认从 `$NAVSIM_EXP_ROOT/pdm_refined_cache_v3` 读取已有中间缓存；若旧文件位于其他位置，设置 `REFINED_CACHE_PATH=/实际路径`。
+不需要提前生成独立 refine 文件；缺失部分自动生成。原 `run_drift_caching.py` 仍可兼容已有命令。
 不要和原缓存作业同时写同一目录；可以等待旧作业结束，再复用它已写好的 metric 文件。
 
 完成全部缓存后，复用 DiffusionDrive 的公共训练入口和配置：
