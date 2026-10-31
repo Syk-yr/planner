@@ -132,7 +132,11 @@ class DriftAgent(AbstractAgent):
 
         # Same validation trajectory term as DiffusionDrive: L1 of the logit-
         # selected trajectory, with the outer trajectory_weight. ADEs are diagnostics.
-        losses = transfuser_loss(targets, predictions, self._config)
+        if getattr(self._config, "use_perception_supervision", True):
+            losses = transfuser_loss(targets, predictions, self._config)
+        else:
+            trajectory_loss = self._config.trajectory_weight * torch.nn.functional.l1_loss(predictions["trajectory"], targets["trajectory"])
+            losses = {"loss": trajectory_loss, "trajectory_loss": trajectory_loss}
         error = predictions["trajectory_candidates"] - targets["trajectory"][:, None]
         heading = torch.atan2(error[..., 2].sin(), error[..., 2].cos()).abs().mean()
         all_ade = error[..., :2].norm(dim=-1).mean(dim=-1)

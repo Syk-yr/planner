@@ -43,7 +43,7 @@ pdm_refined_target_v3_8x0.5_k8.gz    # multimodal 时需要
 
 原始 DD 缓存的前两项可以直接共用。已有合规 `pdm_refined_target.gz` 可通过统一缓存入口重新打包为原生 8 点；仍检查 teacher 原生高频数据和安全协议，但不以高频插值 human GT 监督模型。
 
-本地 `exp/trainig_cache` 的 94 个旧样本均保留了有限的原生 `[8,3]` GT，传感器 tensors 能供新模型推理；这 94 个样本均缺少 `transfuser_target.gz` 和完整感知标签，不能直接用于新模型训练。不要将旧 `drift_target_40x0.1.gz` 简单重命名，也不要用全零感知标签代替真实标签。应从原始场景重新生成 DD target。单有当前缓存无法还原完整地图语义标签。
+本地 `exp/trainig_cache` 的 94 个旧样本均保留了有限的原生 `[8,3]` GT，传感器 tensors 能供新模型推理；这 94 个样本均缺少 `transfuser_target.gz` 和完整感知标签，不能在默认开启感知监督时使用；关闭监督时可按下文重命名后读取旧缓存。开启监督时不能通过重命名或全零标签代替真实感知标签，应从原始场景重新生成 DD target。单有当前缓存无法还原完整地图语义标签。
 
 从零训练使用预训练图像 backbone，`agent.checkpoint_path=null`、`agent.pretrained_path=null`、`ckpt_path=null`。结构和输出表示已变化，旧 40 点 Drift checkpoint 不可续训/评估；严格加载会报错。明确指定 `pretrained_path` 仍只代表部分参数初始化，不代表恢复训练。
 
@@ -83,3 +83,35 @@ python navsim/planning/script/run_training.py \
 CPU 回归覆盖两种 decoder 的完整传感器前向/反向、全部参数有限梯度、Select 与 DD 标签/损失一致、真实 DD 编码器相同权重下的特征对照、缓存/EMA/checkpoint 和公共入口。额外使用两个真实缓存场景分别完成 seg/非 seg 推理 I/O 检查（随机模型，不能代表轨迹质量）。
 
 本次不包含 GPU AMP/DDP、真实地图缓存生成、完整重训或闭环效果验证。Windows 测试环境仅允许导入 nuPlan 的 Unix 文件锁接口，真实地图锁若被调用会明确报错。训练后需要比较 selected/oracle/all/worst ADE、anchor-label 与 oracle 一致率、PDM 和漂移/回归梯度比例；较小的 drift 标量本身不证明分布改善。
+
+
+## 复用不含感知标签的旧 Drift 缓存
+
+设置 `agent.config.use_perception_supervision=false`，同时关闭检测头、BEV 语义头及其三个损失；保留传感器编码、空间 BEV 交互、Select 和轨迹损失。默认 `true` 保持原行为，使用真实感知标签与 10.0 / 1.0 / 14.0 权重。验证损失关闭时只计算所选轨迹 L1。
+
+关闭监督时，先将兼容的旧缓存改为标准名称。只使用旧目标中的原始 8 点 `trajectory` 和 refine 的原生 8 点字段；40 点标签和 route 不参与模型。重命名不改变文件内容，也不添加感知标签，重命名后的旧缓存不能用于开启感知监督的训练。只有具备相应字段、采样、坐标与安全筛选协议的旧缓存才能使用。旧 checkpoint 仍不可续训。
+
+以下 Linux 命令将三个文件改为标准名称；先备份缓存并停止训练或其他缓存写入程序。`mv -n` 不覆盖目标文件，完成后检查是否仍有旧文件；仅 GT 模式不执行第三条命令并使用 `agent.config.refined_supervision=none`。
+
+```bash
+CACHE_PATH="$NAVSIM_EXP_ROOT/trainig_cache"
+find "$CACHE_PATH" -type f -name 'drift_feature_v2_25x20.gz' -exec sh -c 'for f; do mv -vn -- "$f" "${f%/*}/transfuser_feature.gz"; done' sh {} +
+find "$CACHE_PATH" -type f -name 'drift_target_40x0.1.gz' -exec sh -c 'for f; do mv -vn -- "$f" "${f%/*}/transfuser_target.gz"; done' sh {} +
+find "$CACHE_PATH" -type f -name 'pdm_refined_target_v3_8x0.5_k8_drift40x0.1.gz' -exec sh -c 'for f; do mv -vn -- "$f" "${f%/*}/pdm_refined_target_v3_8x0.5_k8.gz"; done' sh {} +
+find "$CACHE_PATH" -type f \( -name 'drift_feature_v2_25x20.gz' -o -name 'drift_target_40x0.1.gz' -o -name 'pdm_refined_target_v3_8x0.5_k8_drift40x0.1.gz' \) -print
+```
+
+如最后一条仍输出路径，应检查是否有同名目标文件或文件权限问题。
+
+```bash
+python navsim/planning/script/run_training.py \
+  agent=drift_agent train_test_split=navtrain split=trainval \
+  experiment_name=training_drift_native8_legacy_cache \
+  cache_path="$NAVSIM_EXP_ROOT/trainig_cache" \
+  use_cache_without_dataset=true force_cache_computation=false \
+  trainer.params.max_epochs=100 seed=3407 \
+  agent.checkpoint_path=null agent.pretrained_path=null ckpt_path=null \
+  agent.config.image_pretrained=true agent.config.use_perception_supervision=false
+```
+
+默认 multimodal 要求匹配的旧 refine 缓存；仅使用 GT 时追加 `agent.config.refined_supervision=none`。缓存数量按训练/验证日志过滤，以实际日志为准。开关会改变 checkpoint 结构，训练和评估加载必须使用相同设置。不要将两种设置的 checkpoint 直接用于严格续训。

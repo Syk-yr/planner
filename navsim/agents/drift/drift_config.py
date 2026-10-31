@@ -46,6 +46,8 @@ class DriftConfig(TransfuserConfig):
     train_epochs: int = 10
     warm_up_epoch: int = 5
     use_ema: bool = True
+    # Disable perception heads and labels when using historical Drift caches.
+    use_perception_supervision: bool = True
     # Same perception tasks and spatial features as DiffusionDrive.
     detect_boxes: bool = True
     use_bev_semantic: bool = True
