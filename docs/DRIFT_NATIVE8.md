@@ -25,7 +25,7 @@ L = 1.0 * L_pose_L1
   + 14.0 * L_BEV_semantic
 ```
 
-- `L_pose_L1` 对物理坐标下的 `[x,y,heading]` 求 L1 均值，复用 DD 的回归形式，保留 Drift 的回归权重和所有 mode 监督。固定 anchor 标签对应的 mode 绑定 human GT；其他 mode 按原生 XY ADE 匹配合法 GT/refine。沿用 `eps=0.1`，20 modes 时标签 mode 权重为 `.905`，其他各 `.005`，总质量为 1。
+- `L_pose_L1` 对物理坐标下的 `[x,y,heading]` 求 L1 均值，复用 DD 的回归形式，保留 Drift 的回归权重和所有 mode 监督。固定 anchor 标签对应的 mode 绑定 human GT；其他 mode 按原生 XY ADE 匹配合法 GT/refine。沿用 `eps=0.1`，20 modes 时标签 mode 权重为 `.905`，其余 19 个 mode 共用 `.095`。对每个弱 mode，取到最近有效 GT/refine 的整轨迹 XY ADE（米），按 `max(1, ADE / 2)` 在每个场景内分配这笔权重；全部不超过 2 米时，每个弱 mode 仍为 `.005`。
 - 不再训练 40 点插值 GT，也不再叠加旧 hybrid 积分损失。没有额外 heading、位置、曲率、速度或碰撞损失。保留旧 hybrid/表示转换函数仅供历史工具使用，当前模型不会调用 hybrid。
 - `L_drift_XY` 保留现有概率加权漂移场、温度和数值归一化，仅将场的表示改为原生完整 XY。正样本池沿用 human GT `.6`、有效 refine 合计 `.4`；没有有效 refine 时全质量归 GT。
 - Select 复用 DD 固定 anchor 与 GT 的平均 XY L2 标签规则、sigmoid focal（gamma=2、alpha=.25、mean）以及推理 argmax。权重保留 Drift 的 `trajectory_weight=12` 和 `trajectory_cls_weight=.5`，不是复制 DD 更大的默认权重。生成器和 anchor 仍属于 Drift，未引入 DD 的两级去噪回归。

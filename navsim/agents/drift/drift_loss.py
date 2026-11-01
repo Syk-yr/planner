@@ -248,12 +248,16 @@ def matched_trajectory_loss(
     with torch.no_grad():
         costs = (pred.detach()[:, :, None, :, :2] - positives[:, None, :, :, :2]).norm(dim=-1).mean(-1)
         costs = costs.masked_fill(~valid[:, None], torch.inf)
-        nearest = costs.argmin(-1)
+        support_ade, nearest = costs.min(dim=-1)
         nearest[batch_idx, gt_idx] = 0
         targets = positives.gather(1, nearest[..., None, None].expand(-1, -1, steps, dims))
-        eps = 0.1  # Existing weak reconstruction budget.
-        mass = pred.new_full((batch, modes), eps / modes)
-        mass[batch_idx, gt_idx] += 1. - eps
+        eps = 0.1
+        weak_budget = eps * (modes - 1) / modes
+        # Only weak modes beyond 2 m from every valid support gain relative weight.
+        priority = (support_ade / 2.0).clamp_min(1.0)
+        priority[batch_idx, gt_idx] = 0.0
+        mass = weak_budget * priority / priority.sum(dim=1, keepdim=True).clamp_min(1.0)
+        mass[batch_idx, gt_idx] = 1.0 - weak_budget
     errors = (pred - targets).abs().mean(dim=(-2, -1))
     loss_rec = rec_weight * (errors * mass).sum(1).mean()
     gen = pred[..., :2].flatten(2)
