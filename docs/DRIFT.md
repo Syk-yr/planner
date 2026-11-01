@@ -101,7 +101,7 @@ seg和非seg均使用decoder场景条件特征为每个mode生成logit，按最�
 Drift anchor 逆归一化并累计到物理位置，抽取8个0.5秒XY点；对原始
 `targets["trajectory"]` 计算逐点L2的时间均值，最近mode为唯一正类。
 其余mode均为负类，one-hot标签不反传。GT/refine匹配、当前预测和PDM分数
-都不参与Select标签生成。`selection_label_source=prediction` 现在会明确报错。
+都不参与Select标签生成。
 训练和推理返回的 `trajectory` 均由最大logit选择，训练输出也不会用GT选轨迹。
 
 按确认的范围，Drift保留自己的anchor资产、生成器、matched/hybrid/consistency损失，
@@ -168,7 +168,6 @@ bash scripts/training/run_drift_training.sh \
   seed=3407 \
   agent.config.is_seg_decoder=true \
   agent.config.image_pretrained=true \
-  agent.config.selection_label_source=anchor \
   agent.config.trajectory_cls_weight=10.0 \
   agent.config.trajectory_weight=12.0 \
   agent.pretrained_path=null agent.checkpoint_path=null ckpt_path=null \

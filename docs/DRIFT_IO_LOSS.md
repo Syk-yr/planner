@@ -530,7 +530,7 @@ L_val = trajectory_weight · mean | trajectory - GT_2Hz |      # 12 · L1(8×3)�
 
 配置在 `__post_init__` 中做了硬性校验（如 `drift_dt==0.1`、`interval==0.5`、
 `future_len == horizon/dt`、`hidden_dim % num_heads == 0`、分段必须铺满、`0 < warm_up_epoch < train_epochs`、
-`selection_label_source` 只能是 `anchor`、不能开检测/语义头等）。
+）。
 
 ---
 

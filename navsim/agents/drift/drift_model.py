@@ -6,7 +6,7 @@ from navsim.agents.drift.drift_scene import DriftSceneEncoder
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
 from navsim.agents.drift.drift_modules.drift_head import AgentHead
 from navsim.agents.drift.drift_modules.drift_blocks import linear_relu_ln
-from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
+from navsim.agents.drift.drift_loss import transfuser_loss
 
 
 class DriftModel(DriftSceneEncoder):

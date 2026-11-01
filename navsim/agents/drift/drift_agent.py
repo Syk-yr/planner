@@ -21,7 +21,7 @@ from navsim.agents.drift.drift_config import DriftConfig
 from navsim.agents.drift.drift_features import DriftFeatureBuilder,DriftTargetBuilder,DriftRefinedTargetBuilder
 from navsim.agents.drift.drift_model import DriftModel
 from navsim.agents.drift.drift_training import DriftTrainingCallback
-from navsim.agents.diffusiondrive.transfuser_loss import transfuser_loss
+from navsim.agents.drift.drift_loss import transfuser_loss
 from navsim.agents.drift.drift_scheduler import WarmupCosLR
 from navsim.common.dataclasses import Trajectory
 from navsim.common.dataclasses import AgentInput
