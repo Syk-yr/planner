@@ -3,6 +3,7 @@ import math
 import torch
 from torch import nn
 from torch.nn import functional as F
+import numpy as np
 from typing import Dict, Union, List
 from navsim.agents.drift.drift_loss import drift_features_to_trajectory, matched_trajectory_loss
 from navsim.agents.drift.drift_selection import TrajectorySelectionHead, trajectory_selection_loss
