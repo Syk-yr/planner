@@ -17,8 +17,6 @@ class ModeDecoder23(ModeDecoder):
 
     def __init__(self, config):
         super().__init__(config)
-        self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
-        self.enable_anchor_dist = bool(getattr(config, "enable_anchor_dist", False))
         self.attn_dist_source = str(getattr(config, "attn_dist_source", "anchor"))
         self.scene_token_num = (int(config.agent_num) + int(config.static_objects_num) + int(config.lane_num))
         # distance normalization
@@ -40,7 +38,6 @@ class ModeDecoder23(ModeDecoder):
         self.bridge_lambda_max = float(getattr(config, "bridge_lambda_max", 1.0))
         self.bridge_noise_scale = float(getattr(config, "bridge_noise_scale", 0.3))
         self.bridge_warmup_epoch = int(getattr(config, "bridge_warmup_epoch", 0))
-        self.res_reg_weight = float(getattr(config, "res_reg_weight", 0.0))
         # -------------------------------------------------
         # Anchor prior type for ablation
         # -------------------------------------------------
@@ -60,9 +57,7 @@ class ModeDecoder23(ModeDecoder):
             dropout=config.decoder_drop_path_rate,
             future_length=config.future_len,
             latent_dim=4,
-            enable_attn_dist=self.enable_attn_dist,
             attn_key_token_num=self.scene_token_num,
-            enable_anchor_dist=self.enable_anchor_dist,
         )
 
         self._load_mode_bank(is_seg_decoder=False)
@@ -74,7 +69,6 @@ class ModeDecoder23(ModeDecoder):
         if self.is_random_z_prior:
             self.use_bridge_prior = False
             self.use_drift_obj = False
-            self.enable_anchor_dist = False
 
         if self.is_basic_regression:
             self.use_bridge_prior = False
@@ -665,11 +659,10 @@ class ModeDecoder23(ModeDecoder):
         eps = float(getattr(self, "relaxed_wta_eps", 0.05))
 
         # Relaxed WTA：matched 部分权重为 (1 - eps)。
-        # 投影只依赖 rec 梯度的方向，缩放 rec_weight 不影响投影，但能让诊断量和实际损失保持一致。
         rec_matched, drift, diagnostics, assignment = matched_trajectory_loss(
             pred_all, positives, weights, self._rec_matrix,
             rec_weight=(1.0 - eps) * self.rec_weight,
-            drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
+            drift_weight=self.drift_weight,
             temperatures=self.temperatures,
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
             xy_normalizer=self._state_normalizer,
@@ -944,22 +937,6 @@ class ModeDecoder23(ModeDecoder):
                 )
 
         # -------------------------------------------------
-        # 2) Candidate-specific distance bias
-        # Must use cumulative/world xy, not normalized incremental.
-        # -------------------------------------------------
-        if (self.enable_attn_dist and self.enable_anchor_dist and scene_loc is not None):
-            if self.attn_dist_source == "anchor":
-                dist_traj = self._expand_mode_bank_full(B, world=True)
-            else:
-                dist_traj = self._postprocess_prediction(prior_all)
-
-            cross_attn_dist = self._build_candidate_cross_attn_dist(
-                traj=dist_traj,
-                scene_loc=scene_loc,
-                scene_mask=cond_padding_mask,
-            )
-
-        # -------------------------------------------------
         # 3) prior -> delta -> pred
         # -------------------------------------------------
         decoder_out = self.drift_net.forward_modes(
@@ -1066,9 +1043,7 @@ class SegModeDecoder23(ModeDecoder23):
             dropout=config.decoder_drop_path_rate,
             mlp_ratio=getattr(config, "mlp_ratio", 4.0),
             use_ego_cond=False,
-            enable_attn_dist=self.enable_attn_dist,
             attn_key_token_num=self.scene_token_num,
-            enable_anchor_dist=self.enable_anchor_dist,
         )
 
         self.segment_starts = segment_starts(future_len, self.action_len, self.action_overlap)
@@ -1195,26 +1170,6 @@ class SegModeDecoder23(ModeDecoder23):
             self.action_len,
         )  # [B, M, P, L, 4]
 
-        # -------------------------------------------------
-        # 2) Segment-level distance bias
-        # Must use cumulative/world xy.
-        # -------------------------------------------------
-        if (self.enable_attn_dist and self.enable_anchor_dist and scene_loc is not None):
-            if self.attn_dist_source == "anchor":
-                dist_seg = mode_world_seg_all
-            else:
-                prior_world = self._postprocess_prediction(prior_all)
-                dist_seg = segmentize_full_modes(
-                    prior_world,
-                    self.segment_starts,
-                    self.action_len,
-                )
-
-            cross_attn_dist = self._build_candidate_segment_cross_attn_dist(
-                traj_seg=dist_seg,
-                scene_loc=scene_loc,
-                scene_mask=cond_padding_mask,
-            )
 
         # -------------------------------------------------
         # 3) Segment generation: prior_seg -> delta_seg

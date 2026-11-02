@@ -26,7 +26,7 @@ class BaseDecoder(nn.Module):
         self.idx = 0
         self.epoch = 1
 
-        self.drift_temp = float(getattr(config, "drift_temp", 0.05))
+        self.drift_temp = float(getattr(config, "drift_temp", 20.0))
         self.rec_weight = float(getattr(config, "rec_weight", 1.0))
         self.drift_weight = float(getattr(config, "drift_weight", 0.2))
         self.use_feature_drift = bool(getattr(config, "use_feature_drift", False))
@@ -55,12 +55,11 @@ class BaseDecoder(nn.Module):
         self.soft_bog_tau = float(getattr(config, "soft_bog_tau", 0.2))
         self.multi_rec_mode = getattr(config, "multi_rec_mode", "soft_bog")
         
-        self.enable_attn_dist = bool(getattr(config, "enable_attn_dist", False))
         self.attn_dist_scale = float(getattr(config, "attn_dist_scale", 20.0))
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         # -------------------------------------------------
         # 4) anchor-bank related configs
-        self.use_anchor_drift = bool(getattr(config, "use_anchor_drift", False))
+        self.use_anchor_drift = bool(getattr(config, "use_anchor_drift", True))
         self.is_mode_decoder = bool(getattr(config, "is_mode_decoder", False))
         self.need_anchor_bank = self.is_mode_decoder or self.use_anchor_drift
 
@@ -85,7 +84,7 @@ class BaseDecoder(nn.Module):
             self.mode_refine_tau = float(getattr(config, "mode_refine_tau", 0.2))
             self.mode_uniform_weight = float(getattr(config, "mode_uniform_weight", 0.4))
             self.mode_infer_cls_weight = float(getattr(config, "mode_infer_cls_weight", 0.25))
-            self.res_reg_weight = float(getattr(config, "res_reg_weight", 0.05))
+            self.res_reg_weight = float(getattr(config, "res_reg_weight", 0.0))
             self.feasibility_weight = float(getattr(config, "feasibility_weight", 0.05))
             self.feasibility_smooth_weight = float(getattr(config, "feasibility_smooth_weight", 1.0))
             self.feasibility_forward_weight = float(getattr(config, "feasibility_forward_weight", 2.0))
@@ -93,8 +92,6 @@ class BaseDecoder(nn.Module):
             self.train_cls = bool(getattr(config, "train_cls", False))
 
             # keep original config name for compatibility
-            self.use_scence = bool(getattr(config, "use_scence", True))
-            self.detach_dit_for_score = bool(getattr(config, "detach_dit_for_score", False))
             self.noise_std = float(getattr(config, "noise_std", 0.1))
 
         # -------------------------------------------------

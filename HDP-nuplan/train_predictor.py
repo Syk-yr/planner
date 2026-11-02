@@ -100,47 +100,29 @@ def get_args():
     parser.add_argument('--drift_feature_dim', type=int, default=256)
     parser.add_argument('--planner_type', type=str, default='drift', choices=['diffusion', 'drift'])
 
-    parser.add_argument('--drift_temp', type=float, default=20.0)
     parser.add_argument('--rec_weight', type=float, default=1.0)
     parser.add_argument('--drift_weight', type=float, default=0.05)
     parser.add_argument('--drift_rec_ratio', type=float, default=0.3)
     parser.add_argument('--temperatures', type=float, nargs='+', default=[0.02, 0.05, 0.2])
-    parser.add_argument('--use_feature_drift', default=False, type=boolean)
-    parser.add_argument('--soft_bog_tau', type=float, default=0.2)
-    parser.add_argument('--multi_rec_mode', type=str, default="soft_bog")
-    parser.add_argument('--use_drift_obj', type=boolean, default=False)
-    parser.add_argument('--use_bridge_prior', type=boolean, default=False)
-    parser.add_argument('--use_refine', type=boolean, default=False)
     parser.add_argument('--prior_type', type=str, default='anchor_gaussian2', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
-    
     
     parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_3.pt',)
     parser.add_argument('--num_modes', type=int, default=20)
     parser.add_argument('--mode_cls_weight', type=float, default=0.1)
     
-    parser.add_argument('--enable_attn_dist', type=boolean, default=False)
-    parser.add_argument('--enable_anchor_dist', type=boolean, default=False)
-    
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
+    parser.add_argument('--use_bridge_prior', type=boolean, default=True)
+    parser.add_argument('--use_refine', type=boolean, default=True)
+    parser.add_argument('--use_matched_loss', type=boolean, default=True, help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
+    parser.add_argument('--matched_gt_priority', type=boolean, default=True, help='reserve the nearest GT candidate before assigning valid refines')
+    parser.add_argument('--use_drift_obj', type=boolean, default=False)
     parser.add_argument('--residual_drift_loss', type=boolean, default=False)
-    parser.add_argument('--use_matched_loss', type=boolean, default=False,
-                        help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
-    parser.add_argument('--matched_gt_priority', type=boolean, default=True,
-                        help='reserve the nearest GT candidate before assigning valid refines')
     
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
     parser.add_argument('--mode_uniform_weight', type=float, default=0.1)
-    parser.add_argument('--mode_infer_cls_weight', type=float, default=0.25)
-    parser.add_argument('--use_scence', type=boolean, default=True)
-    parser.add_argument('--res_reg_weight', type=float, default=0.0)
-    parser.add_argument('--detach_dit_for_score', type=boolean, default=True)
     parser.add_argument('--noise_std', type=float, default=0.1)
-    parser.add_argument('--feasibility_weight', type=float, default=0.0)
-    parser.add_argument('--feasibility_smooth_weight', type=float, default=1.0)
-    parser.add_argument('--feasibility_forward_weight', type=float, default=2.0)
-    parser.add_argument('--feasibility_forward_margin', type=float, default=0.0)
 
-    parser.add_argument('--is_seg_decoder', type=boolean, default=False)
+    parser.add_argument('--is_seg_decoder', type=boolean, default=True)
     parser.add_argument('--action_overlap', type=int, default=10)
     parser.add_argument('--action_len', type=int, default=20)
     parser.add_argument("--seg_tokenization",type=str,default="vector",choices=["new_vector","vector", "time"],)
@@ -153,17 +135,6 @@ def get_args():
     parser.add_argument("--seg25_use_multimode", type=boolean, default=False)
     parser.add_argument("--seg25_use_anchor_noise", type=boolean, default=False)
 
-    parser.add_argument("--use_anchor_drift", type=boolean, default=True)
-    parser.add_argument("--drift_pos_topk", type=int, default=4)
-    parser.add_argument("--drift_neg_topk", type=int, default=8)
-    parser.add_argument("--drift_gt_pos_weight", type=float, default=2.0)
-    parser.add_argument("--drift_pos_tau", type=float, default=0.2)
-    parser.add_argument("--drift_neg_tau", type=float, default=0.2)
-
-    parser.add_argument('--samples_per_anchor', type=int, default=2)
-    parser.add_argument('--num_anchors', type=int, default=8)
-
-    parser.add_argument('--use_post_fusion', type=boolean, default=True)
     parser.add_argument('--epoch', type=int, default=0)
     parser.add_argument('--train_scorer', type=boolean, default=False)
     parser.add_argument("--scorer_type",type=str,default="safety",choices=["gt", "pdm", "safety"],)

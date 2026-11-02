@@ -109,7 +109,6 @@ class _EnergySegmentNet(nn.Module):
             for q, right in enumerate(starts)
             if p < q and max(left, right) < min(left + self.action_len, right + self.action_len)
         )
-        self.enable_attn_dist = False
         self.use_energy = _seg25_flag(config, "seg25_use_energy")
         self.use_multimode = _seg25_flag(config, "seg25_use_multimode")
         self.use_mass = self.use_multimode and (
@@ -285,8 +284,7 @@ class SegModeDecoder25(SegModeDecoder23):
             config = copy(config)
             config.action_len = int(config.future_len)
             config.action_overlap = 0
-        for flag in ("use_cfg_cond", "use_ja", "ARM", "use_pred_neighbor",
-                     "use_feature_drift", "enable_attn_dist", "enable_anchor_dist"):
+        for flag in ("use_cfg_cond", "use_ja", "ARM", "use_feature_drift",):
             if bool(getattr(config, flag, False)):
                 raise ValueError(f"SegModeDecoder25 core path requires {flag}=False")
         if str(getattr(config, "prior_type", "anchor_gaussian")) != "anchor_gaussian":
