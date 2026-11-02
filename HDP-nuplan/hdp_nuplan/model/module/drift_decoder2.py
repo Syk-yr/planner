@@ -26,6 +26,8 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
         self.use_matched_loss = bool(getattr(config, "use_matched_loss", False))
+        self.matched_drift_space = getattr(config, "matched_drift_space", "increment")
+        self.matched_drift_projection = getattr(config, "matched_drift_projection", True)
         self.matched_gt_priority = bool(getattr(config, "matched_gt_priority", True))
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
         self.use_refine = bool(getattr(config, "use_refine", False))
@@ -670,6 +672,7 @@ class ModeDecoder23(ModeDecoder):
             drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
             temperatures=self.temperatures,
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
+            xy_normalizer=self._state_normalizer,
         )
 
         # 被任一有效 positive 占用的 mode。
