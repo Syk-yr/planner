@@ -26,6 +26,7 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
         self.use_matched_loss = bool(getattr(config, "use_matched_loss", False))
+        self.matched_gt_priority = bool(getattr(config, "matched_gt_priority", True))
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
         self.use_refine = bool(getattr(config, "use_refine", False))
         self.abs_drift_gate_strength = float(getattr(config, "abs_drift_gate_strength", 0.25))
@@ -64,7 +65,6 @@ class ModeDecoder23(ModeDecoder):
 
         self._load_mode_bank(is_seg_decoder=False)
         self._init_anchor_gaussian_std()
-        self.use_top_supervision = bool(getattr(config, "use_top_supervision", False))
         self.mode_scorer=None
         
         self.is_basic_regression = self.prior_type == "learned_query"
@@ -176,12 +176,8 @@ class ModeDecoder23(ModeDecoder):
             residual_pos = (gt_norm[:, None] - prior).reshape(B, K, T * D)
             return residual_pos, candidate_weights, logs
         P = positives.shape[1]
-        # All pairs (candidate prior, acceptable target) participate in the
-        # positive distribution; GT/refined weights are shared over candidates.
         residual_pos = (positives[:, None] - prior[:, :, None]).reshape(B, K * P, T * D)
         if candidate_weights is None:
-            # Original joint residual uses one positive weight per mode (=1).
-            # This preserves GT-only scenes inside mixed GT/refined batches.
             candidate_weights = torch.ones((B, K), device=prior.device, dtype=prior.dtype)
         weight_pos = (candidate_weights[:, :, None] * pos_w[:, None]).reshape(B, K * P)
         return residual_pos, weight_pos, logs
@@ -659,48 +655,38 @@ class ModeDecoder23(ModeDecoder):
 
 
     def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None):
-        """One-to-one positive coverage + joint drifting over every mode."""
-        from scipy.optimize import linear_sum_assignment
+        from hdp_nuplan.model.drift_utils.matched_loss import matched_trajectory_loss
 
-        positives, weights, info = self._drift_positive_bank(
-            gt_norm, refined_norm, refined_valid_mask
-        )
-        positives = positives.detach().float()
+        positives, weights, info = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
         if weights is None:
             weights = positives.new_ones(positives.shape[:2])
-        weights = weights.detach().float()
-        pred = pred_all.float()
-        B, M = pred.shape[:2]
+        eps = float(getattr(self, "relaxed_wta_eps", 0.05))
 
-        # Reuse the reconstruction metric, including its optional time weights.
-        costs = torch.stack([
-            self._rec_matrix(pred, target[:, None].expand_as(pred))
-            for target in positives.unbind(dim=1)
-        ], dim=-1)  # [B, M, P]
-        cost_cpu = (costs.detach() * weights[:, None]).cpu().numpy()
-        valid = weights.cpu() > 0
-        matched = torch.zeros_like(valid, dtype=torch.long)
-        for b in range(B):
-            pos_idx = valid[b].nonzero(as_tuple=True)[0]
-            if pos_idx.numel() > M:
-                raise ValueError("Matched loss requires at least one mode per valid positive")
-            _, mode_idx = linear_sum_assignment(cost_cpu[b][:, pos_idx.numpy()].T)
-            matched[b, pos_idx] = torch.from_numpy(mode_idx)
-        matched = matched.to(pred.device)
+        # Relaxed WTA：matched 部分权重为 (1 - eps)。
+        # 投影只依赖 rec 梯度的方向，缩放 rec_weight 不影响投影，但能让诊断量和实际损失保持一致。
+        rec_matched, drift, diagnostics, assignment = matched_trajectory_loss(
+            pred_all, positives, weights, self._rec_matrix,
+            rec_weight=(1.0 - eps) * self.rec_weight,
+            drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
+            temperatures=self.temperatures,
+            gt_priority=bool(getattr(self, "matched_gt_priority", True)),
+        )
 
-        matched_costs = costs.gather(1, matched[:, None]).squeeze(1)
-        loss_rec = (matched_costs * weights).sum(dim=1).mean() * self.rec_weight
-        loss_drift = pred.new_zeros(())
-        if self.use_drift_obj and self.drift_weight != 0:
-            per_scene, drift_info = official_drift_loss(
-                gen=pred.flatten(2),
-                fixed_pos=positives.flatten(2),
-                weight_pos=weights,
-                R_list=self.temperatures,
-            )
-            loss_drift = per_scene.mean() * self.drift_weight
-            info.update(drift_info)
-        return loss_rec, loss_drift, info, matched[:, 0]
+        # 被任一有效 positive 占用的 mode。
+        # padding 槽位（weight=0）的 assignment 是占位值 0，先重定向到 GT 的 mode，避免误标。
+        idx = torch.where(weights > 0, assignment, assignment[:, :1])
+        matched = torch.zeros(pred_all.shape[:2], dtype=torch.bool, device=pred_all.device)
+        matched.scatter_(1, idx, True)
+        unmatched = (~matched).to(pred_all.dtype)                                   # [B, M]
+
+        # 未匹配的 mode 平分 eps，目标为 GT
+        gt_rec = self._rec_matrix(pred_all, gt_norm[:, None].expand_as(pred_all))   # [B, M]
+        soft = (gt_rec * unmatched).sum(1) / unmatched.sum(1).clamp_min(1.0)
+        rec = rec_matched + eps * self.rec_weight * soft.mean()
+
+        info.update(diagnostics)
+        info["relaxed_wta_soft_rec"] = soft.mean().detach()
+        return rec, drift, info, assignment[:, 0]
 
     def _compute_train_loss(
         self,
@@ -730,7 +716,7 @@ class ModeDecoder23(ModeDecoder):
             loss_ego_rec, loss_drift, drift_info, matched_gt_idx = self._compute_matched_loss(
                 pred_all, gt_norm, refined_norm, refined_valid_mask
             )
-            drift_weight = float(self.drift_weight) if self.use_drift_obj else 0.0
+            drift_weight = drift_info["effective_weight"]
         else:
             if getattr(self, "is_random_z_prior", False):
                 resp_rec_all = prior_rec_all
@@ -794,7 +780,7 @@ class ModeDecoder23(ModeDecoder):
             # "loss_res_reg": loss_res_reg,
             # "loss_feas": loss_feas,
             "loss_consistency": loss_consistency,
-            "drift_weight": torch.tensor(drift_weight, device=gt_norm.device),
+            "drift_weight": torch.as_tensor(drift_weight, device=gt_norm.device).detach(),
 
             "mode_rec_mean": mode_rec_all.mean(),
             "prior_rec_mean": prior_rec_all.mean(),
@@ -818,6 +804,8 @@ class ModeDecoder23(ModeDecoder):
         }
         if matched_gt_idx is not None:
             out["matched_gt_idx"] = matched_gt_idx
+            out.update({key: val for key, val in drift_info.items() if key.startswith("matched_")})
+            drift_info = {key: val for key, val in drift_info.items() if not key.startswith("matched_")}
         if anchor_prior_all is not None:
             anchor_prior_rec_all = self._rec_matrix(anchor_prior_all, gt_expand)
             out["anchor_prior_rec_mean"] = anchor_prior_rec_all.mean()
@@ -825,7 +813,7 @@ class ModeDecoder23(ModeDecoder):
             out["best_refine_improve_from_anchor_prior"] = (
                 anchor_prior_rec_all.min(dim=1).values - best_pred_rec
             ).mean()
-        if self.use_drift_obj:
+        if self.use_drift_obj or self.use_matched_loss:
             out = self._append_drift_info(out, drift_info, device=gt_norm.device)
         return out
     
@@ -856,76 +844,6 @@ class ModeDecoder23(ModeDecoder):
         B, M, T, D = prior_all.shape
         device = prior_all.device
         dtype = prior_all.dtype
-
-        if self.use_top_supervision and self.use_drift_obj and self.residual_drift_loss and mode_all is not None:
-            gt_expand = gt_norm[:, None].expand_as(mode_all)
-            mode_rec_all = self._rec_matrix(mode_all, gt_expand)
-            topk = min(max(2, len(self.temperatures) + 1), M)
-            topk_idx = mode_rec_all.detach().topk(topk, dim=1, largest=False).indices
-
-            lmin = float(self.bridge_lambda_min)
-            lmax = float(self.bridge_lambda_max)
-            lmin = max(0.0, min(1.0, lmin))
-            lmax = max(lmin, min(1.0, lmax))
-
-            lam = torch.empty(B, 1, 1, 1, device=device, dtype=dtype).uniform_(lmin, lmax)
-            bridge_scale = torch.sqrt((lam * (1.0 - lam)).clamp_min(0.0))
-
-            prior_k = self._gather_candidates(prior_all, topk_idx)
-            gt_k = gt_norm[:, None].expand_as(prior_k)
-
-            if sigma_all is None:
-                sigma_k = float(getattr(self, "noise_std", 0.1))
-                if self.prior_type == "anchor_gaussian2":
-                    noise_k = self._sample_bridge_lowfreq_noise(prior_k, sigma_k)
-                else:
-                    noise_k = torch.randn_like(prior_k) * sigma_k
-            else:
-                sigma = sigma_all.to(device=device, dtype=dtype)
-                if sigma.dim() == 3:
-                    sigma = sigma[None].expand_as(prior_all)
-                sigma_k = self._gather_candidates(sigma, topk_idx)
-                if self.prior_type == "anchor_gaussian2":
-                    noise_k = self._sample_bridge_lowfreq_noise(prior_k, sigma_k)
-                else:
-                    noise_k = torch.randn_like(prior_k) * sigma_k
-                
-
-            bridge_k = lam * prior_k + (1.0 - lam) * gt_k
-            bridge_k = bridge_k + float(self.bridge_noise_scale) * bridge_scale * noise_k
-
-            bridge_prior = prior_all.clone()
-            topk_index = topk_idx[:, :, None, None].expand(-1, -1, T, D)
-            bridge_prior.scatter_(dim=1, index=topk_index, src=bridge_k)
-
-            if bridge_prior.shape[-1] >= 4:
-                bridge_prior = bridge_prior.clone()
-                bridge_prior[..., 2:4] = F.normalize(
-                    bridge_prior[..., 2:4],
-                    p=2,
-                    dim=-1,
-                    eps=1e-6,
-                )
-
-            top1_idx = topk_idx[:, :1]
-            logs = {
-                "bridge_enabled": torch.tensor(1.0, device=device, dtype=dtype),
-                "bridge_local_topk": torch.tensor(float(topk), device=device, dtype=dtype),
-                "bridge_lambda_mean": lam.mean().detach(),
-                "bridge_lambda_min": lam.min().detach(),
-                "bridge_lambda_max": lam.max().detach(),
-                "bridge_noise_scale": torch.tensor(float(self.bridge_noise_scale), device=device, dtype=dtype),
-                "bridge_top1_mode_rec": mode_rec_all.gather(1, top1_idx).mean().detach(),
-            }
-
-            return bridge_prior, logs
-
-        if self.use_top_supervision:
-            logs = {
-                "bridge_enabled": torch.tensor(0.0, device=device, dtype=dtype),
-                "bridge_local_topk": torch.tensor(0.0, device=device, dtype=dtype),
-            }
-            return prior_all, logs
 
         lmin = float(self.bridge_lambda_min)
         lmax = float(self.bridge_lambda_max)
@@ -1254,7 +1172,6 @@ class SegModeDecoder23(ModeDecoder23):
         # -------------------------------------------------
         prior_all, noise_all, sigma_all = self._sample_anchor_gaussian_prior(
             mode_all=mode_all,
-            is_cfg_pair=False,
         )
         gt_traj = None
         bridge_logs = {}

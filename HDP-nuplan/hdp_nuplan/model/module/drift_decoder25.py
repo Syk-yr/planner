@@ -401,7 +401,6 @@ class SegModeDecoder25(SegModeDecoder23):
             # Avoid unused trainable parameters in the existing DDP training loop.
             self.drift_net.mass_head.requires_grad_(False)
         self.use_bridge_prior = False
-        self.use_top_supervision = False
         self.residual_drift_loss = False
         self.use_drift_obj = use_energy
         # A local CPU generator neither advances global RNG nor resamples eval.

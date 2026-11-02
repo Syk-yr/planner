@@ -120,12 +120,13 @@ def get_args():
     
     parser.add_argument('--enable_attn_dist', type=boolean, default=False)
     parser.add_argument('--enable_anchor_dist', type=boolean, default=False)
-    parser.add_argument('--use_top_supervision', type=boolean, default=False)
     
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
     parser.add_argument('--residual_drift_loss', type=boolean, default=False)
     parser.add_argument('--use_matched_loss', type=boolean, default=False,
                         help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
+    parser.add_argument('--matched_gt_priority', type=boolean, default=True,
+                        help='reserve the nearest GT candidate before assigning valid refines')
     
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
     parser.add_argument('--mode_uniform_weight', type=float, default=0.1)

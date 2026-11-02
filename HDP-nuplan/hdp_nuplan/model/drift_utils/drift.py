@@ -252,10 +252,10 @@ def official_drift_target(
         force_across_R = torch.zeros_like(old_gen_scaled)
 
         split_idx = C_g + C_n
-        # The original operator applied softmax before multiplying weights.
-        # A zero-weight padded refined slot then changed the denominator even
-        # though its eventual force was zero. Exclude such slots from softmax.
-        # With no zero weights, this path is bitwise the same as before.
+        # 发散的核心原因在 drift 目标的计算里。official_drift_target 会把每个温度下的力归一化到单位 RMS，同时 affinity 带一个 1e-6 的下限。
+        # 当 mode 之间拉开距离、真实的 kernel 亲和度趋近 0 时，这个下限就成了主导项，它产生的力正好是"把每个 mode 推离所有 mode 的中心"。
+        # 再经过单位 RMS 归一化，这个本该很小的力被放大成满幅度。
+        # 另外 matched loss 只约束和 GT/refined 匹配上的约 2 个 mode，剩下约 18 个 mode 除了 drift 之外没有任何约束，于是一直往外膨胀。
         has_zero_weight = bool((targets_w == 0).any())
         active_target = targets_w > 0
         for R in R_list:
@@ -265,8 +265,8 @@ def official_drift_target(
 
             affinity = torch.softmax(logits, dim=-1)
             aff_transpose = torch.softmax(logits, dim=-2)
-            affinity = torch.sqrt(torch.clamp(affinity * aff_transpose, min=1e-6))
-
+            affinity = torch.sqrt((affinity * aff_transpose).clamp_min(0.0))
+            affinity = affinity.masked_fill(block_mask.bool(), 0.0)
             affinity = affinity * targets_w[:, None, :]
 
             aff_neg = affinity[:, :, :split_idx]   # generated + optional explicit negatives
@@ -287,8 +287,10 @@ def official_drift_target(
             f_norm_val = (total_force_R ** 2).mean()
             info[f"loss_{R}"] = f_norm_val
 
-            force_scale = torch.sqrt(torch.clamp(f_norm_val, min=1e-8))
-            force_across_R = force_across_R + total_force_R / force_scale
+            force_scale = torch.sqrt(torch.clamp(f_norm_val, min=5e-5))
+            normalized_force = total_force_R / force_scale
+            force_across_R = force_across_R + normalized_force
+            info[f"normalized_force_rms_{R}"] = (normalized_force.square().mean().sqrt())
 
         goal_scaled = old_gen_scaled + force_across_R
 

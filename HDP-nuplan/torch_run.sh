@@ -21,8 +21,8 @@ $RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 1 --standa
 --diffusion_supervision_type "x_start" \
 --normalization_file_path $FILE_PATH \
 --planner_type "drift" \
---batch_size 256 \
---ddp False \
---train_scorer False \
---train_epochs 80 \
-# --resume_model_path '/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/2026-05-27-mode23_bridge_80safe_scorer'
+--batch_size 512 \
+--ddp True \
+--train_scorer True \
+--train_epochs 30 \
+--resume_model_path '/home/syk/workspace/Planner/training_log/hyper-drift-planner-training/hyper-drift-planner-training/2026-09-16-segmode25/model_epoch_80_trainloss_0.0216.pth'
