@@ -76,7 +76,7 @@ python navsim/planning/script/run_training.py \
   agent.config.image_pretrained=true
 ```
 
-上例默认 multimodal，因此必须先生成对应 refine 文件；仅 GT 对照需追加 `agent.config.refined_supervision=none`。非 seg 对照仅改 `agent.config.is_seg_decoder=false`，其余数据、权重、batch、更新步数保持一致。评分仍使用 `run_pdm_score.py`，将 `agent.checkpoint_path` 指向新训练的完整 checkpoint，选择依据是 Select logits，不是 PDM oracle。
+上例默认 multimodal，因此必须先生成对应 refine 文件；仅 GT 对照需追加 `agent.config.refined_supervision=none`。非 seg 对照仅改 `agent.config.is_seg_decoder=false`，其余数据、权重、batch、更新步数保持一致。评分使用 `run_pdm_score.py`，将 `agent.checkpoint_path` 指向新训练的完整 checkpoint；默认依据 Select logits 选择，离线 PDM 重排可按下文单独启用。
 
 ## 验证范围
 
@@ -115,3 +115,17 @@ python navsim/planning/script/run_training.py \
 ```
 
 默认 multimodal 要求匹配的旧 refine 缓存；仅使用 GT 时追加 `agent.config.refined_supervision=none`。缓存数量按训练/验证日志过滤，以实际日志为准。开关会改变 checkpoint 结构，训练和评估加载必须使用相同设置。不要将两种设置的 checkpoint 直接用于严格续训。
+
+
+## 离线 PDM 候选选择
+
+默认 `agent.pdm_selection=false`，使用训练得到的 Select logits 选择轨迹。使用 `run_pdm_score.py` 时可追加 `agent.pdm_selection=true`，对每条候选使用相同 metric cache 和 PDM 参考轨迹逐一打分，选择最高分，分数相同选第一个。CSV 包含 `pdm_selection=True` 标记。启用开关不改变模型参数、checkpoint 或训练目标。
+
+```bash
+python "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py" \
+  train_test_split=navtest agent=drift_agent worker=ray_distributed \
+  agent.checkpoint_path="$CKPT" agent.pdm_selection=true \
+  experiment_name=drift_agent_eval_pdm_oracle
+```
+
+此选项读取 metric cache 中的环境与未来信息，是离线重排上界诊断，不代表仅凭传感器即可部署的选择器，也不代表持续重规划闭环表现。每场景需对全部候选逐一模拟评分，运行时间会增加。sensor-only submission 不支持该开关并会明确报错；直接调用 `compute_trajectory` 也不会静默退回 Select。比较不同选择器时，保持相同 checkpoint、数据、候选生成和 PDM 配置。

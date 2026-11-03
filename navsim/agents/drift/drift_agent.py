@@ -54,8 +54,12 @@ class DriftAgent(AbstractAgent):
         lr: float,
         checkpoint_path: Optional[str] = None,
         pretrained_path: Optional[str] = None,
+        pdm_selection: bool = False,
     ):
         super().__init__()
+        if not isinstance(pdm_selection, bool):
+            raise TypeError("pdm_selection must be a boolean")
+        self.requires_metric_cache = pdm_selection
         self._config = config
         self._lr = lr
         self._checkpoint_path = checkpoint_path
@@ -163,6 +167,8 @@ class DriftAgent(AbstractAgent):
 
     def compute_trajectory(self, agent_input: AgentInput) -> Trajectory:
         """Return the trajectory selected by the learned classification head."""
+        if self.requires_metric_cache:
+            raise RuntimeError("PDM selection requires metric cache; use run_pdm_score.py")
         predictions = self._compute_trajectory_outputs(agent_input)
         poses = predictions["trajectory"].squeeze(0).cpu().numpy()
         return Trajectory(poses, self._config.trajectory_sampling)

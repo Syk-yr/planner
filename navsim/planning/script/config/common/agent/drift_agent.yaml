@@ -37,6 +37,8 @@ config:
   pdm_refined_cache_path: ${oc.env:REFINED_CACHE_PATH,${oc.select:cache_path,null}}
   refined_supervision: multimodal  # none | multimodal (GT + diverse positives)
 
+# Offline PDM reranking requires metric-cache observations; not a deployable selector.
+pdm_selection: false
 checkpoint_path: null
 pretrained_path: null  # explicit partial initialization; checkpoint_path requires a full Drift checkpoint
 lr: 5e-4
