@@ -242,9 +242,9 @@ def _relaxed_cfg(cfg):
 
 def build_parser():
     p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--json-file',default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/refine_data/refine_rejected_scenes.json')
+    p.add_argument('--json-file',default='/root/planner/reverse_trajectory_scenes.json')
     p.add_argument('--input-root',default='/root/autodl-tmp/preprocess2')
-    p.add_argument('--output-dir',default='/root/autodl-tmp/preprocess_refine')
+    p.add_argument('--output-dir',default='/root/autodl-tmp/preprocess2')
     p.add_argument('--device',choices=('cuda','cpu'),default='cuda')
     p.add_argument('--gpus',default='all')
     p.add_argument('--cpu-workers',type=int,default=min(48, max(1,os.cpu_count() or 1)))
@@ -1440,8 +1440,8 @@ def run(args):
     root, out = Path(args.input_root).resolve(), Path(args.output_dir).resolve()
     if not root.is_dir():
         raise ValueError("input root must be an existing directory")
-    if root == out and not args.allow_inplace:
-        raise ValueError("input/output directories must differ; --allow-inplace is discouraged")
+    # if root == out and not args.allow_inplace:
+    #     raise ValueError("input/output directories must differ; --allow-inplace is discouraged")
     # Guard the user-selected failure-list output against accidental overwrites.
     under3_path = (Path(args.under_three_json_path).expanduser().resolve()
                    if args.under_three_json_path else (out / "refine_nonstationary_under_3.json").resolve())

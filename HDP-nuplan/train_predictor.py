@@ -1,5 +1,5 @@
 import os
-from numpy import True_
+from pathlib import Path
 import torch
 import argparse
 from torch import optim
@@ -33,14 +33,14 @@ def boolean(v):
         raise argparse.ArgumentTypeError('Boolean value expected.')
 
 def get_args():
-    # Arguments
+    project_dir = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description='Training')
     parser.add_argument('--name', type=str, help='log name (default: "hyper-diffusion-planner-training")', default="hyper-diffusion-planner-training")
     parser.add_argument('--save_dir', type=str, help='save dir for model ckpt', default=".")
 
     # Data
-    parser.add_argument('--train_set', type=str, help='path to train data', default=None)
-    parser.add_argument('--train_set_list', type=str, help='data list of train data', default=None)
+    parser.add_argument('--train_set', type=str, help='path to train data', default='/root/autodl-tmp/preprocess2')
+    parser.add_argument('--train_set_list', type=str, help='training manifest (default: dataset sibling manifest, then project preprocess2.json)', default=None)
 
     parser.add_argument('--future_len', type=int, help='number of time point', default=80)
     parser.add_argument('--time_len', type=int, help='number of time point', default=21)
@@ -61,7 +61,7 @@ def get_args():
     
     # DataLoader parameters
     parser.add_argument('--augment_prob', type=float, help='augmentation probability', default=0.5)
-    parser.add_argument('--normalization_file_path', default='normalization.json', help='filepath of normalizaiton.json', type=str)
+    parser.add_argument('--normalization_file_path', default=str(project_dir / 'normalization.json'), help='filepath of normalizaiton.json', type=str)
     parser.add_argument('--use_data_augment', default=True, type=boolean)
     parser.add_argument('--num_workers', default=20, type=int)
     parser.add_argument('--pin-mem', action='store_true', help='Pin CPU memory in DataLoader for more efficient (sometimes) transfer to GPU.')
@@ -70,9 +70,9 @@ def get_args():
     
     # Training
     parser.add_argument('--seed', type=int, help='fix random seed', default=3407)
-    parser.add_argument('--train_epochs', type=int, help='epochs of training', default=500)
+    parser.add_argument('--train_epochs', type=int, help='epochs of training', default=80)
     parser.add_argument('--save_utd', type=int, help='save frequency', default=5)
-    parser.add_argument('--batch_size', type=int, help='batch size (default: 2048)', default=2048)
+    parser.add_argument('--batch_size', type=int, help='global batch size across all processes', default=256)
     parser.add_argument('--learning_rate', type=float, help='learning rate (default: 5e-4)', default=5e-4)
     parser.add_argument('--warm_up_epoch', type=int, help='number of warm up', default=5)
     parser.add_argument('--encoder_drop_path_rate', type=float, help='encoder drop out rate', default=0.1)
@@ -101,12 +101,12 @@ def get_args():
     parser.add_argument('--planner_type', type=str, default='drift', choices=['diffusion', 'drift'])
 
     parser.add_argument('--rec_weight', type=float, default=1.0)
-    parser.add_argument('--drift_weight', type=float, default=0.05)
+    parser.add_argument('--drift_weight', type=float, default=0.03)
     parser.add_argument('--drift_rec_ratio', type=float, default=0.3)
     parser.add_argument('--temperatures', type=float, nargs='+', default=[0.02, 0.05, 0.2])
     parser.add_argument('--prior_type', type=str, default='anchor_gaussian2', help='[learned_query,anchor_gaussian,fixed_anchor,random_z]')
     
-    parser.add_argument('--anchor_path', type=str, default='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_3.pt',)
+    parser.add_argument('--anchor_path', type=str, default=str(project_dir / 'hdp_nuplan/data_process/anchor_traj_20_3.pt'),)
     parser.add_argument('--num_modes', type=int, default=20)
     parser.add_argument('--mode_cls_weight', type=float, default=0.1)
     
@@ -114,8 +114,9 @@ def get_args():
     parser.add_argument('--use_bridge_prior', type=boolean, default=True)
     parser.add_argument('--use_refine', type=boolean, default=True)
     parser.add_argument('--use_matched_loss', type=boolean, default=True, help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
+    parser.add_argument('--relaxed_wta_eps', type=float, default=0.05, help='total reconstruction weight shared by unmatched modes targeting GT')
     parser.add_argument('--matched_gt_priority', type=boolean, default=True, help='reserve the nearest GT candidate before assigning valid refines')
-    parser.add_argument('--use_drift_obj', type=boolean, default=False)
+    parser.add_argument('--use_drift_obj', type=boolean, default=True)
     parser.add_argument('--residual_drift_loss', type=boolean, default=False)
     
     parser.add_argument('--mode_refine_tau', type=float, default=0.2)
@@ -149,10 +150,8 @@ def get_args():
     parser.add_argument('--neighbor_pred_num', type=int, default=10)
 
     args = parser.parse_args()
-
     args.use_refine = bool(
         args.use_refine
-        and args.use_drift_obj
         and args.planner_type == 'drift'
         and not args.train_scorer
         and str(args.prior_type).lower() not in ('random_z', 'learned_query')
@@ -166,7 +165,10 @@ def get_args():
 def model_training(args):
 
     # init ddp
-    global_rank, rank, _ = ddp.ddp_setup_universal(True, args)
+    global_rank, rank, world_size = ddp.ddp_setup_universal(True, args)
+    args.ddp = ddp.is_dist_avail_and_initialized()
+    if args.batch_size <= 0 or args.batch_size % world_size:
+        raise ValueError(f"Global batch size {args.batch_size} must be a positive multiple of world size {world_size}")
     if args.planner_type == 'diffusion':
         args.name = "hyper-diffusion-planner-training"
     elif args.planner_type == 'drift':
@@ -185,7 +187,7 @@ def model_training(args):
             save_path = get_ckpt_dir(args.resume_model_path)
         else:
             from datetime import datetime
-            time = datetime.now().strftime("%Y-%m-%d-%H:%M:%S")
+            time = datetime.now().strftime("%Y-%m-%d-%H%M%S-%f")
 
             if args.train_scorer:
                 args.name = args.name + "-scorer"
@@ -219,7 +221,7 @@ def model_training(args):
         use_refine=args.use_refine,
     )
     train_sampler = DistributedSampler(train_set, num_replicas=ddp.get_world_size(), rank=global_rank, shuffle=True)
-    train_loader = DataLoader(train_set, sampler=train_sampler, batch_size=batch_size//ddp.get_world_size(), num_workers=args.num_workers, pin_memory=args.pin_mem, drop_last=True)
+    train_loader = DataLoader(train_set, sampler=train_sampler, batch_size=batch_size//world_size, num_workers=args.num_workers, pin_memory=args.pin_mem, drop_last=True)
    
     if global_rank == 0:
         print("Dataset Prepared: {} train data\n".format(len(train_set)))

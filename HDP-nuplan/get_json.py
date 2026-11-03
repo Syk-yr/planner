@@ -95,7 +95,7 @@ def shuffle_json_list(input_path: str, output_path: str = None) -> None:
 
     # 打乱顺序
     random.shuffle(data)
-    data=data[:100000]
+    # data=data[:100000]
 
     # 确定输出路径
     if output_path is None:
@@ -123,12 +123,29 @@ if __name__ == "__main__":
 
 
     # 使用示例
-    folder = '/home/syk/workspace/preprocess_mini'  # 例如：./myfolder 或 /home/user/docs
-    output = "/home/syk/workspace/Planner/HDP-nuplan/preprocess_mini.json"  # 输出的JSON文件名
-
-    # 获取文件名（可根据需要修改参数）
+    folder = '/root/autodl-tmp/preprocess2'  # 例如：./myfolder 或 /home/user/docs
+    output = "/root/planner/HDP-nuplan/preprocess2.json"  # 输出的JSON文件名
+    # 获取文件名
     files = get_filenames(folder, recursive=True, full_path=False)
 
-    save_to_json(files, output)
+    # 分类：npz 与 非 npz
+    npz_files = []
+    non_npz_files = []
+    for f in files:
+        if f.endswith('.npz'):
+            npz_files.append(f)
+        else:
+            non_npz_files.append(f)
+
+    # 终端输出非 npz 文件
+    if non_npz_files:
+        print(f"发现 {len(non_npz_files)} 个非 npz 文件：")
+        for f in non_npz_files:
+            print(f"  [非npz] {f}")
+    else:
+        print("未发现非 npz 文件。")
+
+    # 只把 npz 文件写入 JSON
+    save_to_json(npz_files, output)
     shuffle_json_list(output, output)
-    print(f"已提取 {len(files)} 个文件名，保存至 {output}")
+    print(f"已提取 {len(npz_files)} 个 npz 文件名，保存至 {output}")

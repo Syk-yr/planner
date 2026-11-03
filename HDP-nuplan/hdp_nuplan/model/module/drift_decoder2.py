@@ -24,8 +24,7 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
         self.use_matched_loss = bool(getattr(config, "use_matched_loss", False))
-        self.matched_drift_space = getattr(config, "matched_drift_space", "increment")
-        self.matched_drift_projection = getattr(config, "matched_drift_projection", True)
+        self.relaxed_wta_eps = float(getattr(config, "relaxed_wta_eps", 0.05))
         self.matched_gt_priority = bool(getattr(config, "matched_gt_priority", True))
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
         self.use_refine = bool(getattr(config, "use_refine", False))
@@ -662,7 +661,7 @@ class ModeDecoder23(ModeDecoder):
         rec_matched, drift, diagnostics, assignment = matched_trajectory_loss(
             pred_all, positives, weights, self._rec_matrix,
             rec_weight=(1.0 - eps) * self.rec_weight,
-            drift_weight=self.drift_weight,
+            drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
             temperatures=self.temperatures,
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
             xy_normalizer=self._state_normalizer,

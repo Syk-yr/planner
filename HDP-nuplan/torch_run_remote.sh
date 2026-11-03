@@ -12,7 +12,7 @@ FILE_PATH='/root/planner/HDP-nuplan/normalization.json'
 ACHOR_PATH='/root/planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_3.pt' # anchor file path (optional, set to "" if not used)
 ##########################
 
-$RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 1 --standalone /root/planner/HDP-nuplan/train_predictor.py \
+$RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 2 --standalone /root/planner/HDP-nuplan/train_predictor.py \
 --train_set  $TRAIN_SET_PATH \
 --train_set_list  $TRAIN_SET_LIST_PATH \
 --anchor_path $ACHOR_PATH \
@@ -21,7 +21,7 @@ $RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 1 --standa
 --diffusion_supervision_type "x_start" \
 --normalization_file_path $FILE_PATH \
 --planner_type "drift" \
---batch_size 256 \
+--batch_size 512 \
 --ddp True \
 --train_scorer False \
 --train_epochs 80 \
