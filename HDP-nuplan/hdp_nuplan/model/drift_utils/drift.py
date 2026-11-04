@@ -161,6 +161,7 @@ def official_drift_target(
     weight_pos: Optional[torch.Tensor] = None,
     weight_neg: Optional[torch.Tensor] = None,
     R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
+    *, affinity_features: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
     """
     Build the frozen official-style drifting target.
@@ -171,6 +172,9 @@ def official_drift_target(
         fixed_neg:  [B, C_n, S] or None
         weight_*:   [B, C_*] or None
         R_list:     multiple temperatures
+        affinity_features: optional [B, C_g+C_n+C_p, K] kernel coordinates,
+            in generated, fixed negative, fixed positive order. The target and
+            regression scale always use the original gen coordinates.
 
     Returns:
         target:       [B, C_g, S], in the same unscaled space as gen
@@ -239,7 +243,19 @@ def official_drift_target(
         old_gen_scaled = old_gen / scale_inputs
         targets_scaled = targets / scale_inputs
 
-        dist_normed = dist / torch.clamp(scale, min=1e-3)
+        # Separate the kernel bandwidth from the native regression scale.
+        affinity_scale = scale
+        if affinity_features is not None:
+            if (affinity_features.ndim != 3 or affinity_features.shape[:2] != targets.shape[:2]
+                    or affinity_features.shape[-1] == 0):
+                raise ValueError("affinity_features must align with all targets in [B, C_g+C_n+C_p, K]")
+            if not torch.isfinite(affinity_features).all():
+                raise ValueError("Drift affinity features must be finite")
+            features = affinity_features.float()
+            dist = _official_cdist(features[:, :C_g], features)
+            affinity_scale = (dist * targets_w[:, None, :]).mean() / targets_w.mean().clamp_min(1e-8)
+            info["affinity_scale"] = affinity_scale
+        dist_normed = dist / affinity_scale.clamp_min(1e-3)
 
         # mask self-connections in the generated block
         mask_val = 100.0

@@ -21,6 +21,7 @@ $RUN_PYTHON_PATH -m torch.distributed.run --nnodes 1 --nproc-per-node 2 --standa
 --diffusion_supervision_type "x_start" \
 --normalization_file_path $FILE_PATH \
 --planner_type "drift" \
+--use_xy_drift_affinity True \
 --batch_size 512 \
 --ddp True \
 --train_scorer False \

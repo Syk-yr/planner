@@ -1,8 +1,4 @@
-"""Matched L1 supervision with drift corrections only where objectives conflict.
-
-Every mode remains in the drifting field. Projection acts on output gradients,
-not shared parameter gradients, so planning quality must still be evaluated.
-"""
+"""Matched L1 supervision and all-candidate trajectory drifting."""
 import math
 import numpy as np
 import torch
@@ -57,11 +53,13 @@ def project_drift_conflicts(residual, rec_gradient, exact_coordinates):
 def matched_trajectory_loss(
     pred, positives, weights, rec_metric, *, rec_weight=1.0,
     drift_weight=0.05, temperatures=(0.02, 0.05, 0.2), gt_priority=True,
+    xy_affinity_normalizer=None,
 ):
     """Return rec, drift, scalar diagnostics, and the [B,P] positive-to-mode assignment.
 
-    With xy_normalizer, estimate and fit the field on cumulative metric XY.
-    Matching and conflict projection use the original normalized output coordinates.
+    With xy_affinity_normalizer, compute affinities on cumulative metric XY and
+    fit the unprojected target on normalized (dx, dy, cos, sin). Otherwise use
+    the original projected increment-space objective.
     rec_metric must be this planner's mean L1 on these coordinates.
     No epoch schedule or gradient-ratio threshold is used. Drift's existing
     coefficient remains explicit because direction and strength are distinct.
@@ -105,9 +103,6 @@ def matched_trajectory_loss(
                          * weights[:, :, None, None] * (rec_weight / size))
         rec_grad = torch.zeros_like(pred).scatter_add_(1, index, selected_grad).flatten(2)
         rec_norm = rec_grad.flatten(1).norm(dim=1)
-        exact_selected = ((selected.detach() == positives) & valid[:, :, None, None]
-                          & (time_w[None, None, :, None] > 0) & (rec_weight > 0))
-        exact = torch.zeros_like(pred, dtype=torch.long).scatter_add_(1, index, exact_selected.long()) > 0
         info = {
             'matched_gt_rec': selected_cost[:, 0].detach().mean(),
             'matched_gt_oracle_gap': (selected_cost[:, 0].detach() - gt_oracle).mean(),
@@ -130,15 +125,29 @@ def matched_trajectory_loss(
         return loss_rec, loss_drift, info, assignment
 
     gen = pred.flatten(2)
-    target, scale, drift_info = official_drift_target(
-        gen=gen, fixed_pos=positives.flatten(2), weight_pos=weights,
-        R_list=temperatures,
-    )
-    diff = (gen - target.detach()) / scale.detach()
-    projected = project_drift_conflicts(diff.detach(), rec_grad, exact.flatten(2))
-    # Change the frozen regression target, not the derivative of the projector.
-    correction = (diff.detach() - projected).detach()
-    corrected_diff = diff - correction
+    with torch.no_grad(), torch.autocast(device_type=pred.device.type, enabled=False):
+        affinity_features = None
+        if xy_affinity_normalizer is not None:
+            states = torch.cat([pred, positives.float()], dim=1)
+            metric_xy = xy_affinity_normalizer.inverse(states)[..., :2].cumsum(dim=-2)
+            affinity_features = metric_xy.flatten(2)
+        target, scale, drift_info = official_drift_target(
+            gen=gen, fixed_pos=positives.flatten(2), weight_pos=weights,
+            R_list=temperatures, affinity_features=affinity_features,
+        )
+    diff = (gen - target) / scale
+    corrected_diff = diff
+    projection_fraction = pred.new_zeros(())
+    if xy_affinity_normalizer is None:
+        exact_selected = ((selected.detach() == positives) & valid[:, :, None, None]
+                          & (time_w[None, None, :, None] > 0) & (rec_weight > 0))
+        exact = torch.zeros_like(pred, dtype=torch.long).scatter_add_(1, index, exact_selected.long()) > 0
+        projected = project_drift_conflicts(diff.detach(), rec_grad, exact.flatten(2))
+        correction = diff.detach() - projected
+        corrected_diff = diff - correction
+        matched_correction = correction.gather(1, assignment[:, :, None].expand(-1, -1, size))
+        affected = matched_correction.abs().sum(-1) > 0
+        projection_fraction = (affected & valid).sum() / valid.sum().clamp_min(1)
     loss_drift = corrected_diff.square().mean() * drift_weight
 
     with torch.no_grad():
@@ -153,8 +162,6 @@ def matched_trajectory_loss(
         grad_norm = gradient.flatten(1).norm(dim=1)
         batch_idx = torch.arange(batch, device=pred.device)
         gt_idx = assignment[:, 0]
-        matched_correction = correction.gather(1, assignment[:, :, None].expand(-1, -1, size))
-        affected = matched_correction.abs().sum(-1) > 0
         ratio = grad_norm / torch.where(rec_norm > 0, rec_norm, torch.ones_like(rec_norm))
         info.update(drift_info)
         info.update({
@@ -167,7 +174,7 @@ def matched_trajectory_loss(
             'rec_grad_cosine': cosine(gradient.flatten(1), rec_grad.flatten(1)).mean(),
             'gt_rec_grad_cosine_before': cosine(original_grad[batch_idx, gt_idx], rec_grad[batch_idx, gt_idx]).mean(),
             'gt_rec_grad_cosine': cosine(gradient[batch_idx, gt_idx], rec_grad[batch_idx, gt_idx]).mean(),
-            'projection_fraction': (affected & valid).sum() / valid.sum().clamp_min(1),
+            'projection_fraction': projection_fraction,
             'retained_grad_norm_ratio': (grad_norm / torch.where(original_norm > 0, original_norm, torch.ones_like(original_norm))).mean(),
             'scale_inputs': scale.detach(),
         })

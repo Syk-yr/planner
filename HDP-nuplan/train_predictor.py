@@ -114,6 +114,8 @@ def get_args():
     parser.add_argument('--use_bridge_prior', type=boolean, default=True)
     parser.add_argument('--use_refine', type=boolean, default=True)
     parser.add_argument('--use_matched_loss', type=boolean, default=True, help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
+    parser.add_argument('--use_xy_drift_affinity', type=boolean, default=False,
+                        help='use metric XY affinities with unprojected normalized increment targets in matched drift')
     parser.add_argument('--relaxed_wta_eps', type=float, default=0.05, help='total reconstruction weight shared by unmatched modes targeting GT')
     parser.add_argument('--matched_gt_priority', type=boolean, default=True, help='reserve the nearest GT candidate before assigning valid refines')
     parser.add_argument('--use_drift_obj', type=boolean, default=True)
