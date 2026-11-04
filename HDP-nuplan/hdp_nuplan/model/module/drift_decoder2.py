@@ -664,7 +664,7 @@ class ModeDecoder23(ModeDecoder):
             drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
             temperatures=self.temperatures,
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
-            xy_normalizer=self._state_normalizer,
+            # xy_normalizer=self._state_normalizer,
         )
 
         # 被任一有效 positive 占用的 mode。
