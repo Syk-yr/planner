@@ -3,9 +3,7 @@ import torch.nn.functional as F
 from hdp_nuplan.model.drift_utils.drift import official_drift_loss, official_drift_target
 from hdp_nuplan.model.module.utils import rerank_candidates_pdm, segment_starts, segmentize_full_modes, assemble_segments
 from hdp_nuplan.model.module.drift_transformer import DriftTransformer, DriftTransformerSegMode
-from hdp_nuplan.model.score_head import ModeARMReconstructionHead
 from hdp_nuplan.model.module.drift_decoder import ModeDecoder
-from hdp_nuplan.model.module.prediction_head import PredictionNeighborHead
 
 class ModeDecoder23(ModeDecoder):
     """
@@ -24,6 +22,7 @@ class ModeDecoder23(ModeDecoder):
         self.attn_dist_clip = float(getattr(config, "attn_dist_clip", 5.0))
         self.use_drift_obj = bool(getattr(config, "use_drift_obj", True))
         self.use_matched_loss = bool(getattr(config, "use_matched_loss", False))
+        self.use_xy_drift_affinity = getattr(config, "use_xy_drift_affinity", False)
         self.relaxed_wta_eps = float(getattr(config, "relaxed_wta_eps", 0.05))
         self.matched_gt_priority = bool(getattr(config, "matched_gt_priority", True))
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
@@ -664,7 +663,7 @@ class ModeDecoder23(ModeDecoder):
             drift_weight=self.drift_weight if self.use_drift_obj else 0.0,
             temperatures=self.temperatures,
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
-            # xy_normalizer=self._state_normalizer,
+            xy_affinity_normalizer=self._state_normalizer if self.use_xy_drift_affinity else None,
         )
 
         # 被任一有效 positive 占用的 mode。
