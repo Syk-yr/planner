@@ -162,6 +162,7 @@ def official_drift_target(
     weight_neg: Optional[torch.Tensor] = None,
     R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
     *, affinity_features: Optional[torch.Tensor] = None,
+    drift_step_scale: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, torch.Tensor]]:
     """
     Build the frozen official-style drifting target.
@@ -308,7 +309,11 @@ def official_drift_target(
             force_across_R = force_across_R + normalized_force
             info[f"normalized_force_rms_{R}"] = (normalized_force.square().mean().sqrt())
 
-        goal_scaled = old_gen_scaled + force_across_R
+        if not math.isfinite(float(drift_step_scale)) or float(drift_step_scale) < 0:
+            raise ValueError(f"drift_step_scale must be finite and >= 0, got {drift_step_scale}")
+        lambda_eff = float(drift_step_scale)
+        goal_scaled = old_gen_scaled + lambda_eff * force_across_R
+        info["lambda_eff"] = gen.new_tensor(lambda_eff)
 
         target = goal_scaled * scale_inputs
 
