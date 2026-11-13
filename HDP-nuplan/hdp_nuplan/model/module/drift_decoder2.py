@@ -28,6 +28,7 @@ class ModeDecoder23(ModeDecoder):
         self.matched_gt_priority = bool(getattr(config, "matched_gt_priority", True))
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
         self.use_refine = bool(getattr(config, "use_refine", False))
+        self.refine_num = int(getattr(config, "refine_num", -1))
         self.abs_drift_gate_strength = float(getattr(config, "abs_drift_gate_strength", 0.25))
         # -------------------------------------------------
         # Bridge residual drifting configs
@@ -124,6 +125,21 @@ class ModeDecoder23(ModeDecoder):
         # Even a completely invalid slot must never contaminate the transport
         # field through NaNs: replace it by GT, but give it ZERO weight.
         refined_norm = torch.where(valid[:, :, None, None], refined_norm, gt_norm[:, None])
+        refine_num = int(getattr(self, "refine_num", -1))
+        if refine_num < -1:
+            raise ValueError(f"refine_num must be -1 or >= 0, got {refine_num}")
+        # GT-only ablation.
+        if refine_num == 0:
+            return gt_norm[:, None], None, {}
+
+        if refine_num > 0 and R > refine_num:
+            order = torch.argsort((~valid).to(torch.int64),dim=1,stable=True,)
+            order = order[:, :refine_num]
+            gather_idx = order[:, :, None, None].expand(-1, -1, T, D)
+            refined_norm = refined_norm.gather(dim=1,index=gather_idx,)
+            # Gather corresponding validity masks.
+            valid = valid.gather(dim=1,index=order,)
+            R = refined_norm.shape[1]
         n_valid = valid.sum(dim=1)
 
         if not bool(valid.any().item()):
@@ -146,7 +162,7 @@ class ModeDecoder23(ModeDecoder):
         positives = torch.cat([gt_norm[:, None], refined_norm], dim=1)
         stats = {
             "refine_valid_count": n_valid.float().mean().detach(),
-            "refine_active_fraction": valid.any(dim=1).float().mean().detach(),
+            "refine_active_fraction": has_refined.float().mean().detach(),
             "refine_gt_mass": gt_mass.mean().detach(),
             "refine_total_mass": refine_mass_per_slot.sum(dim=1).mean().detach(),
         }

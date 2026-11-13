@@ -113,6 +113,7 @@ def get_args():
     parser.add_argument('--is_mode_decoder', type=boolean, default=True)
     parser.add_argument('--use_bridge_prior', type=boolean, default=True)
     parser.add_argument('--use_refine', type=boolean, default=True)
+    parser.add_argument('--refine_num', type=int, default=-1)
     parser.add_argument('--use_matched_loss', type=boolean, default=True, help='one-to-one GT/refine reconstruction + all-mode drifting; False keeps the original loss')
     parser.add_argument('--drift_step_scale', type=float, default=1.0,
                         help='effective drift target step scale (lambda_eff); 1.0 = legacy behaviour')
