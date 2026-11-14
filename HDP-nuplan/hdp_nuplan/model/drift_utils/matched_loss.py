@@ -54,7 +54,7 @@ def matched_trajectory_loss(
     pred, positives, weights, rec_metric, *, rec_weight=1.0,
     drift_weight=0.05, temperatures=(0.02, 0.05, 0.2), gt_priority=True,
     xy_affinity_normalizer=None,
-    drift_step_scale=1.0,
+    drift_step_scale=1.0, drift_positives=None, drift_weights=None,
 ):
     """Return rec, drift, scalar diagnostics, and the [B,P] positive-to-mode assignment.
 
@@ -125,15 +125,20 @@ def matched_trajectory_loss(
     if drift_weight == 0:
         return loss_rec, loss_drift, info, assignment
 
+    # Matching and reconstruction use positives; the drift field can use a separate bank.
+    if drift_positives is None:
+        drift_positives, drift_weights = positives, weights
+    elif drift_weights is None:
+        raise ValueError("drift_weights is required with drift_positives")
     gen = pred.flatten(2)
     with torch.no_grad(), torch.autocast(device_type=pred.device.type, enabled=False):
         affinity_features = None
         if xy_affinity_normalizer is not None:
-            states = torch.cat([pred, positives.float()], dim=1)
+            states = torch.cat([pred, drift_positives.float()], dim=1)
             metric_xy = xy_affinity_normalizer.inverse(states)[..., :2].cumsum(dim=-2)
             affinity_features = metric_xy.flatten(2)
         target, scale, drift_info = official_drift_target(
-            gen=gen, fixed_pos=positives.flatten(2), weight_pos=weights,
+            gen=gen, fixed_pos=drift_positives.flatten(2), weight_pos=drift_weights,
             R_list=temperatures, affinity_features=affinity_features,
             drift_step_scale=drift_step_scale,
         )
@@ -169,10 +174,10 @@ def matched_trajectory_loss(
         info.update({
             'raw': diff.detach().square().mean(),
             'raw_unscaled': diff.detach().square().mean() / max(float(drift_step_scale) ** 2, 1e-12),
-            'target_dd': (torch.cdist(target, positives.flatten(2)).min(-1).values
-                          - torch.cdist(gen, positives.flatten(2)).min(-1).values).mean(),
-            'target_closer_frac': (torch.cdist(target, positives.flatten(2)).min(-1).values
-                                   < torch.cdist(gen, positives.flatten(2)).min(-1).values).float().mean(),
+            'target_dd': (torch.cdist(target, drift_positives.flatten(2)).min(-1).values
+                          - torch.cdist(gen, drift_positives.flatten(2)).min(-1).values).mean(),
+            'target_closer_frac': (torch.cdist(target, drift_positives.flatten(2)).min(-1).values
+                                   < torch.cdist(gen, drift_positives.flatten(2)).min(-1).values).float().mean(),
             'projected_raw': corrected_diff.detach().square().mean(),
             'effective_weight': pred.new_tensor(drift_weight),
             'output_grad_norm': grad_norm.mean(),

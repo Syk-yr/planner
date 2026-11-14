@@ -332,6 +332,7 @@ def official_drift_loss(
     weight_pos: Optional[torch.Tensor] = None,
     weight_neg: Optional[torch.Tensor] = None,
     R_list: Tuple[float, ...] = (0.02, 0.05, 0.2),
+    *, affinity_features: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     """
     Official-style drifting loss.
@@ -357,6 +358,7 @@ def official_drift_loss(
         weight_pos=weight_pos,
         weight_neg=weight_neg,
         R_list=R_list,
+        affinity_features=affinity_features,
     )
 
     # optimize toward the frozen drifted target

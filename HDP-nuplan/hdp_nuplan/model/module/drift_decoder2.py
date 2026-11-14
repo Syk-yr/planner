@@ -29,6 +29,7 @@ class ModeDecoder23(ModeDecoder):
         # Master switch; default OFF, regardless of presence of NPZ extra fields.
         self.use_refine = bool(getattr(config, "use_refine", False))
         self.refine_num = int(getattr(config, "refine_num", -1))
+        self.use_anchor_drift = bool(getattr(config, "use_anchor_drift", False))
         self.abs_drift_gate_strength = float(getattr(config, "abs_drift_gate_strength", 0.25))
         # -------------------------------------------------
         # Bridge residual drifting configs
@@ -102,9 +103,10 @@ class ModeDecoder23(ModeDecoder):
         gt_norm: torch.Tensor,
         refined_norm: torch.Tensor = None,
         refined_valid_mask: torch.Tensor = None,
+        force: bool = False,
     ):
         B, T, D = gt_norm.shape
-        if not bool(getattr(self, "use_refine", False)):
+        if not force and not bool(getattr(self, "use_refine", False)):
             return gt_norm[:, None], None, {}
         if refined_norm is None or refined_valid_mask is None:
             return gt_norm[:, None], None, {}
@@ -168,6 +170,31 @@ class ModeDecoder23(ModeDecoder):
         }
         return positives, weights, stats
 
+    @torch.no_grad()
+    def _sampled_anchor_positive_inputs(self, gt_norm, anchor_prior_all):
+        """Select sampled priors by cumulative XY distance and interpolate with GT."""
+        if anchor_prior_all is None:
+            raise ValueError("sampled anchor prior is required for anchor drift positives")
+        count = self.refine_num
+        if count < -1:
+            raise ValueError(f"refine_num must be -1 or >= 0, got {count}")
+        count = anchor_prior_all.size(1) if count == -1 else min(count, anchor_prior_all.size(1))
+
+        anchor_xy = self._postprocess_prediction(anchor_prior_all.float())[..., :2]
+        gt_xy = self._postprocess_prediction(gt_norm.float())[..., :2]
+        distances = (anchor_xy - gt_xy[:, None]).abs().sum(-1).mean(-1)
+        valid = torch.isfinite(distances) & torch.isfinite(anchor_prior_all).all(dim=(-2, -1))
+        distances = distances.masked_fill(~valid, torch.finfo(distances.dtype).max)
+        nearest, indices = distances.topk(count, dim=1, largest=False)
+        tau = self.mode_refine_tau
+        if tau <= 0:
+            raise ValueError("mode_refine_tau must be positive for anchor drift")
+        # For softmax(-D/tau), omega / max(omega) = exp(-(D - min(D)) / tau).
+        alpha = (-(nearest - nearest[:, :1]) / tau).exp()
+        anchors = self._gather_candidates(anchor_prior_all.float(), indices)
+        references = torch.lerp(gt_norm.float()[:, None], anchors, alpha[:, :, None, None])
+        return references, valid.gather(1, indices)
+
     def _residual_drift_positive_set(
         self,
         prior: torch.Tensor,
@@ -175,13 +202,16 @@ class ModeDecoder23(ModeDecoder):
         refined_norm: torch.Tensor = None,
         refined_valid_mask: torch.Tensor = None,
         candidate_weights: torch.Tensor = None,
+        drift_bank=None,
     ):
         """Express every positive trajectory relative to each mode's prior.
 
         prior: [B,K,T,4], candidate_weights: [B,K] or None.
         Returns fixed_pos [B,K*P,T*4] and normalized weight_pos [B,K*P].
         """
-        positives, pos_w, logs = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
+        if drift_bank is None:
+            drift_bank = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
+        positives, pos_w, logs = drift_bank
         B, K, T, D = prior.shape
         if pos_w is None:
             residual_pos = (gt_norm[:, None] - prior).reshape(B, K, T * D)
@@ -193,82 +223,6 @@ class ModeDecoder23(ModeDecoder):
         weight_pos = (candidate_weights[:, :, None] * pos_w[:, None]).reshape(B, K * P)
         return residual_pos, weight_pos, logs
 
-    def _compute_top_residual_drift_loss(
-        self,
-        pred_all: torch.Tensor,      # [B, M, T, 4]
-        prior_all: torch.Tensor,     # [B, M, T, 4]
-        gt_norm: torch.Tensor,       # [B, T, 4]
-        mode_rec_all: torch.Tensor,  # [B, M], clean anchor-to-GT distance
-        loss_ego_rec: torch.Tensor,
-        refined_norm: torch.Tensor = None,
-        refined_valid_mask: torch.Tensor = None,
-    ):
-        B, M, T, D = pred_all.shape
-        S = T * D
-
-        # Keep top-1 responsible mode for reconstruction, but run official
-        # drifting on a local top-K candidate set to preserve distribution forces.
-        topk = min(max(2, len(self.temperatures) + 1), M)
-        topk_idx = mode_rec_all.detach().topk(topk, dim=1, largest=False).indices
-        top1_idx = topk_idx[:, :1]
-
-        pred_k = self._gather_candidates(pred_all, topk_idx)      # [B, K, T, 4]
-        prior_k = self._gather_candidates(prior_all, topk_idx)    # [B, K, T, 4]
-
-        residual_gen = (pred_k - prior_k).reshape(B, topk, S)     # [B, K, S]
-        topk_dist = mode_rec_all.gather(1, topk_idx)
-        tau = max(float(self.mode_refine_tau), 1e-6)
-        topk_responsibility = torch.softmax(-topk_dist.detach() / tau, dim=1)
-        residual_pos, weight_pos, refine_info = self._residual_drift_positive_set(
-            prior=prior_k, gt_norm=gt_norm,
-            refined_norm=refined_norm, refined_valid_mask=refined_valid_mask,
-            candidate_weights=topk_responsibility,
-        )
-
-        loss_drift_vec, drift_info = official_drift_loss(
-            gen=residual_gen,
-            fixed_pos=residual_pos,
-            fixed_neg=None,
-            weight_gen=None,
-            weight_pos=weight_pos,
-            weight_neg=None,
-            R_list=self.temperatures,
-        )
-
-        raw_drift = loss_drift_vec.mean()
-
-        if self.drift_rec_ratio is None:
-            drift_weight = self.drift_weight
-        else:
-            target_ratio = float(self.drift_rec_ratio)
-            base_weight = float(self.drift_weight)
-            dynamic_weight = target_ratio * (
-                loss_ego_rec.detach() / (raw_drift.detach() + 1e-8)
-            )
-            drift_weight = max(min(base_weight, float(dynamic_weight.item())), 0.002)
-
-        loss_drift = raw_drift * drift_weight
-
-        if isinstance(drift_info, dict):
-            drift_info.update(refine_info)
-            top1_mode_rec = mode_rec_all.gather(1, top1_idx).mean()
-            drift_info.update(
-                {
-                    "meanfuser_topk_raw": raw_drift.detach(),
-                    "meanfuser_topk": torch.tensor(float(topk), device=pred_all.device),
-                    "meanfuser_top1_mode_rec": top1_mode_rec.detach(),
-                    "meanfuser_topk_gen_norm": residual_gen.norm(dim=-1).mean().detach(),
-                    "meanfuser_topk_pos_norm": residual_pos.norm(dim=-1).mean().detach(),
-                    "meanfuser_topk_gap": (residual_gen - (gt_norm[:, None] - prior_k).reshape(B, topk, S)).abs().mean().detach(),
-                    "meanfuser_topk_pos_entropy": (
-                        -(weight_pos * weight_pos.clamp_min(1e-8).log()).sum(dim=1).mean()
-                    ).detach(),
-                }
-            )
-
-        return loss_drift, drift_weight, drift_info, top1_idx
-
-    
     def _compute_joint_residual_drift_loss(
         self,
         pred_all: torch.Tensor,      # [B, M, T, 4]
@@ -277,6 +231,7 @@ class ModeDecoder23(ModeDecoder):
         loss_ego_rec: torch.Tensor,
         refined_norm: torch.Tensor = None,
         refined_valid_mask: torch.Tensor = None,
+        drift_bank=None,
     ):
         """
         Joint residual drifting for Anchor-Gaussian prior.
@@ -294,9 +249,14 @@ class ModeDecoder23(ModeDecoder):
         residual_gen = (pred_all - prior_all).reshape(B, M, S)          # [B, M, S]
         residual_pos, weight_pos, refine_info = self._residual_drift_positive_set(
             prior=prior_all, gt_norm=gt_norm,
-            refined_norm=refined_norm, refined_valid_mask=refined_valid_mask,
+            refined_norm=refined_norm, refined_valid_mask=refined_valid_mask, drift_bank=drift_bank,
         )
 
+        affinity_features = None
+        if drift_bank is not None:
+            pred_xy = self._postprocess_prediction(pred_all.detach().float())[..., :2].flatten(2)
+            pos_xy = self._postprocess_prediction(drift_bank[0].float())[..., :2].flatten(2)
+            affinity_features = torch.cat([pred_xy, pos_xy.repeat(1, M, 1)], dim=1)
         loss_drift_vec, drift_info = official_drift_loss(
             gen=residual_gen,
             fixed_pos=residual_pos,
@@ -305,6 +265,7 @@ class ModeDecoder23(ModeDecoder):
             weight_pos=weight_pos,
             weight_neg=None,
             R_list=self.temperatures,
+            affinity_features=affinity_features,
         )
 
         raw_drift = loss_drift_vec.mean()
@@ -343,6 +304,7 @@ class ModeDecoder23(ModeDecoder):
         mode_weight: torch.Tensor = None,  # [B, M], detached GT responsibility
         refined_norm: torch.Tensor = None,
         refined_valid_mask: torch.Tensor = None,
+        drift_bank=None,
     ):
         """Official drifting field in prediction space, with soft gradient gating.
 
@@ -353,9 +315,13 @@ class ModeDecoder23(ModeDecoder):
         B, M, T, D = pred_all.shape
         S = T * D
         gen = pred_all.reshape(B, M, S)
-        positive_bank, weight_pos, refine_info = self._drift_positive_bank(
-            gt_norm, refined_norm, refined_valid_mask,
-        )
+        affinity_features = None
+        if drift_bank is None:
+            drift_bank = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
+        else:
+            states = torch.cat([pred_all.detach(), drift_bank[0]], dim=1)
+            affinity_features = self._postprocess_prediction(states.float())[..., :2].flatten(2)
+        positive_bank, weight_pos, refine_info = drift_bank
         fixed_pos = positive_bank.reshape(B, positive_bank.shape[1], S)
 
         # Keep the original official force and stop-gradient target unchanged.
@@ -367,11 +333,12 @@ class ModeDecoder23(ModeDecoder):
             weight_pos=weight_pos,
             weight_neg=None,
             R_list=self.temperatures,
+            affinity_features=affinity_features,
         )
         scale_inputs = scale_inputs.detach()
         per_mode_loss = (gen.float() / scale_inputs - (target / scale_inputs).detach()).square().mean(dim=-1)  # [B, M]
 
-        # Default: identical to official_drift_loss() under uniform weights.
+
         weight = torch.full_like(per_mode_loss, 1.0 / M)
         if mode_weight is not None:
             if mode_weight.shape != (B, M):
@@ -665,7 +632,7 @@ class ModeDecoder23(ModeDecoder):
         return dist
 
 
-    def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None):
+    def _compute_matched_loss(self, pred_all, gt_norm, refined_norm=None, refined_valid_mask=None, drift_bank=None):
         from hdp_nuplan.model.drift_utils.matched_loss import matched_trajectory_loss
 
         positives, weights, info = self._drift_positive_bank(gt_norm, refined_norm, refined_valid_mask)
@@ -673,7 +640,12 @@ class ModeDecoder23(ModeDecoder):
             weights = positives.new_ones(positives.shape[:2])
         eps = float(getattr(self, "relaxed_wta_eps", 0.05))
 
-        # Relaxed WTA：matched 部分权重为 (1 - eps)。
+        # Reconstruction and projection stay tied to the original labels.
+        drift_pos, drift_weights = None, None
+        if drift_bank is not None:
+            drift_pos, drift_weights, _ = drift_bank
+            if drift_weights is None:
+                drift_weights = drift_pos.new_ones(drift_pos.shape[:2])
         rec_matched, drift, diagnostics, assignment = matched_trajectory_loss(
             pred_all, positives, weights, self._rec_matrix,
             rec_weight=(1.0 - eps) * self.rec_weight,
@@ -682,6 +654,7 @@ class ModeDecoder23(ModeDecoder):
             gt_priority=bool(getattr(self, "matched_gt_priority", True)),
             xy_affinity_normalizer=self._state_normalizer if self.use_xy_drift_affinity else None,
             drift_step_scale=self.drift_step_scale,
+            drift_positives=drift_pos, drift_weights=drift_weights,
         )
 
         # 被任一有效 positive 占用的 mode。
@@ -724,9 +697,13 @@ class ModeDecoder23(ModeDecoder):
         prior_rec_all = self._rec_matrix(prior_all, gt_expand)
         pred_rec_all = self._rec_matrix(pred_all, gt_expand)
         matched_gt_idx = None
+        drift_bank = None
+        if self.use_drift_obj and self.use_anchor_drift and self.use_xy_drift_affinity:
+            references, valid = self._sampled_anchor_positive_inputs(gt_norm, anchor_prior_all)
+            drift_bank = self._drift_positive_bank(gt_norm, references, valid, force=True)
         if self.use_matched_loss:
             loss_ego_rec, loss_drift, drift_info, matched_gt_idx = self._compute_matched_loss(
-                pred_all, gt_norm, refined_norm, refined_valid_mask
+                pred_all, gt_norm, refined_norm, refined_valid_mask, drift_bank
             )
             drift_weight = drift_info["effective_weight"]
         else:
@@ -753,6 +730,7 @@ class ModeDecoder23(ModeDecoder):
                         loss_ego_rec=loss_ego_rec,
                         refined_norm=refined_norm,
                         refined_valid_mask=refined_valid_mask,
+                        drift_bank=drift_bank,
                     )
                 else:
                     loss_drift, drift_weight, drift_info = self._compute_absolute_joint_drift_loss(
@@ -762,6 +740,7 @@ class ModeDecoder23(ModeDecoder):
                         mode_weight=rec_w if self.prior_type == "anchor_gaussian2" else None,
                         refined_norm=refined_norm,
                         refined_valid_mask=refined_valid_mask,
+                        drift_bank=drift_bank,
                     )
 
         # 6) Segment consistency, only for SegModeDecoder3

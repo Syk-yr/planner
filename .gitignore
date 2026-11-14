@@ -10,3 +10,5 @@ vis/*
 __pycache__
 runtime_benchmark/results/*
 video/*
+2026*
+_remote/*
