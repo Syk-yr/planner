@@ -1,0 +1,200 @@
+"""NAVSIM adapter for the independent four-camera Drift planner."""
+import math
+from pathlib import Path
+
+import torch
+
+from navsim.agents.abstract_agent import AbstractAgent
+from navsim.common.dataclasses import SensorConfig, Trajectory
+from navsim.planning.training.abstract_feature_target_builder import AbstractTargetBuilder
+
+from .dino_drift_config import DinoDriftConfig
+from .training import TrainableEMA, WarmupCosine, SetScheduleDuration, optimizer_groups
+from .dino_drift_features import DinoDriftFeatureBuilder, DinoDriftTargetBuilder, DinoDriftTeacherTargetBuilder
+
+
+class _CachedPdmTarget(AbstractTargetBuilder):
+    def __init__(self, config):
+        self.config = config
+
+    def get_unique_name(self):
+        return "pdm_refined_target_v3_8x0.5_k8"
+
+    def compute_targets(self, scene):
+        from navsim.planning.training.dataset import load_feature_target_from_pickle
+        root = self.config.pdm_refined_cache_path or self.config.feature_cache_path
+        if not root:
+            raise ValueError("offline_pdm requires a root containing the existing eight-pose PDM target caches")
+        metadata = scene.scene_metadata
+        path = Path(root) / metadata.log_name / metadata.initial_token / (self.get_unique_name() + ".gz")
+        payload = load_feature_target_from_pickle(path)
+        poses, valid = payload["refined_trajectories"], payload["refined_trajectories_valid"]
+        if poses.shape != (8, 8, 3) or valid.shape != (8,) or not poses[valid.bool()].isfinite().all():
+            raise ValueError(f"Invalid padded eight-pose PDM targets in {path}")
+        return payload
+
+
+def _model_keys(state):
+    trimmed = {}
+    for name, value in state.items():
+        while name.startswith(("module.", "agent.", "_model.")):
+            name = name.split(".", 1)[1]
+        trimmed[name] = value
+    return trimmed
+
+
+class DinoDriftAgent(AbstractAgent):
+    def __init__(self, config: DinoDriftConfig, builders_only=False, pdm_selection=False,
+                 teacher_selection=False, checkpoint_path=None, resume_path=None, lr=2e-4):
+        # NAVSIM's evaluation-only scene interface excludes teacher diagnostics from sensor-only submissions.
+        super().__init__(requires_scene=teacher_selection)
+        self.config = config
+        self.builders_only = builders_only
+        self.requires_metric_cache = pdm_selection
+        self.teacher_selection = teacher_selection
+        self.checkpoint_path = checkpoint_path
+        if not math.isfinite(lr) or lr <= 0:
+            raise ValueError("lr must be positive and finite")
+        self.lr = lr
+        self._loaded_path = None
+        self._legacy_optimizer = False
+        if pdm_selection and teacher_selection:
+            raise ValueError("Choose the PDM oracle or the teacher for this evaluation")
+        self._teacher = None
+        self._model = None
+        if not builders_only:
+            from .dino_drift_model import DinoDriftModel
+            if checkpoint_path or resume_path:
+                self._load_checkpoint(resume_path or checkpoint_path, resume=bool(resume_path))
+            elif config.visual_init_mode == "dinov2" or config.visual_pretrained_ckpt or config.teacher_checkpoint_path:
+                self._model = DinoDriftModel(config)
+            # Deployment code may set checkpoint_path immediately before initialize().
+
+    def name(self):
+        return type(self).__name__
+
+    def _load_checkpoint(self, path, *, resume=False):
+        from dataclasses import replace
+        from .dino_drift_model import DinoDriftModel
+
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+        raw = _model_keys(checkpoint.get("state_dict", checkpoint))
+        legacy = "decoder.context.query.weight" in raw
+        if legacy and self.config.selector_type == "anchor_cls" and self.config.use_aux_quality_loss is None:
+            self.config = replace(self.config, use_aux_quality_loss=any(key.startswith("selector.") for key in raw))
+        self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy)
+        if resume:
+            # Lightning restores live weights, optimizer, scheduler, and callback state together.
+            self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
+                                          len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
+            return
+        if self.config.use_ema and "ema_state_dict" in checkpoint:
+            ema = _model_keys(checkpoint["ema_state_dict"])
+            learned = {name for name, p in self._model.named_parameters() if p.requires_grad}
+            if ema.keys() != raw.keys() and ema.keys() != learned:
+                raise ValueError("Incomplete student EMA checkpoint")
+            raw.update(ema)
+        self._model.load_state_dict(raw, strict=True)
+        self._loaded_path = str(path)
+
+    def initialize(self):
+        if self.builders_only or not self.checkpoint_path:
+            raise ValueError("NAVSIM evaluation requires a trained DinoDrift checkpoint_path")
+        if self._loaded_path != str(self.checkpoint_path):
+            self._load_checkpoint(self.checkpoint_path)
+        self.eval()
+        if torch.cuda.is_available():
+            self.to(torch.device("cuda", torch.cuda.current_device()))
+
+    def get_sensor_config(self):
+        if self.builders_only and not self.config.cache_features_enabled and self.config.feature_cache_path:
+            return SensorConfig.build_no_sensors()
+        return SensorConfig(cam_f0=[3], cam_b0=[3], cam_l0=[3], cam_r0=[3],
+                            cam_l1=False, cam_l2=False, cam_r1=False, cam_r2=False, lidar_pc=False)
+
+    def get_feature_builders(self):
+        if self.builders_only and not self.config.cache_features_enabled:
+            return []
+        return [DinoDriftFeatureBuilder(self.config)]
+
+    def get_target_builders(self):
+        cfg = self.config
+        targets = []
+        if not self.builders_only or cfg.cache_features_enabled:
+            targets.append(DinoDriftTargetBuilder())
+        if cfg.supervision_mode == "offline_pdm":
+            targets.append(_CachedPdmTarget(cfg))
+        need_native = cfg.need_native_labels and not cfg.full_online
+        if need_native and (not self.builders_only or cfg.cache_teacher_targets):
+            targets.append(DinoDriftTeacherTargetBuilder(cfg))
+        if cfg.snapshot_tag and (self.builders_only or cfg.use_quality):
+            targets.append(DinoDriftTeacherTargetBuilder(cfg, snapshot=True))
+        if self.builders_only and not targets and not self.get_feature_builders():
+            raise ValueError("No feature or target builder enabled for this cache pass")
+        return targets
+
+    def forward(self, features, targets=None):
+        if self._model is None:
+            raise RuntimeError("Planning requires initialized student weights or a configured visual initialization checkpoint")
+        needs_teacher = targets is not None and (
+            self.config.online_native_labels or self.config.score_student_online(self.training))
+        eval_teacher = targets is None and self.teacher_selection
+        if (needs_teacher or eval_teacher) and self._teacher is None:
+            from .teacher_adapter import TeacherAdapter
+            self._teacher = TeacherAdapter(self.config)
+        return self._model(features, targets, self._teacher, teacher_selection=eval_teacher)
+
+    def compute_loss(self, features, targets, predictions):
+        return predictions["losses"]
+
+    @torch.no_grad()
+    def _predict(self, agent_input):
+        if self._model is None:
+            raise RuntimeError("Initialize the agent with a trained student checkpoint before inference")
+        self.eval()
+        device = next(self._model.parameters()).device
+        features = DinoDriftFeatureBuilder(self.config).compute_features(agent_input)
+        return self.forward({k: v.unsqueeze(0).to(device) for k, v in features.items()})
+
+    def _trajectory(self, poses):
+        sampling = self.config.trajectory_sampling
+        return Trajectory(poses, sampling) if sampling is not None else Trajectory(poses)
+
+    def compute_trajectory(self, agent_input, scene=None):
+        if self.requires_metric_cache:
+            raise RuntimeError("PDM oracle evaluation requires compute_trajectory_candidates and the metric cache")
+        if self.teacher_selection and scene is None:
+            raise RuntimeError("Teacher reranking is available only in offline scene evaluation")
+        poses = self._predict(agent_input)["trajectory"][0].float().cpu().numpy()
+        return self._trajectory(poses)
+
+    def compute_trajectory_candidates(self, agent_input):
+        poses = self._predict(agent_input)["trajectory_candidates"][0].float().cpu().numpy()
+        return [self._trajectory(p) for p in poses]
+
+    def get_optimizers(self):
+        if self._model is None:
+            raise ValueError("Set a visual initialization or student checkpoint before training")
+        if not self._legacy_optimizer:
+            groups = optimizer_groups(self._model, self.lr, self.config)
+            optimizer = torch.optim.AdamW(groups, lr=self.lr)
+            scheduler = WarmupCosine(optimizer, min(1., 1e-6 / self.lr))
+            return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        # Pre-migration Lightning optimizer states have a single group and an epoch schedule.
+        optimizer = torch.optim.AdamW((p for p in self.parameters() if p.requires_grad),
+                                      lr=self.lr, weight_decay=self.config.weight_decay)
+        epochs = max(1, self.config.train_epochs)
+        warm = min(self.config.warm_up_epoch, epochs)
+        floor = min(1., 1e-6 / self.lr)
+        def factor(epoch):
+            if epoch < warm:
+                return (epoch + 1) / warm
+            progress = min(1., (epoch - warm) / max(1, epochs - warm))
+            return floor + (1 - floor) * (1 + math.cos(math.pi * progress)) / 2
+        return {"optimizer": optimizer, "lr_scheduler": torch.optim.lr_scheduler.LambdaLR(optimizer, factor)}
+
+    def get_training_callbacks(self):
+        callbacks = [] if self._legacy_optimizer else [SetScheduleDuration()]
+        if self.config.use_ema:
+            callbacks.append(TrainableEMA())
+        return callbacks

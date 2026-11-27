@@ -1,0 +1,80 @@
+_target_: navsim.agents.dino_drift.dino_drift_agent.DinoDriftAgent
+_convert_: 'all'
+
+config:
+  _target_: navsim.agents.dino_drift.dino_drift_config.DinoDriftConfig
+  _convert_: 'all'
+
+  trajectory_sampling:
+    _target_: nuplan.planning.simulation.trajectory.trajectory_sampling.TrajectorySampling
+    _convert_: 'all'
+    time_horizon: 4
+    interval_length: 0.5
+  camera_names: ['cam_f0', 'cam_b0', 'cam_l0', 'cam_r0']
+  image_size: [1148, 672]
+  backbone_name: 'timm/vit_small_patch14_reg4_dinov2.lvd142m'
+  dino_weights_path: ${oc.env:DINO_WEIGHTS,null}
+  visual_init_mode: 'world4scorer'
+  visual_pretrained_ckpt: ${oc.env:W4S_CKPT,null}
+  use_lora: true
+  lora_rank: 32
+  num_scene_tokens_per_cam: 16
+  scene_dim: 256
+  use_grid_mask: true
+  ego_dim: 11
+  save_calibration: true
+  full_history_status: false
+  anchor_path: null
+  hidden_dim: 192
+  decoder_depth: 3
+  num_heads: 6
+  num_modes: 20
+  is_seg_decoder: true
+  action_len: 4
+  action_overlap: 2
+  prior_context_type: 'token_cross_attn'
+  supervision_mode: 'offline_teacher'
+  online_teacher_mode: 'off'
+  teacher_device: auto
+  teacher_cache_tag: null
+  pdm_refined_cache_path: null
+  snapshot_tag: null
+  snapshot_checkpoint_path: null
+  teacher_type: 'world4scorer'
+  teacher_checkpoint_path: ${oc.env:W4S_CKPT,null}
+  cache_features_enabled: true
+  feature_cache_path: ${oc.select:cache_path,null}
+  cache_teacher_targets: true
+  max_teacher_positives: 8
+  gt_majority_mass: 0.6
+  positive_weight_mode: 'utility_softmax'
+  positive_temperature: 1.0
+  max_step_distance: 15.0
+  max_speed_change: 6.0
+  gate_nc: 0.90
+  gate_dac: 0.90
+  gate_ttc: 0.80
+  gate_ddc: 0.85
+  min_pairwise_distance: 0.25
+  selector_type: 'drivor_quality'
+  selector_num_layers: 2
+  use_aux_quality_loss: null
+  validate_student_scores: false
+  rec_weight: 1.0
+  drift_weight: 0.05
+  consistency_weight: 0.1
+  quality_weight: 1.0
+  anchor_cls_weight: 6.0
+  temperatures: [0.02, 0.05, 0.2]
+  train_epochs: ${oc.select:trainer.params.max_epochs,20}
+  warm_up_epoch: null
+  visual_lr_multiplier: 0.5
+  weight_decay: 1e-4
+  use_ema: true
+
+builders_only: false
+pdm_selection: false
+teacher_selection: false
+checkpoint_path: null
+resume_path: ${oc.select:ckpt_path,null}
+lr: 2e-4
