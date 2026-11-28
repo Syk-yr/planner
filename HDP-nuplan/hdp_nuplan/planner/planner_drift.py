@@ -29,6 +29,20 @@ from hdp_nuplan.planner.pdm_score.utils.pdm_array_representation import local_xy
 from hdp_nuplan.planner.refine import ExternalSTRPDMRefiner
 from hdp_nuplan.model.score_head import Mode_Scorer, PDM_Mode_Scorer, Safety_Gated_Mode_Scorer
 from copy import deepcopy
+from dataclasses import dataclass
+from hdp_nuplan.planner.candidate_feasibility import candidate_checks, scene_metrics
+
+
+@dataclass(frozen=True)
+class CandidateFeasibilityReport(PlannerReport):
+    candidate_metrics: dict
+
+    def compute_summary_statistics(self):
+        stats = PlannerReport(self.compute_trajectory_runtimes).compute_summary_statistics()
+        stats.update({f"candidate_eval_{key}": value for key, value in self.candidate_metrics.items()})
+        return stats
+
+
 def identity(ego_state, predictions):
     return predictions
 
@@ -48,12 +62,14 @@ class HyperDriftPlanner(AbstractPlanner):
             enable_refine: bool =  False,
             render: bool = False,
             save_dir=None,
+            evaluate_candidates: bool = False,
         ):
 
         assert device in ["cpu", "cuda"], f"device {device} not supported"
         if device == "cuda":
             assert torch.cuda.is_available(), "cuda is not available"
         self._render = render
+        self._evaluate_candidates = evaluate_candidates
         self._imgs = []
         self._render_candidate_topk = int(getattr(config, "render_candidate_topk", 20))
 
@@ -121,6 +137,7 @@ class HyperDriftPlanner(AbstractPlanner):
         Inherited.
         """
         self._map_api = initialization.map_api
+        self._candidate_metrics = None
         self._route_roadblock_ids = initialization.route_roadblock_ids
 
         if self._ckpt_path is not None:
@@ -214,6 +231,11 @@ class HyperDriftPlanner(AbstractPlanner):
             batch_size = inputs["neighbor_agents_past"].shape[0]
             ego_state, _ = current_input.history.current_state
             pred_local_all = outputs["prediction_all"]
+            if self._evaluate_candidates and current_input.iteration.index == 0:
+                candidates = pred_local_all[0]
+                masks = candidate_checks(candidates, current_input, self._map_api, self._step_interval)
+                self._candidate_metrics = scene_metrics(candidates, masks)
+                self._candidate_metrics.update(num_poses=candidates.shape[1], dt_s=self._step_interval)
             pred_global_all = local_xycs_to_global_xycs(
                 pred_local=pred_local_all,
                 ego_state=ego_state,
@@ -313,7 +335,12 @@ class HyperDriftPlanner(AbstractPlanner):
         :param clear_stats: whether or not to clear stored stats after creating report.
         :return: report containing planner runtime stats.
         """
-        report = PlannerReport(compute_trajectory_runtimes=self._compute_trajectory_runtimes)
+        if self._evaluate_candidates:
+            if self._candidate_metrics is None:
+                raise RuntimeError("No candidate set was observed at iteration 0")
+            report = CandidateFeasibilityReport(self._compute_trajectory_runtimes, self._candidate_metrics)
+        else:
+            report = PlannerReport(compute_trajectory_runtimes=self._compute_trajectory_runtimes)
         if clear_stats:
             self._compute_trajectory_runtimes: List[float] = []
         

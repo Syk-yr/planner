@@ -1,6 +1,8 @@
 import argparse
 import csv
 import json
+import os
+import random
 import sys
 import time
 from pathlib import Path
@@ -19,6 +21,9 @@ REPO_ROOT = Path(__file__).resolve().parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hdp_nuplan.planner.candidate_feasibility import (
+    MAX_LATERAL_SPEED_MPS, MAX_STEER_RAD, candidate_checks, pairwise_displacements, scene_metrics, summarize_scenes,
+)
 from hdp_nuplan.model.hyper_drift_planner import Hyper_Drift_Planner
 from hdp_nuplan.utils.config import Config
 from hdp_nuplan.utils.dataset import DiffusionPlannerData
@@ -48,37 +53,29 @@ def load_planner_checkpoint(
     ckpt_path: str,
     device: str,
     use_ema: bool = True,
-) -> None:
+    strict: bool = False,
+) -> str:
     ckpt_path = resolve_checkpoint(ckpt_path)
     ckpt = torch.load(ckpt_path, map_location=device)
 
-    if isinstance(ckpt, dict) and all(torch.is_tensor(v) for v in ckpt.values()):
-        state_dict = ckpt
-    elif use_ema and isinstance(ckpt, dict):
-        state_dict = (
-            ckpt.get("planner_ema_state_dict")
-            or ckpt.get("ema_state_dict")
-            or ckpt.get("planner_state_dict")
-            or ckpt.get("model")
-        )
-    elif isinstance(ckpt, dict):
-        state_dict = (
-            ckpt.get("planner_state_dict")
-            or ckpt.get("model")
-            or ckpt.get("ema_state_dict")
-        )
-    else:
+    if not isinstance(ckpt, dict):
         raise TypeError(f"Unsupported checkpoint type: {type(ckpt)}")
+    if ckpt and all(torch.is_tensor(v) for v in ckpt.values()):
+        source, state_dict = "state_dict", ckpt
+    else:
+        keys = (("planner_ema_state_dict", "ema_state_dict", "planner_state_dict", "model") if use_ema
+                else ("planner_state_dict", "model", "ema_state_dict"))
+        source = next((k for k in keys if ckpt.get(k)), None)
+        if source is None:
+            raise KeyError(f"No planner state_dict found in checkpoint: {ckpt_path}")
+        state_dict = ckpt[source]
 
-    if state_dict is None:
-        raise KeyError(f"No planner state_dict found in checkpoint: {ckpt_path}")
-
-    state_dict = strip_module_prefix(state_dict)
-    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    missing, unexpected = model.load_state_dict(strip_module_prefix(state_dict), strict=strict)
     if missing:
         print(f"[warn] missing keys: {len(missing)}")
     if unexpected:
         print(f"[warn] unexpected keys: {len(unexpected)}")
+    return source
 
 
 def as_float_tensor(x: torch.Tensor, device: str) -> torch.Tensor:
@@ -209,10 +206,7 @@ def pairwise_metrics(
             f"{prefix}_pairFDE_max": zero,
         }
 
-    i, j = torch.triu_indices(m, m, offset=1, device=xy.device)
-    pair_dist = torch.linalg.vector_norm(xy[:, i] - xy[:, j], dim=-1)  # [B,P,T]
-    pair_ade = pair_dist.mean(dim=-1)                                   # [B,P]
-    pair_fde = pair_dist[:, :, -1]                                      # [B,P]
+    i, j, pair_ade, pair_fde = pairwise_displacements(xy)
 
     q = torch.tensor([0.50, 0.90, 0.99], device=xy.device, dtype=pair_ade.dtype)
     ade_q = torch.quantile(pair_ade, q, dim=1).transpose(0, 1)  # [B,3]
@@ -750,6 +744,139 @@ def topk_gt_metrics(
 # -----------------------------------------------------------------------------
 
 
+def sample_val14(db_root, map_root, count, seed):
+    import nuplan
+    from hydra.utils import instantiate
+    from omegaconf import OmegaConf
+    from nuplan.planning.scenario_builder.nuplan_db.nuplan_scenario_builder import NuPlanScenarioBuilder
+    from nuplan.planning.utils.multithreading.worker_sequential import Sequential
+
+    common = Path(nuplan.__file__).parent / "planning/script/config/common"
+    scenario_filter = OmegaConf.load(REPO_ROOT / "hdp_nuplan/config/scenario_filter/val14.yaml")
+    scenario_filter.log_names = OmegaConf.load(common / "splitter/nuplan.yaml").log_splits.val
+    mapping = instantiate(OmegaConf.load(common / "scenario_builder/scenario_mapping/nuplan_scenario_mapping.yaml"))
+    builder = NuPlanScenarioBuilder(str(db_root), str(map_root), "", None, "nuplan-maps-v1.0",
+                                    scenario_mapping=mapping, verbose=False)
+    eligible = sorted(builder.get_scenarios(instantiate(scenario_filter), Sequential()), key=lambda s: s.token)
+    if len({s.token for s in eligible}) != len(eligible):
+        raise ValueError("Duplicate scenario tokens in filtered val14 pool")
+    if len(eligible) < count:
+        raise ValueError(f"Requested {count} scenarios, only {len(eligible)} val14 tokens available in {db_root}")
+    return random.Random(seed).sample(eligible, count), len(eligible)
+
+
+@torch.inference_mode()
+def evaluate_val14(args):
+    import numpy as np
+    from nuplan.planning.simulation.controller.log_playback import LogPlaybackController
+    from nuplan.planning.simulation.observation.tracks_observation import TracksObservation
+    from nuplan.planning.simulation.simulation import Simulation
+    from nuplan.planning.simulation.simulation_setup import SimulationSetup
+    from nuplan.planning.simulation.simulation_time_controller.step_simulation_time_controller import StepSimulationTimeController
+    from hdp_nuplan.data_process.data_processor import DataProcessor
+    from hdp_nuplan.data_process.ego_process import get_ego_future_array_from_scenario
+
+    db_root = args.db_root
+    if not db_root and os.getenv("NUPLAN_DATA_ROOT"):
+        db_root = Path(os.environ["NUPLAN_DATA_ROOT"]) / "nuplan-v1.1/trainval"
+    map_root = args.map_root or os.getenv("NUPLAN_MAPS_ROOT")
+    if not db_root or not map_root:
+        raise ValueError("Set --db-root and --map-root or the matching nuPlan environment variables")
+    scenarios, pool_size = sample_val14(db_root, map_root, args.val14_scenarios, args.seed)
+    cfg = build_config(args)
+    processor = DataProcessor(cfg)
+    model = Hyper_Drift_Planner(cfg).to(args.device).eval()
+    source = load_planner_checkpoint(model, args.checkpoint, args.device, use_ema=not args.no_ema, strict=True)
+    dt = processor.future_time_horizon / processor.num_future_poses
+    rows = []
+    gt_keys = [f"gt_top6_{rank}_diversity{metric}" for rank in ("ade", "fde") for metric in ("ADE", "FDE")]
+    for scenario in tqdm(scenarios, desc="val14", unit="scenario") if tqdm is not None else scenarios:
+        sim = Simulation(SimulationSetup(StepSimulationTimeController(scenario), TracksObservation(scenario),
+                                         LogPlaybackController(scenario), scenario))
+        initialization = sim.initialize()
+        current = sim.get_planner_input()
+        raw = processor.observation_adapter(current.history, current.traffic_light_data, initialization.map_api,
+                                           initialization.route_roadblock_ids, args.device)
+        # A token gets the same model draws even when sampled or executed in a different order.
+        model_seed = (args.seed + int(scenario.token, 16)) % (2**63 - 1)
+        torch.manual_seed(model_seed)
+        _, outputs = model(cfg.observation_normalizer(raw))
+        pred = outputs["prediction_all"][0].detach().cpu()
+        if pred.shape[1] != cfg.future_len:
+            raise ValueError(f"{scenario.token}: expected {cfg.future_len} poses, got {pred.shape[1]}")
+        masks = candidate_checks(pred, current, initialization.map_api, dt)
+        row = scene_metrics(pred, masks)
+        row.update(token=scenario.token, log_name=scenario.log_name, scenario_type=scenario.scenario_type,
+                   iteration=current.iteration.index, num_poses=pred.shape[1], dt_s=dt, model_seed=model_seed)
+        for key, mask in masks.items():
+            row[f"{key}_bits"] = "".join("1" if x else "0" for x in mask)
+        if args.compare_gt_top6:
+            row.update(dict.fromkeys(gt_keys))
+            if len(pred) >= 6 and masks["valid_pose"].all():
+                gt = get_ego_future_array_from_scenario(scenario, current.history.current_state[0],
+                                                        cfg.future_len, cfg.future_len * dt)
+                if len(gt) == cfg.future_len and np.isfinite(gt[:, :2]).all():
+                    for rank in ("ADE", "FDE"):
+                        metrics = topk_gt_metrics(pred[None], torch.as_tensor(gt)[None], rank_by=rank)
+                        row.update({k: v.item() for k, v in metrics.items() if k in gt_keys})
+        rows.append(row)
+
+    summary = summarize_scenes(rows)
+    summary.update(split="val14", available_val14_scenarios=pool_size, sampling="uniform_without_replacement",
+                   iteration=0, seed=args.seed, num_poses=cfg.future_len, dt_s=dt, horizon_s=cfg.future_len * dt,
+                   checkpoint=resolve_checkpoint(args.checkpoint), checkpoint_weights=source, args_json=args.args_json,
+                   anchor_path=cfg.anchor_path, device=args.device, map_root=str(map_root), db_root=str(db_root),
+                   max_lateral_speed_mps=MAX_LATERAL_SPEED_MPS, max_steer_rad=MAX_STEER_RAD,
+                   scenario_tokens=[r["token"] for r in rows])
+    if args.compare_gt_top6:
+        complete = [r for r in rows if r[gt_keys[0]] is not None]
+        summary["num_gt_top6_scenarios"] = len(complete)
+        for key in gt_keys:
+            summary[key] = sum(r[key] for r in complete) / len(complete) if complete else None
+    if args.scene_csv:
+        Path(args.scene_csv).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.scene_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+    return summary
+
+
+def summarize_runner_report(path):
+    import pandas as pd
+    frame = pd.read_parquet(path)
+    if frame.empty or not frame["succeeded"].all():
+        raise ValueError("Expected a completed runner report with all sampled scenarios successful")
+    if frame["planner_name"].nunique() != 1 or frame.duplicated(["log_name", "scenario_name"]).any():
+        raise ValueError("Expected one planner and one row per distinct scenario")
+    data = frame.filter(regex="^candidate_eval_").copy()
+    data.columns = data.columns.str.removeprefix("candidate_eval_")
+    if "num_candidates" not in data or data["num_candidates"].isna().any():
+        raise ValueError("Enable planner.hyper_drift_planner.evaluate_candidates for every scenario")
+    if data[["num_poses", "dt_s"]].drop_duplicates().shape[0] != 1:
+        raise ValueError("Runner report contains different candidate sampling horizons")
+    summary = summarize_scenes(data.to_dict("records"))
+    summary.update(iteration=0, num_poses=int(data["num_poses"].iloc[0]), dt_s=float(data["dt_s"].iloc[0]),
+                   runner_report=str(path), scenario_tokens=frame["scenario_name"].tolist())
+    return summary
+
+
+def write_summary(summary, args):
+    print(json.dumps(summary, indent=2, sort_keys=True))
+
+    if args.output_json:
+        Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.output_json, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2, sort_keys=True)
+
+    if args.output_csv:
+        Path(args.output_csv).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.output_csv, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["metric", "value"])
+            writer.writeheader()
+            writer.writerows(iter_rows(summary))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -781,14 +908,16 @@ def main() -> None:
         default="/home/syk/workspace/Planner/HDP-nuplan/preprocess_mini.json",
         help="JSON list of preprocessed .npz filenames.",
     )
-    parser.add_argument(
-        "--anchor-path",
-        default=(
-            "/home/syk/workspace/Planner/HDP-nuplan/"
-            "hdp_nuplan/data_process/anchor_traj_20_2_astd.pt"
-        ),
-        help="Override anchor_path from args.json.",
-    )
+    parser.add_argument("--anchor-path", help="Override the anchor bank in args.json.")
+    parser.add_argument("--val14-scenarios", type=int, metavar="N",
+                        help="Evaluate one initial decision per randomly sampled raw val14 scenario.")
+    parser.add_argument("--db-root", help="Directory with raw nuPlan trainval log databases.")
+    parser.add_argument("--map-root", help="nuPlan maps directory (default: NUPLAN_MAPS_ROOT).")
+    parser.add_argument("--scene-csv", help="Write one auditable row per sampled val14 scenario.")
+    parser.add_argument("--compare-gt-top6", action="store_true",
+                        help="Also compute eval25's GT-ranked Top6 on the same val14 inputs.")
+    parser.add_argument("--candidate-runner-report", metavar="PARQUET",
+                        help="Summarize a native simulation run with candidate evaluation enabled.")
     parser.add_argument(
         "--device",
         default="cuda" if torch.cuda.is_available() else "cpu",
@@ -851,6 +980,19 @@ def main() -> None:
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
 
+    if args.candidate_runner_report:
+        if args.val14_scenarios is not None:
+            parser.error("Choose val14 sampling or a simulation runner report")
+        write_summary(summarize_runner_report(args.candidate_runner_report), args)
+        return
+    if args.val14_scenarios is not None:
+        if args.val14_scenarios < 1:
+            parser.error("--val14-scenarios must be positive")
+        write_summary(evaluate_val14(args), args)
+        return
+    if args.anchor_path is None:
+        # Preserve the original NPZ evaluation default.
+        args.anchor_path = "/home/syk/workspace/Planner/HDP-nuplan/hdp_nuplan/data_process/anchor_traj_20_2_astd.pt"
     cfg = build_config(args)
     dataset = DiffusionPlannerData(
         cfg.train_set,
@@ -1023,19 +1165,7 @@ def main() -> None:
     summary.update(profiler.summary())
     add_derived_summary(summary)
 
-    print(json.dumps(summary, indent=2, sort_keys=True))
-
-    if args.output_json:
-        Path(args.output_json).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.output_json, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2, sort_keys=True)
-
-    if args.output_csv:
-        Path(args.output_csv).parent.mkdir(parents=True, exist_ok=True)
-        with open(args.output_csv, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=["metric", "value"])
-            writer.writeheader()
-            writer.writerows(iter_rows(summary))
+    write_summary(summary, args)
 
 
 if __name__ == "__main__":

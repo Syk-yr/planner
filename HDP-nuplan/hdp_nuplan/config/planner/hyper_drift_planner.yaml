@@ -40,6 +40,7 @@ hyper_drift_planner:
   scorer_ckpt_path: ???
   enable_refine: False
   render: False
+  evaluate_candidates: false
   save_dir: null
 
   past_trajectory_sampling:
