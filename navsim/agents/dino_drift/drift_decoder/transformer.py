@@ -131,7 +131,7 @@ class DriftTransformerSegMode(DriftTransformerSeg2):
             raise ValueError(f"Expected segment [{L},{D}]=[{self.action_len},{self.state_dim}], got [{L},{D}]")
 
         x = self.preproj(z_seg.reshape(B, M, P, L * D)) + self._get_segment_pe(P)[:, None, :, :].to(z_seg.dtype)
-        x = x + mode_context[:, :, None]
+        x = x + (mode_context[:, :, None] if mode_context.ndim == 3 else mode_context)
         y = self.cond_proj(status_encoding)
 
         for block in self.blocks:

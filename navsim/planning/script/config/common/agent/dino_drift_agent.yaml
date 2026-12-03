@@ -58,6 +58,13 @@ config:
   min_pairwise_distance: 0.25
   selector_type: 'drivor_quality'
   selector_num_layers: 2
+  architecture_mode: 'baseline'
+  use_future_emb_loss: false
+  realized_future_emb_path: null
+  future_loss_weight: 1.0
+  rank_loss_weight: 0.5
+  rank_temperature: 1.0
+  repair_weight: 0.5
   use_aux_quality_loss: null
   validate_student_scores: false
   rec_weight: 1.0

@@ -121,7 +121,7 @@ class TeacherAdapter:
         return source
 
     @torch.no_grad()
-    def label(self, features, *, candidates=None, native=True):
+    def label(self, features, *, candidates=None, prior_candidates=None, native=True):
         """Score complete groups independently, sharing one clean image encoding."""
         device = self.device_for(features["image"].device)
         if self._model is None or self._pid != os.getpid():
@@ -141,6 +141,9 @@ class TeacherAdapter:
                 poses = model.generate(scene, ego)
                 logits = model.score(poses, scene, ego)
                 result.update(pack_world4scorer_targets(poses, logits, to_cpu=False))
+            if prior_candidates is not None:
+                prior = prior_candidates.detach().float().to(device)
+                result["prior_subscore_logits"] = model.score(prior, scene, ego)
             if candidates is not None:
                 poses = candidates.detach().float().to(device)
                 result.update(student_trajectories=poses, student_subscore_logits=model.score(poses, scene, ego))

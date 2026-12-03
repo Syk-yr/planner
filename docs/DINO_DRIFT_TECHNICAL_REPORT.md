@@ -223,7 +223,7 @@ $$
 |---|---|---|
 | 本报告复核，默认模型参数 | 31,152,594 个学生参数，其中可训练 8,109,522 个，分属 220 个可训练张量 | 给出标准分辨率、新版双层 selector 的训练规模。 |
 | 本报告复核，已有合成验证 token `0000000200000003` | 读取已训练两步的学生 checkpoint 和 42×28 缓存，连续两次评估的全部候选最大绝对差为 0，学生选中索引 14（从 0 开始），输出逐值等于按顺序排列的第 15 条候选。该场景 64 条教师候选全部被正例筛选排除，含 GT 回退的总损失有限。 | 同时检查可重复推理、索引取轨和零教师正例回退。这个 token 的得分和正例数不能代表真实数据分布。 |
-| 本报告复跑定向测试 | 迁移、训练契约、selector、弱模式加权和 PDM 选轨共 30 项通过 | 覆盖候选与标签配对、梯度边界、投影、在线标签、EMA、调度和提交约束等代码行为。[迁移测试](../navsim/agents/dino_drift/tests/test_migration.py) · [训练契约测试](../navsim/agents/dino_drift/tests/test_training_contracts.py) |
+| 本报告复跑定向测试 | 迁移、训练契约、selector、弱模式加权和 PDM 选轨通过 | 覆盖候选与标签配对、梯度边界、投影、在线标签、EMA、调度和提交约束等代码行为（注：CRZR-Drift 增量规范详见 [CRZR-Drift 方案](./DINO_DRIFT_CRZR_DESIGN.md)）。[迁移测试](../tests/test_migration.py) · [训练契约测试](../tests/test_training_contracts.py) |
 | 仓库已有真实场景对齐记录，navmini token `0920187661745605` | 全分辨率 CPU FP32 下，迁移教师与上游 World4Scorer 的 64 条轨迹最大绝对差为 `3.81e-6`，原生组六项 logits 最大差为 `3.53e-5`，两者均选中索引 54。该场景保留 8 条教师正例。 | 说明发布权重在这一真实样本上的教师迁移精度。此处引用既有验证记录。[原始验证记录](./DINO_DRIFT_MIGRATION.md#L477) |
 | 本报告复核，两仓公开配置的 log 交集 | World4Scorer 公开训练配方选取 1,192 个 navtrain log。本地 navtrain 划入验证的 214 个 log 全部在该配方范围内。本地 navtest 的 136 个 log 与之交集为 0。 | 这是配置层面的 log 范围。发布 checkpoint 的逐样本训练历史仍未知。报告独立泛化结果宜采用 navtest。[教师训练配方](https://github.com/World4Scorer/World4Scorer/blob/7814310e0bd65c6e21f06b81eedfec2ac9a06aa9/scripts/training/run_world4scorer.sh#L28) · [教师 log 筛选](https://github.com/World4Scorer/World4Scorer/blob/7814310e0bd65c6e21f06b81eedfec2ac9a06aa9/navsim/planning/script/run_training_full.py#L43) · [本地验证划分](../navsim/planning/script/config/training/default_train_val_test_log_split.yaml) · [本地 navtest](../navsim/planning/script/config/common/train_test_split/scene_filter/navtest.yaml) |
 

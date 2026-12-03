@@ -15,6 +15,13 @@ def normalize_xy(xy):
                         (xy[..., 1] + 20.) * (2. / 46.) - 1.), dim=-1)
 
 
+def compose_pose_residual(base_poses, residual):
+    yaw = base_poses[..., 2:] + math.pi * residual[..., 2:].float().tanh()
+    # Within the principal interval wrapping is the identity, including its residual gradient at zero.
+    wrapped = torch.where(yaw.abs() <= math.pi, yaw, torch.atan2(yaw.sin(), yaw.cos()))
+    return torch.cat((base_poses[..., :2] + residual[..., :2], wrapped), dim=-1)
+
+
 class PriorSceneCrossAttention(nn.Module):
     def __init__(self, config, legacy=False):
         super().__init__()
@@ -58,7 +65,10 @@ class DinoDriftHead(nn.Module):
         super().__init__()
         self.config = config
         self.prior = AnchorPrior(config.num_modes, config.anchor_path)
-        self.context = PriorSceneCrossAttention(config, legacy)
+        if config.architecture_mode == "crzr":
+            self.seg_condition_mlp = nn.Sequential(nn.Linear(278, 256), nn.GELU(), nn.Linear(256, config.hidden_dim))
+        else:
+            self.context = PriorSceneCrossAttention(config, legacy)
         self.scene_projection = nn.Linear(config.scene_dim, config.hidden_dim)
         self.ego_projection = nn.Linear(config.ego_dim * (4 if config.full_history_status else 1), config.hidden_dim)
         args = dict(depth=config.decoder_depth, hidden_dim=config.hidden_dim, heads=config.num_heads)
@@ -69,13 +79,35 @@ class DinoDriftHead(nn.Module):
         else:
             self.generator = DriftTransformer(**args, output_dim=3)
 
-    def forward(self, scene, ego, features, *, compute_overlap=False):
+    def _segment_condition(self, prior, rollout):
+        z_2s = rollout["z_2s"].detach()
+        z_4s = rollout["z_4s"].detach()
+        states = torch.stack((z_2s, (z_2s + z_4s) * .5, z_4s), dim=2)
+        scores = rollout["subscore_logits"].detach().float().sigmoid()
+        yaw = prior[..., 2:]
+        geometry = torch.cat((normalize_xy(prior[..., :2]), yaw.cos(), yaw.sin()), dim=-1)
+        segments = segmentize_full_modes(geometry, self.starts, self.config.action_len).flatten(-2)
+        scores = scores[:, :, None].expand(-1, -1, len(self.starts), -1)
+        return self.seg_condition_mlp(torch.cat((states, scores, segments), dim=-1))
+
+    def _compose(self, prior, residual):
+        if self.config.architecture_mode == "crzr":
+            return compose_pose_residual(prior, residual)
+        return torch.cat((prior + residual[..., :2], math.pi * residual[..., 2:].float().tanh()), dim=-1)
+
+    def forward(self, scene, ego, features, *, compute_overlap=False, prior_poses=None, prior_rollout=None):
         cfg = self.config
-        prior = self.prior(len(scene))
-        condition = self.context(prior, scene, features)
+        if cfg.architecture_mode == "crzr":
+            if prior_poses is None or prior_rollout is None:
+                raise ValueError("CRZR decoding requires the same sampled poses and rollout as Pass 1")
+            prior = prior_poses
+            condition = self._segment_condition(prior, prior_rollout)
+        else:
+            prior = self.prior(len(scene))
+            condition = self.context(prior, scene, features)
         memory = self.scene_projection(scene)
         status = self.ego_projection(ego)
-        z = normalize_xy(prior)
+        z = normalize_xy(prior[..., :2])
         overlap_loss = prior.new_zeros(())
         if cfg.is_seg_decoder:
             segments = segmentize_full_modes(z, self.starts, cfg.action_len)
@@ -83,15 +115,14 @@ class DinoDriftHead(nn.Module):
             delta = assemble_segments(residuals, 8, cfg.action_len, cfg.action_overlap)
             if compute_overlap and len(self.starts) > 1 and cfg.action_overlap:
                 prior_segments = segmentize_full_modes(prior, self.starts, cfg.action_len)
-                segment_poses = torch.cat((prior_segments + residuals[..., :2],
-                                           math.pi * residuals[..., 2:].float().tanh()), -1)
+                segment_poses = self._compose(prior_segments, residuals)
                 left = segment_poses[:, :, :-1, -cfg.action_overlap:]
                 right = segment_poses[:, :, 1:, :cfg.action_overlap]
                 overlap_loss = pose_difference(left, right).abs().mean()
         else:
             delta, modes = self.generator.forward_modes(z, memory, status, condition, return_features=True)
             delta = delta.reshape(*prior.shape[:-1], 3)
-        poses = torch.cat((prior + delta[..., :2], math.pi * delta[..., 2:].float().tanh()), -1)
+        poses = self._compose(prior, delta)
         if not torch.isfinite(poses).all():
             raise ValueError("Non-finite Drift candidate")
         return poses, modes, overlap_loss

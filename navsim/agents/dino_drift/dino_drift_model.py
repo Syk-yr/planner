@@ -6,7 +6,7 @@ from torch.nn import functional as F
 from .drift_decoder.head import DinoDriftHead
 from .drift_decoder.loss import matched_trajectory_loss, pose_difference
 from .image_encoder.dinov2_lora import FourViewEncoder, reference_state
-from .selector import TrajectoryQualitySelector, distillation_loss, nav1_selection_scores
+from .selector import TrajectoryQualitySelector, distillation_loss, nav1_selection_scores, ranking_kl_loss
 from .targets import gt_anchor_indices, teacher_positive_bank
 
 
@@ -25,19 +25,33 @@ class DinoDriftModel(nn.Module):
         self.decoder = DinoDriftHead(config, legacy)
         if config.use_quality:
             ego_dim = config.ego_dim * (4 if config.full_history_status else 1)
-            self.selector = TrajectoryQualitySelector(config.scene_dim, ego_dim, num_layers=config.selector_num_layers, legacy=legacy)
+            self.selector = TrajectoryQualitySelector(
+                config.scene_dim, ego_dim, num_layers=config.selector_num_layers, legacy=legacy,
+                causal_rollout=config.architecture_mode == "crzr", with_future_readout=config.use_future_emb_loss,
+            )
         if config.selector_type == "anchor_cls":
             self.anchor_selector = nn.Sequential(nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim),
                                                  nn.ReLU(), nn.Linear(config.hidden_dim, 1))
 
     def forward(self, features, targets=None, teacher=None, teacher_selection=False):
         cfg = self.config
+        crzr = cfg.architecture_mode == "crzr"
+        online_student = cfg.score_student_online(self.training)
+        if crzr and targets is not None and self.training and not online_student and (
+            cfg.repair_weight > 0 or cfg.rank_loss_weight > 0
+        ):
+            raise ValueError("CRZR repair and ranking require online_teacher_mode=score_student_only or full_online")
         scene = self.vision(features["image"])
         if self.view_embedding is not None:
             views = scene.reshape(len(scene), 4, -1, scene.shape[-1])
             scene = (views + self.view_embedding.to(scene.dtype)).flatten(1, 2)
         ego = features["ego_status"].flatten(1) if cfg.full_history_status else features["ego_status"][:, -1]
-        poses, modes, overlap = self.decoder(scene, ego, features, compute_overlap=targets is not None)
+        prior = prior_rollout = None
+        if crzr:
+            prior = self.decoder.prior.sample_poses(len(scene))
+            prior_rollout = self.selector.forward_rollout(prior, scene, ego)
+        poses, modes, overlap = self.decoder(scene, ego, features, compute_overlap=targets is not None,
+                                             prior_poses=prior, prior_rollout=prior_rollout)
         if cfg.selector_type == "drivor_quality":
             output = self.selector(poses, scene, ego)
         else:
@@ -55,10 +69,13 @@ class DinoDriftModel(nn.Module):
             return output
 
         labels = targets
-        online_student = cfg.score_student_online(self.training)
         if cfg.online_native_labels or online_student:
-            labels = {**targets, **teacher.label(features, native=cfg.online_native_labels,
-                       candidates=poses.detach() if online_student else None)}
+            if teacher is None:
+                raise ValueError("Online teacher supervision requires a TeacherAdapter runtime")
+            groups = {"prior_candidates": prior} if crzr and online_student else {}
+            live_labels = teacher.label(features, native=cfg.online_native_labels,
+                                        candidates=poses.detach() if online_student else None, **groups)
+            labels = {**targets, **live_labels}
         gt = targets["trajectory"].float()
         with torch.autocast(poses.device.type, enabled=False):
             if cfg.supervision_mode == "gt_only":
@@ -73,12 +90,18 @@ class DinoDriftModel(nn.Module):
             fixed_xy = self.decoder.prior.integrate_xy(self.decoder.prior.mode_bank)
             gt_index = gt_anchor_indices(fixed_xy, gt)
             rec, drift, info, _ = matched_trajectory_loss(poses.float(), positives, weights, gt_idx=gt_index,
-                rec_weight=cfg.rec_weight, drift_weight=cfg.drift_weight, temperatures=cfg.temperatures)
+                rec_weight=cfg.rec_weight, drift_weight=cfg.drift_weight, temperatures=cfg.temperatures,
+                teacher_student_logits=live_labels["student_subscore_logits"] if crzr and online_student else None,
+                repair_weight=cfg.repair_weight if crzr else 0., safety_gates=(cfg.gate_nc, cfg.gate_dac, cfg.gate_ttc))
             consistency = overlap.float() * cfg.consistency_weight
             total = rec + drift + consistency
             losses = {"loss_rec": rec.detach(), "loss_drift": drift.detach(), "loss_consistency": consistency.detach(),
                       "support_count": (weights[:, 1:] > 0).sum(1).float().mean(),
                       "gt_only_fraction": (weights[:, 0] == 1).float().mean(), "raw_drift": info["raw"]}
+            if crzr:
+                total = total + info["loss_repair"]
+                losses.update(loss_repair=info["loss_repair"].detach(), repair_active_fraction=info["repair_active_fraction"],
+                              repair_mean_weight=info["repair_mean_weight"])
             if cfg.selector_type == "anchor_cls":
                 target = F.one_hot(gt_index, cfg.num_modes).float()
                 scores = output["selection_scores"].float()
@@ -95,7 +118,16 @@ class DinoDriftModel(nn.Module):
             native = self.selector.loss_on_teacher_candidates(labels, scene, ego)
             quality = native
             losses["quality_native"] = native.detach()
-            if "student_subscore_logits" in labels:
+            if crzr and online_student:
+                prior_bce = distillation_loss(prior_rollout["subscore_logits"], live_labels["prior_subscore_logits"])
+                student_bce = distillation_loss(output["subscore_logits"], live_labels["student_subscore_logits"])
+                quality = (native + prior_bce + student_bce) / 3
+                losses.update(quality_prior=prior_bce.detach(), quality_student=student_bce.detach())
+                if cfg.rank_loss_weight:
+                    rank = ranking_kl_loss(output["subscore_logits"], live_labels["student_subscore_logits"], cfg.rank_temperature)
+                    total = total + cfg.rank_loss_weight * rank
+                    losses["loss_rank"] = rank.detach()
+            elif not crzr and "student_subscore_logits" in labels:
                 if online_student and cfg.selector_type == "drivor_quality":
                     student_logits = output["subscore_logits"]
                 else:
@@ -105,6 +137,12 @@ class DinoDriftModel(nn.Module):
                 losses["quality_student"] = other.detach()
             total = total + cfg.quality_weight * quality
             losses["loss_quality"] = quality.detach()
+        if crzr and cfg.use_future_emb_loss:
+            if "future_emb_2s" not in targets or "future_emb_valid" not in targets:
+                raise ValueError("CRZR +2s future supervision requires cached future_emb_2s and future_emb_valid targets")
+            future = self.selector.loss_on_gt_future(gt, scene, targets["future_emb_2s"], targets["future_emb_valid"])
+            total = total + cfg.future_loss_weight * future
+            losses.update(loss_future_2s=future.detach(), future_valid_fraction=targets["future_emb_valid"].float().mean())
         with torch.no_grad():
             ade = (poses[..., :2] - gt[:, None, :, :2]).norm(dim=-1).mean(-1)
             losses.update(

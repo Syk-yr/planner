@@ -267,7 +267,6 @@ navsim/
 │       ├── selector.py                      # 主路线的六项质量蒸馏与选轨
 │       ├── targets.py                       # 教师打包、GT 固定锚点指派、安全筛选与正例权重
 │       ├── teacher_adapter.py               # 独立封装冻结 World4Scorer / DrivoR 加载、离线打包推理与在线外部候选评分
-│       ├── tests/test_migration.py          # 四摄缓存、正例筛选、训练梯度与学生候选补标回归
 │       ├── assets/
 │       │   └── anchor_traj_20.pt            # 独立拷贝维护 20 模态 10Hz 增量锚点资产（解除对 drift_assets 的路径依赖）
 │       ├── image_encoder/
@@ -488,13 +487,13 @@ python navsim/planning/script/run_pdm_score.py \
 
 上一版单层评分头的初次验证结果如下。同一真实场景使用日志中后续八帧的人类轨迹构建 GT。默认门控保留 8 条教师正例，GT 吸引权重为 0.6。单独反传质量损失时，Q/V LoRA 中被检查的 V 分支、场景 token、neck 和 selector 均收到非零梯度，漂移解码器所有参数均与该项梯度断开。反传完整损失后，学生的 175 个可训练参数张量全部得到有限梯度。这些数值对应单个场景。
 
-**初版原生入口联调。** 两个合成场景通过了缓存、全分辨率训练更新、验证及 PDM 评测。学生自选、教师代选和 PDM oracle 均返回有效轨迹。从原四摄缓存补写了两个学生快照标签文件，六个原文件保持原样。使用该快照恢复 Lightning checkpoint，在未提供教师权重的进程内从优化步 1 继续到步 2，并保存了 EMA。迁移、选轨和相关基线回归共 15 项通过。完整 navtrain/navtest 的生成上限和选轨差距仍需实测。[迁移回归](../navsim/agents/dino_drift/tests/test_migration.py) · [selector 回归](../tests/test_dino_drift_selector.py)
+**初版原生入口联调。** 两个合成场景通过了缓存、全分辨率训练更新、验证及 PDM 评测。学生自选、教师代选和 PDM oracle 均返回有效轨迹。从原四摄缓存补写了两个学生快照标签文件，六个原文件保持原样。使用该快照恢复 Lightning checkpoint，在未提供教师权重的进程内从优化步 1 继续到步 2，并保存了 EMA。迁移、选轨和相关基线回归共 15 项通过。完整 navtrain/navtest 的生成上限和选轨差距仍需实测。[迁移回归](../tests/test_migration.py) · [selector 回归](../tests/test_dino_drift_selector.py)
 
 ### 7.2 审查修复后的验证
 
 | 检查 | 结果 |
 |---|---|
-| 正常训练与消融 | 30 项定向回归通过，覆盖六项 BCE 求和、GT/PDM 独立训练、在线教师调用、起步速度、航向周期、投影几何、EMA、学习率与提交入口。[训练及推理回归](../navsim/agents/dino_drift/tests/test_training_contracts.py) |
+| 正常训练与消融 | 定向回归覆盖六项 BCE 求和、GT/PDM 独立训练、在线教师调用、起步速度、航向周期、投影几何、EMA、学习率与提交入口（后续已迁入顶层 `tests/` 并扩展 CRZR-Drift 用例）。[训练及推理回归](../tests/test_training_contracts.py) |
 | World4Scorer 发布权重 | 在真实 token `0920187661745605` 上以原分辨率复核。CPU FP32 下，迁移版与原版的 64 条轨迹最大绝对差为 `3.81e-6`，六项 logits 最大差为 `3.53e-5`，均选择索引 54。该场景保留 8 条教师正例，新学生完整反向传播的 220 个可训练参数张量均获得有限梯度。 |
 | 投影参考系 | 该真实 token 的 `lidar2ego` 是单位变换，四摄 `sensor2lidar_translation` 的高度约为 1.49–1.53 米。后轴地面点取 `z=0`，相机外参引入高度。用距相机前方 5 米的测试点单独核查了垂直投影。 |
 | DrivoR 可选教师 | 两套实现加载同一组随机初始化参数，小分辨率下候选和六项 logits 最大绝对差分别为 `7.01e-7` 和 `3.88e-7`。此次对比检验前向运算，发布权重实测覆盖 World4Scorer。 |

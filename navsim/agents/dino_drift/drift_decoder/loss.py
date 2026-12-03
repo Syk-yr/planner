@@ -133,12 +133,13 @@ def official_drift_target(
 def matched_trajectory_loss(
     pred, positives, weights, *, gt_idx, rec_weight=1.0,
     drift_weight=0.05, temperatures=(0.02, 0.05, 0.2),
+    teacher_student_logits=None, repair_weight=0.0, safety_gates=(0.90, 0.90, 0.80),
 ):
     """DD pose L1 with existing all-mode matching; drift only on full XY.
 
     Poses are physical [B,M,8,3] (x,y,heading). The fixed-anchor class is
     bound to human GT; other modes match valid supports by mean XY distance.
-    No interpolated labels, heading field, hybrid loss or extra loss weight.
+    Optional safety repair uses the same support match and the current group's frozen teacher scores.
     """
     if (pred.ndim != 4 or pred.shape[-2:] != (8, 3) or positives.ndim != 4 or
             positives.shape[0] != pred.shape[0] or positives.shape[2:] != (8, 3) or
@@ -150,7 +151,7 @@ def matched_trajectory_loss(
     if (gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
             gt_idx.device != pred.device or (gt_idx < 0).any() or (gt_idx >= modes).any()):
         raise ValueError('gt_idx must contain one fixed-anchor label per scene')
-    for value in (rec_weight, drift_weight):
+    for value in (rec_weight, drift_weight, repair_weight):
         if not math.isfinite(float(value)) or value < 0:
             raise ValueError('Loss weights must be finite and non-negative')
     pred = pred.float()
@@ -193,6 +194,20 @@ def matched_trajectory_loss(
         info.update(raw=diff.detach().square().mean(), scale_inputs=scale)
     else:
         info.update(raw=pred.new_zeros(()), scale_inputs=pred.new_zeros(()))
+    loss_repair = repair_active = repair_mean = pred.new_zeros(())
+    if repair_weight > 0 and teacher_student_logits is not None:
+        if teacher_student_logits.shape != (batch, modes, 6) or not teacher_student_logits.isfinite().all():
+            raise ValueError("Repair requires finite teacher logits for the current [B,M,6] candidate group")
+        with torch.no_grad():
+            gates = pred.new_tensor(safety_gates)
+            if (gates.shape != (3,) or not ((gates >= 0) & (gates <= 1)).all() or gates.sum() <= 0):
+                raise ValueError("NC/DAC/TTC repair thresholds must be in [0,1] with positive sum")
+            safe_scores = teacher_student_logits[..., [0, 1, 3]].float().sigmoid()
+            violation = (gates - safe_scores).clamp_min(0.).sum(-1) / gates.sum()
+            repair_active = (violation > 0).float().mean()
+            repair_mean = violation.mean()
+        loss_repair = repair_weight * (violation * errors).mean()
+    info.update(loss_repair=loss_repair, repair_active_fraction=repair_active, repair_mean_weight=repair_mean)
     with torch.no_grad():
         rec_gradient = residual.sign() * mass[..., None, None] * rec_weight / (steps * dims)
         rec_flat, field_flat = rec_gradient.flatten(1), field_gradient.flatten(1)

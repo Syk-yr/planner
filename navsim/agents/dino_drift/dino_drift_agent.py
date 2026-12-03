@@ -10,7 +10,9 @@ from navsim.planning.training.abstract_feature_target_builder import AbstractTar
 
 from .dino_drift_config import DinoDriftConfig
 from .training import TrainableEMA, WarmupCosine, SetScheduleDuration, optimizer_groups
-from .dino_drift_features import DinoDriftFeatureBuilder, DinoDriftTargetBuilder, DinoDriftTeacherTargetBuilder
+from .dino_drift_features import (
+    DinoDriftFeatureBuilder, DinoDriftFutureEmbTargetBuilder, DinoDriftTargetBuilder, DinoDriftTeacherTargetBuilder,
+)
 
 
 class _CachedPdmTarget(AbstractTargetBuilder):
@@ -80,6 +82,13 @@ class DinoDriftAgent(AbstractAgent):
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         raw = _model_keys(checkpoint.get("state_dict", checkpoint))
         legacy = "decoder.context.query.weight" in raw
+        architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
+        if self.config.architecture_mode == "crzr" and architecture != "crzr":
+            raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
+        readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias")
+        with_readout = (readout_keys[0] in raw) if resume else self.config.use_future_emb_loss
+        self.config = replace(self.config, architecture_mode=architecture,
+                              use_future_emb_loss=with_readout and architecture == "crzr")
         if legacy and self.config.selector_type == "anchor_cls" and self.config.use_aux_quality_loss is None:
             self.config = replace(self.config, use_aux_quality_loss=any(key.startswith("selector.") for key in raw))
         self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy)
@@ -88,10 +97,15 @@ class DinoDriftAgent(AbstractAgent):
             self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
                                           len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
             return
-        if self.config.use_ema and "ema_state_dict" in checkpoint:
-            ema = _model_keys(checkpoint["ema_state_dict"])
+        ema = _model_keys(checkpoint["ema_state_dict"]) if self.config.use_ema and "ema_state_dict" in checkpoint else None
+        if architecture == "crzr" and not self.config.use_future_emb_loss:
+            for key in readout_keys:
+                raw.pop(key, None)
+                if ema is not None:
+                    ema.pop(key, None)
+        if ema is not None:
             learned = {name for name, p in self._model.named_parameters() if p.requires_grad}
-            if ema.keys() != raw.keys() and ema.keys() != learned:
+            if (ema.keys() != raw.keys() and ema.keys() != learned) or not ema.keys() <= raw.keys():
                 raise ValueError("Incomplete student EMA checkpoint")
             raw.update(ema)
         self._model.load_state_dict(raw, strict=True)
@@ -107,7 +121,10 @@ class DinoDriftAgent(AbstractAgent):
             self.to(torch.device("cuda", torch.cuda.current_device()))
 
     def get_sensor_config(self):
-        if self.builders_only and not self.config.cache_features_enabled and self.config.feature_cache_path:
+        cfg = self.config
+        if self.builders_only and not cfg.cache_features_enabled and (
+            cfg.feature_cache_path or (cfg.use_future_emb_loss and not cfg.cache_teacher_targets and not cfg.snapshot_tag)
+        ):
             return SensorConfig.build_no_sensors()
         return SensorConfig(cam_f0=[3], cam_b0=[3], cam_l0=[3], cam_r0=[3],
                             cam_l1=False, cam_l2=False, cam_r1=False, cam_r2=False, lidar_pc=False)
@@ -119,6 +136,9 @@ class DinoDriftAgent(AbstractAgent):
 
     def get_target_builders(self):
         cfg = self.config
+        if (self.builders_only and cfg.use_future_emb_loss and not cfg.cache_features_enabled
+                and not cfg.cache_teacher_targets and not cfg.snapshot_tag):
+            return [DinoDriftFutureEmbTargetBuilder(cfg)]
         targets = []
         if not self.builders_only or cfg.cache_features_enabled:
             targets.append(DinoDriftTargetBuilder())
@@ -129,6 +149,8 @@ class DinoDriftAgent(AbstractAgent):
             targets.append(DinoDriftTeacherTargetBuilder(cfg))
         if cfg.snapshot_tag and (self.builders_only or cfg.use_quality):
             targets.append(DinoDriftTeacherTargetBuilder(cfg, snapshot=True))
+        if cfg.use_future_emb_loss and not self.builders_only:
+            targets.append(DinoDriftFutureEmbTargetBuilder(cfg))
         if self.builders_only and not targets and not self.get_feature_builders():
             raise ValueError("No feature or target builder enabled for this cache pass")
         return targets

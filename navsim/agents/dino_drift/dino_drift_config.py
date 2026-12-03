@@ -67,6 +67,13 @@ class DinoDriftConfig:
     visual_lr_multiplier: float = 0.5
     weight_decay: float = .0001
     use_ema: bool = True
+    architecture_mode: str = "baseline"
+    use_future_emb_loss: bool = False
+    realized_future_emb_path: Optional[str] = None
+    future_loss_weight: float = 1.0
+    rank_loss_weight: float = 0.5
+    rank_temperature: float = 1.0
+    repair_weight: float = 0.5
 
     def __post_init__(self):
         import math
@@ -79,11 +86,13 @@ class DinoDriftConfig:
             raise ValueError("warm_up_epoch must be in [0, train_epochs)")
         if self.selector_num_layers < 1 or not math.isfinite(self.visual_lr_multiplier) or self.visual_lr_multiplier <= 0:
             raise ValueError("Invalid selector depth or visual learning rate multiplier")
-        for name in ("rec_weight", "drift_weight", "consistency_weight", "quality_weight", "anchor_cls_weight", "weight_decay"):
+        for name in ("rec_weight", "drift_weight", "consistency_weight", "quality_weight",
+                     "anchor_cls_weight", "weight_decay", "future_loss_weight", "rank_loss_weight", "repair_weight"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
         choices = {
+            "architecture_mode": ("baseline", "crzr"),
             "visual_init_mode": ("world4scorer", "drivor", "dinov2"),
             "prior_context_type": ("token_cross_attn", "cam_projective_attn"),
             "supervision_mode": ("offline_teacher", "online_teacher", "offline_pdm", "gt_only"),
@@ -118,6 +127,18 @@ class DinoDriftConfig:
             raise ValueError("Invalid teacher pool size or GT mass")
         if not all(0 <= v <= 1 for v in (self.gate_nc, self.gate_dac, self.gate_ttc, self.gate_ddc)):
             raise ValueError("Safety gate probabilities must be in [0,1]")
+        if not math.isfinite(self.rank_temperature) or self.rank_temperature <= 0:
+            raise ValueError("rank_temperature must be finite and positive")
+        if self.use_future_emb_loss and self.architecture_mode != "crzr":
+            raise ValueError("use_future_emb_loss requires architecture_mode='crzr'")
+        if self.architecture_mode == "crzr":
+            if (self.selector_type != "drivor_quality" or self.selector_num_layers != 2 or
+                    not self.is_seg_decoder or (self.action_len, self.action_overlap) != (4, 2)):
+                raise ValueError("CRZR requires the two-layer quality selector and length-4 segments with overlap 2")
+            if self.repair_weight > 0 and self.gate_nc + self.gate_dac + self.gate_ttc == 0:
+                raise ValueError("CRZR repair needs a positive sum of NC, DAC and TTC thresholds")
+            if self.snapshot_tag:
+                raise ValueError("CRZR requires online teacher scoring or native cache, not snapshot labels")
         if any(not math.isfinite(v) or v <= 0 for v in (
             self.max_step_distance, self.max_speed_change, self.positive_temperature, *self.temperatures
         )) or not self.temperatures or not self.min_pairwise_distance >= 0:
@@ -151,5 +172,7 @@ class DinoDriftConfig:
         return self.supervision_mode in ("offline_teacher", "online_teacher") or self.online_teacher_mode != "off"
 
     def score_student_online(self, training):
-        return (self.use_quality and self.online_teacher_mode in ("score_student_only", "full_online")
-                and (training or self.validate_student_scores))
+        online = self.online_teacher_mode in ("score_student_only", "full_online")
+        if self.architecture_mode == "crzr" and self.full_online:
+            online = True
+        return self.use_quality and online and (training or self.validate_student_scores)

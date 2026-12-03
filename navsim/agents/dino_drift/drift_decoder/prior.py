@@ -41,6 +41,14 @@ class AnchorPrior(nn.Module):
         modes = self.mode_bank.unsqueeze(0).expand(batch, -1, -1, -1)
         return self.integrate_xy(self._sample_anchor_gaussian_prior(modes))
 
+    def sample_poses(self, batch):
+        """One noisy XY sample paired with the original anchor's reference headings."""
+        xy = self(batch)
+        cs = self.mode_bank[:, 4:40:5, 2:4] * self.state_std[2:4] + self.state_mean[2:4]
+        cs = F.normalize(cs, dim=-1)
+        yaw = torch.atan2(cs[..., 1], cs[..., 0])
+        return torch.cat((xy, yaw[None, ..., None].expand(batch, -1, -1, -1)), dim=-1)
+
     def _sample_anchor_gaussian_prior(self, mode_all: torch.Tensor) -> torch.Tensor:
         """Anchor-Gaussian-2 prior (hybrid low-frequency noise), as in Drift."""
         B = mode_all.shape[0]

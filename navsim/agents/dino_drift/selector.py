@@ -47,19 +47,48 @@ def distillation_loss(student_logits: Tensor, teacher_logits: Tensor) -> Tensor:
     ).sum(dim=-1).mean()
 
 
+def ranking_kl_loss(student_logits: Tensor, teacher_logits: Tensor, temperature: float = 1.0) -> Tensor:
+    """Temperature-scaled KL(teacher || student) within each final candidate group."""
+    if (student_logits.ndim != 3 or student_logits.shape != teacher_logits.shape
+            or student_logits.shape[-1] != len(SUBSCORE_NAMES) or student_logits.numel() == 0
+            or not math.isfinite(temperature) or temperature <= 0):
+        raise ValueError("Ranking needs paired candidate logits and a finite positive temperature")
+    if not torch.isfinite(student_logits).all() or not torch.isfinite(teacher_logits).all():
+        raise ValueError("Non-finite student or teacher subscore logits")
+    with torch.autocast(student_logits.device.type, enabled=False):
+        student = nav1_selection_scores(student_logits)
+        teacher = nav1_selection_scores(teacher_logits.detach())
+        log_q = F.log_softmax((student - student.amax(1, keepdim=True)) / temperature, dim=1)
+        log_p = F.log_softmax((teacher - teacher.amax(1, keepdim=True)) / temperature, dim=1)
+        return F.kl_div(log_q, log_p, reduction="batchmean", log_target=True) * temperature ** 2
+
+
 class TrajectoryQualitySelector(nn.Module):
     """Score a set of physical ego-frame trajectories against four-view scene tokens."""
 
     def __init__(
         self, scene_dim: int = 256, ego_dim: int = 11, hidden_dim: int = 256, num_heads: int = 4,
-        num_layers: int = 2, legacy: bool = False
+        num_layers: int = 2, legacy: bool = False, causal_rollout: bool = False, with_future_readout: bool = False
     ):
         super().__init__()
-        self.trajectory_encoder = nn.Sequential(
-            nn.Linear(8 * 3, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
+
+        def encoder(steps):
+            return nn.Sequential(nn.Linear(steps * 3, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, hidden_dim))
+
+        self.causal_rollout = causal_rollout
+        if causal_rollout:
+            if legacy or num_layers != 2:
+                raise ValueError("Causal rollout requires two non-legacy selector layers")
+            self.prefix_encoder = encoder(4)
+            self.suffix_encoder = encoder(4)
+            self.stage1_norm = nn.LayerNorm(hidden_dim)
+            self.stage2_norm = nn.LayerNorm(hidden_dim)
+        else:
+            self.trajectory_encoder = encoder(8)
+        if with_future_readout:
+            if not causal_rollout:
+                raise ValueError("The +2s readout requires a prefix encoder")
+            self.future_readout_2s = nn.Linear(hidden_dim, 384)
         self.scene_projection = (
             nn.Identity() if scene_dim == hidden_dim else nn.Linear(scene_dim, hidden_dim)
         )
@@ -85,7 +114,10 @@ class TrajectoryQualitySelector(nn.Module):
             nn.Linear(hidden_dim, len(SUBSCORE_NAMES)),
         )
 
-    def predict_logits(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Tensor:
+    def _prefix_state(self, prefix, memory):
+        return self.stage1_norm(self.scene_attention[0](self.prefix_encoder(prefix.flatten(2)), memory))
+
+    def _evaluate(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor):
         if candidates.ndim != 4 or candidates.shape[-2:] != (8, 3) or candidates.shape[1] == 0:
             raise ValueError("Expected a non-empty set of candidate trajectories [B,K,8,3]")
         batch = candidates.shape[0]
@@ -94,20 +126,54 @@ class TrajectoryQualitySelector(nn.Module):
         if ego_status.shape != (batch, self.ego_projection.in_features):
             raise ValueError("Ego status must describe the same batch of scenes [B,E]")
         # Give the selector actual candidate geometry without a score gradient to the generator.
-        queries = self.trajectory_encoder(candidates.detach().flatten(2))
+        poses = candidates.detach()
         memory = self.scene_norm(self.scene_projection(scene_tokens))
+        z_2s = z_4s = None
+        if self.causal_rollout:
+            z_2s = self._prefix_state(poses[:, :, :4], memory)
+            queries = z_2s + self.suffix_encoder(poses[:, :, 4:].flatten(2))
+            z_4s = self.stage2_norm(self.scene_attention[1](queries, memory))
+            context = z_4s
+        else:
+            context = self.trajectory_encoder(poses.flatten(2))
+            if self.legacy:
+                context = self.scene_attention(context, memory)
+            else:
+                for layer in self.scene_attention:
+                    context = layer(context, memory)
+        context = context + self.ego_projection(ego_status)[:, None]
         if self.legacy:
-            context = self.scene_attention(queries, memory) + self.ego_projection(ego_status)[:, None]
             logits = self.subscore_head(context)
         else:
-            context = queries
-            for layer in self.scene_attention:
-                context = layer(context, memory)
-            context = context + self.ego_projection(ego_status)[:, None]
             logits = torch.cat([head(context) for head in self.subscore_heads.values()], dim=-1)
         if not torch.isfinite(logits).all():
             raise ValueError("Non-finite predicted trajectory subscores")
-        return logits
+        return logits, z_2s, z_4s
+
+    def predict_logits(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Tensor:
+        return self._evaluate(candidates, scene_tokens, ego_status)[0]
+
+    def loss_on_gt_future(self, gt_poses, scene_tokens, future_emb_2s, future_emb_valid):
+        if not hasattr(self, "future_readout_2s"):
+            raise ValueError("loss_on_gt_future requires with_future_readout=True")
+        if scene_tokens.ndim != 3 or scene_tokens.shape[0] == 0 or scene_tokens.shape[1] == 0:
+            raise ValueError("Expected non-empty scene memory [B,L,C] for the +2s readout")
+        batch = len(scene_tokens)
+        if (gt_poses.shape != (batch, 8, 3) or future_emb_2s.shape != (batch, 384) or
+                future_emb_valid.shape != (batch,) or future_emb_valid.dtype != torch.bool):
+            raise ValueError("Expected GT [B,8,3], future embedding [B,384] and boolean validity [B]")
+        with torch.autocast(scene_tokens.device.type, enabled=False):
+            target = future_emb_2s.detach().float().masked_fill(~future_emb_valid[:, None], 0.)
+            if not (torch.isfinite(gt_poses).all() and torch.isfinite(scene_tokens).all() and torch.isfinite(target).all()):
+                raise ValueError("Non-finite GT trajectory, scene tokens or valid +2s target embedding")
+            # The realized-future target trains the prefix branch and its readout only.
+            with torch.no_grad():
+                memory = self.scene_norm(self.scene_projection(scene_tokens.float()))
+            prefix = self._prefix_state(gt_poses.detach()[:, None, :4].float(), memory)
+            pred = self.future_readout_2s(prefix[:, 0])
+            denom = (pred.norm(dim=-1) * target.norm(dim=-1)).clamp_min(1e-8)
+            error = 1. - (pred * target).sum(dim=-1) / denom
+            return error.masked_fill(~future_emb_valid, 0.).sum() / future_emb_valid.sum().clamp_min(1)
 
     def loss_on_teacher_candidates(
         self, targets: Mapping[str, Tensor], scene_tokens: Tensor, ego_status: Tensor
@@ -116,9 +182,8 @@ class TrajectoryQualitySelector(nn.Module):
         logits = self.predict_logits(targets["teacher_trajectories"], scene_tokens, ego_status)
         return distillation_loss(logits, targets["teacher_subscore_logits"])
 
-    def forward(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Dict[str, Tensor]:
-        """Select among [B,K,8,3] ego-frame poses using [B,L,C] tokens and [B,E] status."""
-        logits = self.predict_logits(candidates, scene_tokens, ego_status)
+    @staticmethod
+    def _select(candidates, logits):
         scores = nav1_selection_scores(logits)
         chosen = scores.argmax(dim=1)
         return {
@@ -127,3 +192,14 @@ class TrajectoryQualitySelector(nn.Module):
             "selected_index": chosen,
             "trajectory": candidates[torch.arange(len(candidates), device=chosen.device), chosen],
         }
+
+    def forward_rollout(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Dict[str, Tensor]:
+        if not self.causal_rollout:
+            raise ValueError("forward_rollout requires the CRZR selector")
+        logits, z_2s, z_4s = self._evaluate(candidates, scene_tokens, ego_status)
+        return dict(self._select(candidates, logits), z_2s=z_2s, z_4s=z_4s)
+
+    def forward(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Dict[str, Tensor]:
+        if self.causal_rollout:
+            return self.forward_rollout(candidates, scene_tokens, ego_status)
+        return self._select(candidates, self.predict_logits(candidates, scene_tokens, ego_status))

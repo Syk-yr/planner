@@ -1,4 +1,5 @@
 """Four-camera NAVSIM feature and target builders; all cache fields are tensors."""
+from functools import lru_cache
 from pathlib import Path
 import os
 
@@ -59,6 +60,36 @@ class DinoDriftTargetBuilder(AbstractTargetBuilder):
         if poses.shape != (8, 3) or not poses.isfinite().all():
             raise ValueError(f"Invalid eight-pose GT for {scene.scene_metadata.initial_token}")
         return {"trajectory": poses}
+
+
+@lru_cache(maxsize=1)
+def _future_embedding_bank(path, pid):
+    """Share one read-only bank per cache worker, including after a fork."""
+    bank = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(bank, dict):
+        raise ValueError("Expected a token-to-embedding dictionary in realized_future_emb_path")
+    return bank
+
+
+class DinoDriftFutureEmbTargetBuilder(AbstractTargetBuilder):
+    def __init__(self, config):
+        self.config = config
+
+    def get_unique_name(self):
+        return "dino_drift_future_emb_v1"
+
+    def compute_targets(self, scene):
+        path = self.config.realized_future_emb_path
+        if not path:
+            raise ValueError("Building the +2s target cache requires realized_future_emb_path")
+        bank = _future_embedding_bank(path, os.getpid())
+        embedding = bank.get(scene.scene_metadata.initial_token)
+        if isinstance(embedding, torch.Tensor) and embedding.shape == (384,):
+            # A row view can own an entire batch's storage when pickled into a per-token cache.
+            embedding = embedding.detach().to(device="cpu", dtype=torch.float16, copy=True)
+            if embedding.isfinite().all() and embedding.float().norm() > 1e-6:
+                return {"future_emb_2s": embedding, "future_emb_valid": torch.tensor(True)}
+        return {"future_emb_2s": torch.zeros(384, dtype=torch.float16), "future_emb_valid": torch.tensor(False)}
 
 
 class DinoDriftTeacherTargetBuilder(AbstractTargetBuilder):
