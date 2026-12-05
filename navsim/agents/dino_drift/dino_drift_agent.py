@@ -50,6 +50,10 @@ class DinoDriftAgent(AbstractAgent):
                  teacher_selection=False, checkpoint_path=None, resume_path=None, lr=2e-4):
         # NAVSIM's evaluation-only scene interface excludes teacher diagnostics from sensor-only submissions.
         super().__init__(requires_scene=teacher_selection)
+        import os
+        if os.environ.get("DINO_CPU_AFFINITY"):
+            from .cache_by_log import apply_cpu_affinity
+            apply_cpu_affinity(os.environ["DINO_CPU_AFFINITY"])
         self.config = config
         self.builders_only = builders_only
         self.requires_metric_cache = pdm_selection

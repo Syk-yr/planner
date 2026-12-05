@@ -20,6 +20,7 @@ class DinoDriftConfig:
     use_grid_mask: bool = True
     full_history_status: bool = False
     save_calibration: bool = True
+    image_cache_codec: str = "webp_lossless"
     hidden_dim: int = 192
     decoder_depth: int = 3
     num_heads: int = 6
@@ -100,6 +101,7 @@ class DinoDriftConfig:
             "teacher_type": ("world4scorer", "drivor"),
             "positive_weight_mode": ("uniform", "utility_softmax"),
             "selector_type": ("drivor_quality", "anchor_cls"),
+            "image_cache_codec": ("webp_lossless", "jpeg95", "jpeg92", "raw"),
         }
         for field, values in choices.items():
             if getattr(self, field) not in values:
