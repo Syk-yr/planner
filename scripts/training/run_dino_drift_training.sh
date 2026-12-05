@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-export NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-/home/syk/planner/data/exp}"
-export W4S_CKPT="${W4S_CKPT:-/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt}"
+export OPENSCENE_DATA_ROOT="/home/syk/planner/data/navsim"
+export NUPLAN_MAPS_ROOT="/home/syk/planner/data/maps"
+export NAVSIM_EXP_ROOT="/home/syk/planner/data/exp"
+export W4S_CKPT="/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt"
 DINO_CACHE="${DINO_CACHE:-$NAVSIM_EXP_ROOT/dino_w4s_cache_v1}"
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrain}"
 BATCH_SIZE="${BATCH_SIZE:-16}"

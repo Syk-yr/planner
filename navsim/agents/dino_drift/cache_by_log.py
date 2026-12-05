@@ -142,18 +142,12 @@ def _discover_feature_files(cache_root: Path, feature_filename: str) -> List[Pat
     if not cache_root.is_dir():
         return []
     found: List[Path] = []
-    for child in sorted(cache_root.iterdir()):
-        if not child.is_dir():
-            continue
-        direct = child / feature_filename
-        if direct.is_file():
-            found.append(direct)
-            continue
-        for token_dir in sorted(child.iterdir()):
-            if token_dir.is_dir():
-                candidate = token_dir / feature_filename
-                if candidate.is_file():
-                    found.append(candidate)
+    for root, dirs, filenames in os.walk(cache_root, followlinks=True):
+        dirs.sort()
+        for name in filenames:
+            if name == feature_filename or (name.startswith("dino_drift_feature_v1") and name.endswith(".gz")):
+                found.append(Path(root) / name)
+    found.sort()
     return found
 
 
@@ -186,21 +180,31 @@ def repack_existing_cache(
     target_codec: str,
     num_workers: int,
     allowed_cpus: List[int],
+    *,
+    strict_dir: bool = False,
 ) -> Dict[str, int]:
     """Convert existing raw/mismatched feature .gz files in-place to reclaim disk space."""
-    cleanup_stale_tmps(cache_root)
     stats = {"total": 0, "converted": 0, "skipped": 0, "corrupt_removed": 0, "saved_bytes": 0}
-    if target_codec == "raw" or not cache_root.is_dir():
+    if not cache_root.is_dir():
+        if strict_dir:
+            raise FileNotFoundError(f"Cache directory does not exist: {cache_root}")
+        logger.info("Cache directory %s does not exist yet; skipping repack", cache_root)
         return stats
+    cleanup_stale_tmps(cache_root)
+    if target_codec == "raw":
+        logger.info("Target image_cache_codec is 'raw'; skipping repack in %s", cache_root)
+        return stats
+
+    logger.info("Scanning %s for existing feature caches (%s)...", cache_root, feature_filename)
     files = _discover_feature_files(cache_root, feature_filename)
     stats["total"] = len(files)
     if not files:
+        logger.warning("No %s files found under %s", feature_filename, cache_root)
         return stats
 
     logger.info(
-        "Scanning %d existing %s files under %s for in-place %s repack (workers=%d, cpus=%s)",
+        "Found %d feature files under %s; starting in-place %s repack (workers=%d, cpus=%s)",
         len(files),
-        feature_filename,
         cache_root,
         target_codec,
         num_workers,
@@ -210,7 +214,7 @@ def repack_existing_cache(
     def _record(status: str, delta: int, index: int) -> None:
         stats[status] += 1
         stats["saved_bytes"] += delta
-        if index % 2000 == 0 or index == len(files):
+        if index == 1 or index % 200 == 0 or index == len(files):
             logger.info(
                 "[repack %d/%d] converted=%d, skipped=%d, corrupt_removed=%d, reclaimed=%.2f GiB",
                 index,
@@ -236,12 +240,14 @@ def repack_existing_cache(
 
     remaining = files[cursor:]
     if not remaining:
+        logger.info("Repack complete: %s", stats)
         return stats
 
     if num_workers <= 1:
         for offset, path in enumerate(remaining, cursor + 1):
             status, delta = _repack_single_file((str(path), target_codec))
             _record(status, delta, offset)
+        logger.info("Repack complete: %s", stats)
         return stats
 
     ctx = mp.get_context("spawn")
@@ -252,8 +258,9 @@ def repack_existing_cache(
         initargs=(allowed_cpus,),
     ) as pool:
         tasks = ((str(path), target_codec) for path in remaining)
-        for offset, (status, delta) in enumerate(pool.map(_repack_single_file, tasks, chunksize=8), cursor + 1):
+        for offset, (status, delta) in enumerate(pool.map(_repack_single_file, tasks, chunksize=4), cursor + 1):
             _record(status, delta, offset)
+    logger.info("Repack complete: %s", stats)
     return stats
 
 
@@ -425,7 +432,7 @@ def main(cfg: DictConfig) -> None:
 
     if repack_only:
         workers = _resolve_num_workers(cfg, allowed_cpus, uses_gpu=False)
-        repack_existing_cache(cache_root, feat_builder_name, target_codec, workers, allowed_cpus)
+        repack_existing_cache(cache_root, feat_builder_name, target_codec, workers, allowed_cpus, strict_dir=True)
         return
 
     features = {builder.get_unique_name() + ".gz": builder for builder in agent.get_feature_builders()}

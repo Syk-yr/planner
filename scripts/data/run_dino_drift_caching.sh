@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-# 服务器上的数据、地图、缓存输出和教师权重。
-export OPENSCENE_DATA_ROOT="${OPENSCENE_DATA_ROOT:-/home/syk/planner/data/navsim}"  # 内含 navsim_logs/ 和 sensor_blobs/
-export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-/home/syk/planner/data/maps}"
-export NAVSIM_EXP_ROOT="${NAVSIM_EXP_ROOT:-/home/syk/planner/data/exp}"
-export W4S_CKPT="${W4S_CKPT:-/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt}"
+# 服务器上的数据、地图、缓存输出和教师权重（显式覆盖 shell 中可能残留的旧环境变量）。
+export OPENSCENE_DATA_ROOT="/home/syk/planner/data/navsim"  # 内含 navsim_logs/ 和 sensor_blobs/
+export NUPLAN_MAPS_ROOT="/home/syk/planner/data/maps"
+export NAVSIM_EXP_ROOT="/home/syk/planner/data/exp"
+export W4S_CKPT="/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt"
 FUTURE_PT="${FUTURE_PT:-/home/syk/planner/data/ckpt/realized_future_emb_navtrain_f7_camf0.pt}"
 DINO_CACHE="${DINO_CACHE:-$NAVSIM_EXP_ROOT/dino_w4s_cache_v1}"
 IMAGE_CODEC="${IMAGE_CODEC:-webp_lossless}"  # 可选: webp_lossless | jpeg95 | jpeg92 | raw
