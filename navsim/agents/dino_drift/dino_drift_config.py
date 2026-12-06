@@ -20,7 +20,7 @@ class DinoDriftConfig:
     use_grid_mask: bool = True
     full_history_status: bool = False
     save_calibration: bool = True
-    image_cache_codec: str = "webp_lossless"
+    image_cache_codec: str = "raw" # "webp_lossless"
     hidden_dim: int = 192
     decoder_depth: int = 3
     num_heads: int = 6

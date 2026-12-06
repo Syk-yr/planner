@@ -1,0 +1,55 @@
+{
+    // 使用 IntelliSense 了解相关属性。 
+    // 悬停以查看现有属性的描述。
+    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+
+        {
+            "name": "Python 调试程序: 当前文件",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal"
+        },
+        {
+            "name": "NAVSIM: pdm_score",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${env:NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_pdm_score.py",
+            "cwd": "${env:NAVSIM_DEVKIT_ROOT}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "CKPT": "/home/syk/workspace/planner-navsim/exp/drift_agent_train/2026.11.01.18.01-updrit_bevloss/lightning_logs/version_0/checkpoints/epoch99-step66500.ckpt",
+                "RAY_DEBUG_POST_MORTEM": "1"
+            },
+            "args": [
+                "train_test_split=navtest",
+                "agent=drift_agent",
+                "worker=ray_distributed",
+                "agent.checkpoint_path=${env:CKPT}",
+                "experiment_name=drift_agent_eval"
+            ]
+        },
+        {
+            "name": "NAVSIM: pdm_score",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${env:NAVSIM_DEVKIT_ROOT}/navsim/planning/script/run_pdm_score.py",
+            "cwd": "${env:NAVSIM_DEVKIT_ROOT}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "CKPT": "/home/syk/workspace/planner-navsim/exp/drift_agent_train/2026.11.01.18.01-updrit_bevloss/lightning_logs/version_0/checkpoints/epoch99-step66500.ckpt"
+            },
+            "args": [
+                "train_test_split=navtest",
+                "agent=drift_agent",
+                "worker=single_machine_thread_pool",
+                "agent.checkpoint_path=${env:CKPT}",
+                "experiment_name=drift_agent_eval"
+            ]
+        }
+    ]
+}

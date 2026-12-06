@@ -3,3 +3,4 @@ __pycache__
 exp/*
 2021*
 tests/*
+!tests/test_dino_drift_pixel_cache.py

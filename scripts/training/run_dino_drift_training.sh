@@ -1,36 +1,19 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-export OPENSCENE_DATA_ROOT="/home/syk/planner/data/navsim"
-export NUPLAN_MAPS_ROOT="/home/syk/planner/data/maps"
-export NAVSIM_EXP_ROOT="/home/syk/planner/data/exp"
-export W4S_CKPT="/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt"
+export OPENSCENE_DATA_ROOT="/mnt/F/navsim"
+export NUPLAN_MAPS_ROOT="/home/syk/workspace/Planner/dataset/nuplan/maps"
+export NAVSIM_EXP_ROOT="/mnt/F"
+export W4S_CKPT="/home/syk/workspace/planner-navsim/exp/ckpt/w4s_navsim_ep23.ckpt"
 DINO_CACHE="${DINO_CACHE:-$NAVSIM_EXP_ROOT/dino_w4s_cache_v1}"
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrain}"
-BATCH_SIZE="${BATCH_SIZE:-16}"
+BATCH_SIZE="${BATCH_SIZE:-8}"
 EPOCHS="${EPOCHS:-20}"
-# WebP 无损解码建议配 8~10 个 worker（12 个 E-core 下兼顾主进程与后台解码吞吐）。
-NUM_WORKERS="${NUM_WORKERS:-8}"
-
-# 默认绑定至稳定的 E-core（16-27），规避 i7-14700KF 高频核心（尤其 CPU 8-11）不稳定引发的 SIGSEGV。
-export DINO_CPU_AFFINITY="${DINO_CPU_AFFINITY:-16-27}"
-export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
-export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
-export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+NUM_WORKERS="${NUM_WORKERS:-$(nproc)}"
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 export NAVSIM_DEVKIT_ROOT="$PWD"
 export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
-
-run_pinned() {
-  if [[ -n "${DINO_CPU_AFFINITY:-}" && "${DINO_CPU_AFFINITY}" != "all" ]] \
-     && command -v taskset >/dev/null 2>&1 \
-     && taskset -c "$DINO_CPU_AFFINITY" true >/dev/null 2>&1; then
-    taskset -c "$DINO_CPU_AFFINITY" "$@"
-  else
-    "$@"
-  fi
-}
 
 mode="${1:-crzr}"
 if (( $# )); then shift; fi
@@ -56,9 +39,11 @@ if [[ ${CONDA_DEFAULT_ENV:-} != plan ]] && [[ -f /home/syk/miniconda3/etc/profil
   conda activate plan
 fi
 set -u
+unset DINO_CPU_AFFINITY
 
-run_pinned python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
+python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
   agent=dino_drift_agent \
+  agent.config.image_cache_codec=raw \
   "train_test_split=$TRAIN_TEST_SPLIT" \
   "experiment_name=$exp_name" \
   "cache_path='$DINO_CACHE'" \

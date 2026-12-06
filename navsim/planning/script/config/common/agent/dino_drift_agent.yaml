@@ -23,7 +23,7 @@ config:
   use_grid_mask: true
   ego_dim: 11
   save_calibration: true
-  image_cache_codec: 'webp_lossless'
+  image_cache_codec: raw' #'webp_lossless'
   full_history_status: false
   anchor_path: null
   hidden_dim: 192

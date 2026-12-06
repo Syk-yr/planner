@@ -54,7 +54,7 @@ class DinoDriftFeatureBuilder(AbstractFeatureBuilder):
                         for s in agent_input.ego_statuses]).astype(np.float32)
         if ego.shape != (4, 11) or not np.isfinite(ego).all():
             raise ValueError("Expected four finite [pose, velocity, acceleration, command] ego states")
-        stacked = pack_cached_image(torch.stack(images), getattr(self.config, "image_cache_codec", "webp_lossless"))
+        stacked = pack_cached_image(torch.stack(images), getattr(self.config, "image_cache_codec", "raw"))
         result = {"image": stacked, "ego_status": torch.from_numpy(ego)}
         if self.config.save_calibration:
             result.update(cam_K=torch.from_numpy(np.stack(intrinsics)), lidar2cam=torch.from_numpy(np.stack(transforms)))

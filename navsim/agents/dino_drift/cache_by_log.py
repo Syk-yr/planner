@@ -2,6 +2,7 @@
 
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import replace
+import errno
 import gzip
 import logging
 import multiprocessing as mp
@@ -9,7 +10,7 @@ import os
 import pickle
 from pathlib import Path
 import shutil
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import AbstractSet, Dict, Iterable, List, Optional, Tuple
 from uuid import uuid4
 import zlib
 
@@ -20,6 +21,7 @@ import torch
 
 from navsim.agents.dino_drift.dino_drift_features import (
     DinoDriftFeatureBuilder,
+    DinoDriftTargetBuilder,
     DinoDriftTeacherTargetBuilder,
     _CachedImageTensor,
     pack_cached_image,
@@ -30,8 +32,8 @@ from navsim.planning.training.dataset import load_feature_target_from_pickle
 
 logger = logging.getLogger(__name__)
 
-# 默认绑定至稳定的 E-core（16-27），规避 i7-14700KF 高频核心（尤其 CPU 8-11）不稳定引发的 SIGSEGV。
-DEFAULT_CPU_AFFINITY = "16-27"
+# 默认不限制 CPU 亲和性；如需绑核可通过 +cpu_affinity 或 DINO_CPU_AFFINITY 显式指定。
+DEFAULT_CPU_AFFINITY = "all"
 LOW_DISK_HEADROOM_BYTES = 256 * 1024 * 1024
 CORRUPT_CACHE_ERRORS = (
     EOFError,
@@ -41,6 +43,7 @@ CORRUPT_CACHE_ERRORS = (
     ValueError,
     RuntimeError,
 )
+PIXEL_CACHE_READ_ERRORS = CORRUPT_CACHE_ERRORS + (OSError, KeyError, IndexError, TypeError, OverflowError)
 
 _WORKER_STATE: Dict[str, object] = {}
 
@@ -98,10 +101,10 @@ def apply_cpu_affinity(spec: Optional[str] = None) -> List[int]:
     return list(range(count))
 
 
-def _configure_worker_runtime(allowed_cpus: List[int]) -> None:
-    if allowed_cpus and hasattr(os, "sched_setaffinity"):
+def _configure_worker_runtime(affinity_cpus: Optional[List[int]] = None) -> None:
+    if affinity_cpus and hasattr(os, "sched_setaffinity"):
         try:
-            os.sched_setaffinity(0, set(allowed_cpus))
+            os.sched_setaffinity(0, set(affinity_cpus))
         except OSError:
             pass
     torch.set_num_threads(1)
@@ -182,6 +185,7 @@ def repack_existing_cache(
     allowed_cpus: List[int],
     *,
     strict_dir: bool = False,
+    affinity_cpus: Optional[List[int]] = None,
 ) -> Dict[str, int]:
     """Convert existing raw/mismatched feature .gz files in-place to reclaim disk space."""
     stats = {"total": 0, "converted": 0, "skipped": 0, "corrupt_removed": 0, "saved_bytes": 0}
@@ -191,9 +195,6 @@ def repack_existing_cache(
         logger.info("Cache directory %s does not exist yet; skipping repack", cache_root)
         return stats
     cleanup_stale_tmps(cache_root)
-    if target_codec == "raw":
-        logger.info("Target image_cache_codec is 'raw'; skipping repack in %s", cache_root)
-        return stats
 
     logger.info("Scanning %s for existing feature caches (%s)...", cache_root, feature_filename)
     files = _discover_feature_files(cache_root, feature_filename)
@@ -255,7 +256,7 @@ def repack_existing_cache(
         max_workers=num_workers,
         mp_context=ctx,
         initializer=_configure_worker_runtime,
-        initargs=(allowed_cpus,),
+        initargs=(affinity_cpus,),
     ) as pool:
         tasks = ((str(path), target_codec) for path in remaining)
         for offset, (status, delta) in enumerate(pool.map(_repack_single_file, tasks, chunksize=4), cursor + 1):
@@ -264,10 +265,21 @@ def repack_existing_cache(
     return stats
 
 
-def _prefetch_feature_dict(path: Path) -> Optional[dict]:
-    if not path.is_file():
-        return None
-    return load_feature_target_from_pickle(path)
+def _prefetch_feature_dict(path: Path, config) -> dict:
+    data = load_feature_target_from_pickle(path)
+    if not isinstance(data, dict) or not all(isinstance(value, torch.Tensor) for value in data.values()):
+        raise ValueError("Expected a pixels cache dictionary of tensors")
+    width, height = config.image_size
+    image = data["image"]
+    if image.dtype != torch.uint8 or image.shape != (4, 3, height, width):
+        raise ValueError(f"Invalid four-camera image: {image.dtype} {tuple(image.shape)}")
+    shapes = {"ego_status": (4, 11)}
+    if config.save_calibration:
+        shapes.update(cam_K=(4, 3, 3), lidar2cam=(4, 4, 4))
+    for key, shape in shapes.items():
+        if data[key].shape != shape or not data[key].isfinite().all():
+            raise ValueError(f"Expected finite {key} with shape {shape}")
+    return data
 
 
 def _cache_log(
@@ -278,82 +290,117 @@ def _cache_log(
     targets: dict,
     force: bool,
     prefetch_threads: int = 1,
-) -> int:
+    excluded: AbstractSet[str] = frozenset(),
+) -> Tuple[int, List[str]]:
     filenames = (*features, *targets)
     pending: List[Tuple[str, str, Path]] = []
+    skipped: List[str] = []
     for token, frames in loader.scene_frames_dicts.items():
         log_name = frames[history_frames - 1]["log_name"]
+        sample = f"{log_name}/{token}"
+        if sample in excluded:
+            skipped.append(sample)
+            continue
         directory = cache_root / log_name / token
         if not force and all((directory / name).is_file() for name in filenames):
             continue
         pending.append((token, log_name, directory))
 
     if not pending:
-        return 0
+        return 0, skipped
+
+    def skip_pixel_error(log_name: str, token: str, source: Path, exc: Exception) -> None:
+        if isinstance(exc, torch.cuda.OutOfMemoryError):
+            raise exc
+        if isinstance(exc, OSError) and exc.errno not in (None, errno.ENOENT):
+            raise exc
+        if isinstance(exc, FileNotFoundError) and exc.filename and not Path(exc.filename).is_relative_to(source):
+            raise exc
+        sample = f"{log_name}/{token}"
+        report_path = os.environ.get("DINO_PIXEL_ERRORS_FILE")
+        if report_path:
+            with open(report_path, "ab", buffering=0) as output:
+                output.write((sample + "\n").encode("utf-8"))
+        logger.warning("Skipping bad pixels for %s (%s): %s: %s", sample, source, type(exc).__name__, exc)
+        skipped.append(sample)
 
     # In teacher-only GPU passes, prefetch and decode cached four-view WebP features across E-core threads.
     can_prefetch_teacher = (
         not features
-        and prefetch_threads > 1
         and targets
         and all(isinstance(b, DinoDriftTeacherTargetBuilder) and b.config.feature_cache_path for b in targets.values())
     )
     if can_prefetch_teacher:
-        first_builder = next(iter(targets.values()))
-        feat_name = DinoDriftFeatureBuilder(first_builder.config).get_unique_name() + ".gz"
-        feat_root = Path(first_builder.config.feature_cache_path)
+        config = next(iter(targets.values())).config
+        feat_name = DinoDriftFeatureBuilder(config).get_unique_name() + ".gz"
+        feat_root = Path(config.feature_cache_path)
+        if not feat_root.is_dir():
+            raise FileNotFoundError(f"Pixels cache directory does not exist: {feat_root}")
         written = 0
         with ThreadPoolExecutor(max_workers=prefetch_threads) as pool:
             window = min(len(pending), prefetch_threads * 2)
             futures = {}
             for idx in range(window):
                 tok, lg, _ = pending[idx]
-                futures[idx] = pool.submit(_prefetch_feature_dict, feat_root / lg / tok / feat_name)
+                futures[idx] = pool.submit(_prefetch_feature_dict, feat_root / lg / tok / feat_name, config)
             next_submit = window
             for idx, (token, log_name, directory) in enumerate(pending):
-                prefetched = futures.pop(idx).result()
+                ready = futures.pop(idx)
                 if next_submit < len(pending):
                     tok_n, lg_n, _ = pending[next_submit]
-                    futures[next_submit] = pool.submit(_prefetch_feature_dict, feat_root / lg_n / tok_n / feat_name)
+                    futures[next_submit] = pool.submit(_prefetch_feature_dict, feat_root / lg_n / tok_n / feat_name, config)
                     next_submit += 1
                 try:
+                    prefetched = ready.result()
+                except PIXEL_CACHE_READ_ERRORS as exc:
+                    skip_pixel_error(log_name, token, feat_root / log_name / token / feat_name, exc)
+                    continue
+                try:
                     directory.mkdir(parents=True, exist_ok=True)
-                    scene = None if prefetched is not None else loader.get_scene_from_token(token)
                     for name, builder in targets.items():
-                        payload = (
-                            builder.label_features(prefetched)
-                            if prefetched is not None
-                            else builder.compute_targets(scene)
-                        )
-                        _write_cache(directory / name, payload)
+                        _write_cache(directory / name, builder.label_features(prefetched))
                 except Exception:
                     logger.exception("Caching failed for %s/%s", log_name, token)
                     raise
                 written += 1
-        return written
+        return written, skipped
 
+    if features and not loader._sensor_blobs_path.is_dir():
+        raise FileNotFoundError(f"Sensor directory does not exist: {loader._sensor_blobs_path}")
     written = 0
     for token, log_name, directory in pending:
         try:
-            scene = loader.get_scene_from_token(token)
-            directory.mkdir(parents=True, exist_ok=True)
+            pixel_data = {}
             if features:
-                agent_input = scene.get_agent_input()
-                for name, builder in features.items():
-                    _write_cache(directory / name, builder.compute_features(agent_input))
+                try:
+                    scene = loader.get_scene_from_token(token)
+                    agent_input = scene.get_agent_input()
+                    pixel_data = {name: builder.compute_features(agent_input) for name, builder in features.items()}
+                    for name, builder in targets.items():
+                        if isinstance(builder, DinoDriftTargetBuilder):
+                            pixel_data[name] = builder.compute_targets(scene)
+                except (OSError, EOFError, KeyError, IndexError, ValueError, TypeError, OverflowError) as exc:
+                    skip_pixel_error(log_name, token, loader._sensor_blobs_path, exc)
+                    continue
+            else:
+                scene = loader.get_scene_from_token(token)
+            directory.mkdir(parents=True, exist_ok=True)
+            for name, payload in pixel_data.items():
+                _write_cache(directory / name, payload)
             for name, builder in targets.items():
-                _write_cache(directory / name, builder.compute_targets(scene))
+                if name not in pixel_data:
+                    _write_cache(directory / name, builder.compute_targets(scene))
         except Exception:
             logger.exception("Caching failed for %s/%s", log_name, token)
             raise
         written += 1
-    return written
+    return written, skipped
 
 
-def _init_log_worker(cfg_dict: dict, allowed_cpus: List[int]) -> None:
+def _init_log_worker(cfg_dict: dict, affinity_cpus: Optional[List[int]], excluded: AbstractSet[str]) -> None:
     from pytorch_lightning import seed_everything
 
-    _configure_worker_runtime(allowed_cpus)
+    _configure_worker_runtime(affinity_cpus)
     cfg = OmegaConf.create(cfg_dict)
     seed_everything(cfg.seed, workers=True)
     agent = instantiate(cfg.agent)
@@ -364,6 +411,7 @@ def _init_log_worker(cfg_dict: dict, allowed_cpus: List[int]) -> None:
         sensor_path=Path(cfg.sensor_blobs_path),
         cache_root=Path(cfg.cache_path),
         force=bool(cfg.force_cache_computation),
+        excluded=excluded,
         scene_filter=scene_filter,
         features={b.get_unique_name() + ".gz": b for b in agent.get_feature_builders()},
         targets={b.get_unique_name() + ".gz": b for b in agent.get_target_builders()},
@@ -371,7 +419,7 @@ def _init_log_worker(cfg_dict: dict, allowed_cpus: List[int]) -> None:
     )
 
 
-def _process_single_log(log_path_str: str) -> Tuple[str, int, int]:
+def _process_single_log(log_path_str: str) -> Tuple[str, int, int, List[str]]:
     path = Path(log_path_str)
     scene_filter = _WORKER_STATE["scene_filter"]
     log_filter = replace(scene_filter, log_names=[path.stem], max_scenes=None)
@@ -382,16 +430,17 @@ def _process_single_log(log_path_str: str) -> Tuple[str, int, int]:
         _WORKER_STATE["sensor_config"],
     )
     count = len(loader)
-    written = _cache_log(
+    written, skipped = _cache_log(
         loader,
         _WORKER_STATE["cache_root"],
         log_filter.num_history_frames,
         _WORKER_STATE["features"],
         _WORKER_STATE["targets"],
         _WORKER_STATE["force"],
+        excluded=_WORKER_STATE["excluded"],
     )
     del loader
-    return (path.name, count, written)
+    return path.name, count, written, skipped
 
 
 def _resolve_num_workers(cfg: DictConfig, allowed_cpus: List[int], uses_gpu: bool) -> int:
@@ -417,9 +466,16 @@ def main(cfg: DictConfig) -> None:
     from pytorch_lightning import seed_everything
 
     affinity_spec = OmegaConf.select(cfg, "cpu_affinity", default=None)
+    raw_affinity = affinity_spec if affinity_spec is not None else os.environ.get("DINO_CPU_AFFINITY", DEFAULT_CPU_AFFINITY)
+    restrict_affinity = bool(parse_cpu_affinity(raw_affinity))
     allowed_cpus = apply_cpu_affinity(affinity_spec)
-    _configure_worker_runtime(allowed_cpus)
-    logger.info("Active CPU affinity (%d logical cores): %s", len(allowed_cpus), allowed_cpus)
+    affinity_cpus = allowed_cpus if restrict_affinity else None
+    logger.info(
+        "Active CPUs (%d logical cores%s): %s",
+        len(allowed_cpus),
+        ", pinned" if restrict_affinity else ", unrestricted",
+        allowed_cpus,
+    )
 
     seed_everything(cfg.seed, workers=True)
     agent = instantiate(cfg.agent)
@@ -427,12 +483,20 @@ def main(cfg: DictConfig) -> None:
     cleanup_stale_tmps(cache_root)
 
     repack_only = bool(OmegaConf.select(cfg, "repack_only", default=False))
-    target_codec = getattr(agent.config, "image_cache_codec", "webp_lossless")
+    target_codec = getattr(agent.config, "image_cache_codec", "raw")
     feat_builder_name = DinoDriftFeatureBuilder(agent.config).get_unique_name() + ".gz"
 
     if repack_only:
         workers = _resolve_num_workers(cfg, allowed_cpus, uses_gpu=False)
-        repack_existing_cache(cache_root, feat_builder_name, target_codec, workers, allowed_cpus, strict_dir=True)
+        repack_existing_cache(
+            cache_root,
+            feat_builder_name,
+            target_codec,
+            workers,
+            allowed_cpus,
+            strict_dir=True,
+            affinity_cpus=affinity_cpus,
+        )
         return
 
     features = {builder.get_unique_name() + ".gz": builder for builder in agent.get_feature_builders()}
@@ -440,11 +504,18 @@ def main(cfg: DictConfig) -> None:
     uses_gpu = any(isinstance(builder, DinoDriftTeacherTargetBuilder) for builder in targets.values())
     num_workers = _resolve_num_workers(cfg, allowed_cpus, uses_gpu=uses_gpu)
 
-    # Automatically repack already-cached raw feature files in-place before extracting remaining logs.
-    auto_repack = bool(OmegaConf.select(cfg, "repack_existing", default=True))
-    if features and auto_repack and not cfg.force_cache_computation and target_codec != "raw":
+    # 默认不在 pixels 之前自动执行 repack；如需在提取前转换已有缓存，可显式传 +repack_existing=true。
+    auto_repack = bool(OmegaConf.select(cfg, "repack_existing", default=False))
+    if features and auto_repack and not cfg.force_cache_computation:
         repack_workers = _resolve_num_workers(cfg, allowed_cpus, uses_gpu=False)
-        repack_existing_cache(cache_root, feat_builder_name, target_codec, repack_workers, allowed_cpus)
+        repack_existing_cache(
+            cache_root,
+            feat_builder_name,
+            target_codec,
+            repack_workers,
+            allowed_cpus,
+            affinity_cpus=affinity_cpus,
+        )
 
     scene_filter = instantiate(cfg.train_test_split.scene_filter)
     data_path = Path(cfg.navsim_log_path)
@@ -457,18 +528,30 @@ def main(cfg: DictConfig) -> None:
     if not logs:
         raise FileNotFoundError(f"No logs matched the selected split in {data_path}")
 
+    report_path = os.environ.get("DINO_PIXEL_ERRORS_FILE")
+    report = Path(report_path) if report_path else None
+    excluded = set(report.read_text(encoding="utf-8").splitlines()) if report else set()
+    total = total_written = total_skipped = 0
+
+    def record_log(index: int, name: str, count: int, written: int, skipped: List[str]) -> None:
+        nonlocal total, total_written, total_skipped
+        total += count
+        total_written += written
+        total_skipped += len(skipped)
+        excluded.update(skipped)
+        logger.info("[%d/%d] %s: wrote %d, reused %d, skipped (bad pixels) %d",
+                    index, len(logs), name, written, count - written - len(skipped), len(skipped))
+
     if not uses_gpu and num_workers > 1 and len(logs) > 1 and scene_filter.max_scenes is None:
         logger.info("Caching %d logs in parallel with %d CPU workers", len(logs), num_workers)
         cfg_dict = OmegaConf.to_container(cfg, resolve=True)
         ctx = mp.get_context("spawn")
-        total = 0
-        total_written = 0
         completed = 0
         with ProcessPoolExecutor(
             max_workers=num_workers,
             mp_context=ctx,
             initializer=_init_log_worker,
-            initargs=(cfg_dict, allowed_cpus),
+            initargs=(cfg_dict, affinity_cpus, excluded),
         ) as pool:
             inflight = {}
             log_iter: Iterable[Path] = iter(logs)
@@ -480,48 +563,30 @@ def main(cfg: DictConfig) -> None:
                 done, _ = wait(inflight, return_when=FIRST_COMPLETED)
                 for future in done:
                     inflight.pop(future)
-                    log_name, count, written = future.result()
                     completed += 1
-                    total += count
-                    total_written += written
-                    logger.info(
-                        "[%d/%d] %s: wrote %d, reused %d",
-                        completed,
-                        len(logs),
-                        log_name,
-                        written,
-                        count - written,
-                    )
+                    record_log(completed, *future.result())
                     nxt = next(log_iter, None)
                     if nxt is not None:
                         inflight[pool.submit(_process_single_log, str(nxt))] = nxt
-        logger.info("Finished caching %d selected scenes (wrote %d, reused %d)", total, total_written, total - total_written)
-        return
-
-    sensor_config = agent.get_sensor_config()
-    prefetch_threads = min(4, max(1, len(allowed_cpus))) if uses_gpu else 1
-    total = 0
-    for index, path in enumerate(logs, 1):
-        remaining = None if scene_filter.max_scenes is None else scene_filter.max_scenes - total
-        if remaining is not None and remaining <= 0:
-            break
-        logger.info("[%d/%d] Loading %s", index, len(logs), path)
-        log_filter = replace(scene_filter, log_names=[path.stem], max_scenes=remaining)
-        loader = SceneLoader(data_path, sensor_path, log_filter, sensor_config)
-        count = len(loader)
-        written = _cache_log(
-            loader,
-            cache_root,
-            log_filter.num_history_frames,
-            features,
-            targets,
-            cfg.force_cache_computation,
-            prefetch_threads=prefetch_threads,
-        )
-        del loader
-        total += count
-        logger.info("[%d/%d] %s: wrote %d, reused %d", index, len(logs), path.name, written, count - written)
-    logger.info("Finished caching %d selected scenes", total)
+    else:
+        sensor_config = agent.get_sensor_config()
+        prefetch_threads = min(4, max(1, len(allowed_cpus))) if uses_gpu else 1
+        for index, path in enumerate(logs, 1):
+            remaining = None if scene_filter.max_scenes is None else scene_filter.max_scenes - total
+            if remaining is not None and remaining <= 0:
+                break
+            logger.info("[%d/%d] Loading %s", index, len(logs), path)
+            log_filter = replace(scene_filter, log_names=[path.stem], max_scenes=remaining)
+            loader = SceneLoader(data_path, sensor_path, log_filter, sensor_config)
+            count = len(loader)
+            written, skipped = _cache_log(loader, cache_root, log_filter.num_history_frames, features, targets,
+                                         cfg.force_cache_computation, prefetch_threads, excluded)
+            del loader
+            record_log(index, path.name, count, written, skipped)
+    logger.info("Finished caching %d selected scenes (wrote %d, reused %d, skipped (bad pixels) %d)",
+                total, total_written, total - total_written - total_skipped, total_skipped)
+    if excluded and not report:
+        logger.warning("Skipped pixels samples (log/token):\n%s", "\n".join(sorted(excluded)))
 
 
 if __name__ == "__main__":
