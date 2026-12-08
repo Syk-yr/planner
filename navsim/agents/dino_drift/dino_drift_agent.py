@@ -89,20 +89,30 @@ class DinoDriftAgent(AbstractAgent):
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
         if self.config.architecture_mode == "crzr" and architecture != "crzr":
             raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
-        readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias")
-        with_readout = (readout_keys[0] in raw) if resume else self.config.use_future_emb_loss
+        readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias",
+                        "selector.latent_readout.weight")
+        with_future = resume and readout_keys[0] in raw
+        with_latent = resume and readout_keys[2] in raw
+        legacy_prefix = architecture == "crzr" and "selector.scene_attention.0.self_attn.in_proj_weight" in raw
+        ego_key = "selector.ego_projection.weight" if "selector.ego_projection.weight" in raw else "decoder.ego_projection.weight"
+        ego_width = raw[ego_key].shape[1]
+        if ego_width not in (self.config.ego_dim, 4 * self.config.ego_dim):
+            raise ValueError(f"Unsupported checkpoint ego input width {ego_width}")
         self.config = replace(self.config, architecture_mode=architecture,
-                              use_future_emb_loss=with_readout and architecture == "crzr")
+                              full_history_status=ego_width == 4 * self.config.ego_dim,
+                              use_future_emb_loss=with_future,
+                              latent_distill_weight=self.config.latent_distill_weight if with_latent else 0.)
         if legacy and self.config.selector_type == "anchor_cls" and self.config.use_aux_quality_loss is None:
             self.config = replace(self.config, use_aux_quality_loss=any(key.startswith("selector.") for key in raw))
-        self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy)
+        self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy,
+                                     legacy_prefix=legacy_prefix, with_latent_readout=with_latent)
         if resume:
             # Lightning restores live weights, optimizer, scheduler, and callback state together.
             self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
                                           len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
             return
         ema = _model_keys(checkpoint["ema_state_dict"]) if self.config.use_ema and "ema_state_dict" in checkpoint else None
-        if architecture == "crzr" and not self.config.use_future_emb_loss:
+        if architecture == "crzr":
             for key in readout_keys:
                 raw.pop(key, None)
                 if ema is not None:

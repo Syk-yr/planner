@@ -1,9 +1,10 @@
-"""Fixed-anchor reconstruction and scene-conditional multi-temperature drift field."""
+"""Pose reconstruction and scene-conditional multi-temperature drift field."""
 import math
 from typing import Dict, Tuple, Optional
 
 import torch
 import torch.nn.functional as F
+from scipy.optimize import linear_sum_assignment
 
 
 def pose_difference(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -130,17 +131,42 @@ def official_drift_target(
     return target.detach(), scale_inputs.detach(), info
 
 
-def matched_trajectory_loss(
-    pred, positives, weights, *, gt_idx, rec_weight=1.0,
-    drift_weight=0.05, temperatures=(0.02, 0.05, 0.2),
-    teacher_student_logits=None, repair_weight=0.0, safety_gates=(0.90, 0.90, 0.80),
-):
-    """DD pose L1 with existing all-mode matching; drift only on full XY.
+@torch.no_grad()
+def _cover_assignment(pred, prior, positives, weights):
+    """Reserve the closest generated mode for GT, then cover each remaining valid target once."""
+    valid = weights > 0
+    costs = pose_difference(pred[:, :, None], positives[:, None]).abs().mean((-2, -1))
+    gt_idx = costs[:, :, 0].argmin(1)
+    # SciPy solves small rectangular problems on CPU. Transfer the batch together.
+    weighted = (costs * weights[:, None]).cpu().numpy()
+    assignments = torch.full(pred.shape[:2], -1, dtype=torch.long)
+    for b, (gt_mode, active) in enumerate(zip(gt_idx.tolist(), valid.cpu())):
+        assignments[b, gt_mode] = 0
+        supports = active.nonzero().flatten()[1:]
+        if len(supports):
+            modes = [m for m in range(pred.shape[1]) if m != gt_mode]
+            if len(supports) > len(modes):
+                raise ValueError("One-to-one coverage requires at least as many modes as valid positives")
+            rows, cols = linear_sum_assignment(weighted[b][modes][:, supports.numpy()])
+            assignments[b, [modes[r] for r in rows]] = supports[cols]
+    assignments = assignments.to(pred.device)
+    covered = assignments >= 0
 
-    Poses are physical [B,M,8,3] (x,y,heading). The fixed-anchor class is
-    bound to human GT; other modes match valid supports by mean XY distance.
-    Optional safety repair uses the same support match and the current group's frozen teacher scores.
-    """
+    safe = valid.clone()
+    safe[:, 0] = ~valid[:, 1:].any(1)
+    distance = (prior[:, :, None, :, :2] - positives[:, None, :, :, :2]).norm(dim=-1).mean(-1)
+    nearest = distance.masked_fill(~safe[:, None], torch.inf).argmin(-1)
+    targets = torch.where(covered, assignments, nearest)
+    cover_mass = weights.gather(1, targets) * covered
+    weak_mass = (~covered).float() / (~covered).sum(1, keepdim=True).clamp_min(1)
+    return targets, gt_idx, cover_mass, weak_mass
+
+
+def matched_trajectory_loss(
+    pred, positives, weights, *, prior=None, gt_idx=None, relaxed_wta_eps=.05, rec_weight=1.0,
+    drift_weight=0.05, temperatures=(0.02, 0.05, 0.2),
+):
+    """Use CRZR coverage with the sampled prior, or fixed-anchor reconstruction for the baseline."""
     if (pred.ndim != 4 or pred.shape[-2:] != (8, 3) or positives.ndim != 4 or
             positives.shape[0] != pred.shape[0] or positives.shape[2:] != (8, 3) or
             min(*pred.shape, positives.shape[1]) < 1):
@@ -148,10 +174,14 @@ def matched_trajectory_loss(
     batch, modes, steps, dims = pred.shape
     if weights.shape != positives.shape[:2]:
         raise ValueError('Positive weights must be [B,P]')
-    if (gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
-            gt_idx.device != pred.device or (gt_idx < 0).any() or (gt_idx >= modes).any()):
-        raise ValueError('gt_idx must contain one fixed-anchor label per scene')
-    for value in (rec_weight, drift_weight, repair_weight):
+    if prior is None:
+        if (gt_idx is None or gt_idx.shape != (batch,) or gt_idx.dtype != torch.long or
+                gt_idx.device != pred.device or (gt_idx < 0).any() or (gt_idx >= modes).any()):
+            raise ValueError('Baseline reconstruction needs one fixed-anchor index per scene')
+    elif (gt_idx is not None or prior.shape != pred.shape or not torch.isfinite(prior).all()
+          or not 0 <= relaxed_wta_eps <= 1):
+        raise ValueError('Coverage needs paired finite prior poses and epsilon in [0,1]')
+    for value in (rec_weight, drift_weight):
         if not math.isfinite(float(value)) or value < 0:
             raise ValueError('Loss weights must be finite and non-negative')
     pred = pred.float()
@@ -163,12 +193,14 @@ def matched_trajectory_loss(
         raise ValueError('Non-finite predicted or valid target poses')
     positives = positives.masked_fill(~valid[..., None, None], 0.)
     batch_idx = torch.arange(batch, device=pred.device)
-    with torch.no_grad():
+    if prior is not None:
+        nearest, gt_idx, cover_mass, weak_mass = _cover_assignment(pred, prior.detach().float(), positives, weights)
+        mass = (1 - relaxed_wta_eps) * cover_mass + relaxed_wta_eps * weak_mass
+    else:
         costs = (pred.detach()[:, :, None, :, :2] - positives[:, None, :, :, :2]).norm(dim=-1).mean(-1)
         costs = costs.masked_fill(~valid[:, None], torch.inf)
         support_ade, nearest = costs.min(dim=-1)
         nearest[batch_idx, gt_idx] = 0
-        targets = positives.gather(1, nearest[..., None, None].expand(-1, -1, steps, dims))
         eps = 0.1
         weak_budget = eps * (modes - 1) / modes
         # Only weak modes beyond 2 m from every valid support gain relative weight.
@@ -176,6 +208,7 @@ def matched_trajectory_loss(
         priority[batch_idx, gt_idx] = 0.0
         mass = weak_budget * priority / priority.sum(dim=1, keepdim=True).clamp_min(1.0)
         mass[batch_idx, gt_idx] = 1.0 - weak_budget
+    targets = positives.gather(1, nearest[..., None, None].expand(-1, -1, steps, dims))
     residual = pose_difference(pred, targets)
     errors = residual.abs().mean(dim=(-2, -1))
     loss_rec = rec_weight * (errors * mass).sum(1).mean()
@@ -194,21 +227,10 @@ def matched_trajectory_loss(
         info.update(raw=diff.detach().square().mean(), scale_inputs=scale)
     else:
         info.update(raw=pred.new_zeros(()), scale_inputs=pred.new_zeros(()))
-    loss_repair = repair_active = repair_mean = pred.new_zeros(())
-    if repair_weight > 0 and teacher_student_logits is not None:
-        if teacher_student_logits.shape != (batch, modes, 6) or not teacher_student_logits.isfinite().all():
-            raise ValueError("Repair requires finite teacher logits for the current [B,M,6] candidate group")
-        with torch.no_grad():
-            gates = pred.new_tensor(safety_gates)
-            if (gates.shape != (3,) or not ((gates >= 0) & (gates <= 1)).all() or gates.sum() <= 0):
-                raise ValueError("NC/DAC/TTC repair thresholds must be in [0,1] with positive sum")
-            safe_scores = teacher_student_logits[..., [0, 1, 3]].float().sigmoid()
-            violation = (gates - safe_scores).clamp_min(0.).sum(-1) / gates.sum()
-            repair_active = (violation > 0).float().mean()
-            repair_mean = violation.mean()
-        loss_repair = repair_weight * (violation * errors).mean()
-    info.update(loss_repair=loss_repair, repair_active_fraction=repair_active, repair_mean_weight=repair_mean)
     with torch.no_grad():
+        if prior is not None:
+            info.update(loss_rec_cover=(cover_mass * errors).sum(1).mean(),
+                        loss_rec_unmatched=(weak_mass * errors).sum(1).mean())
         rec_gradient = residual.sign() * mass[..., None, None] * rec_weight / (steps * dims)
         rec_flat, field_flat = rec_gradient.flatten(1), field_gradient.flatten(1)
         rec_norm, field_norm = rec_flat.norm(dim=-1), field_flat.norm(dim=-1)
@@ -218,7 +240,7 @@ def matched_trajectory_loss(
             matched_positive_idx=nearest, matched_gt_rec=errors[batch_idx, gt_idx].mean(),
             all_mode_support_rec=errors.mean(), worst_mode_support_rec=errors.max(1).values.mean(),
             rec_refine_mode_fraction=(nearest > 0).float().mean(),
-            rec_supervised_mode_fraction=pred.new_tensor(float(rec_weight > 0)),
+            rec_supervised_mode_fraction=((rec_weight * mass) > 0).float().mean(),
             matched_rec_output_grad_norm=rec_norm.mean(), output_grad_norm=field_norm.mean(),
             output_grad_rec_ratio=ratio.mean(), rec_grad_cosine=cosine.mean(),
             effective_weight=pred.new_tensor(drift_weight),

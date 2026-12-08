@@ -34,7 +34,8 @@ class AgentLightningModule(pl.LightningModule):
             if v is not None:
                 self.log(f"{logging_prefix}/{k}", v, on_step=True, on_epoch=True, prog_bar=True, sync_dist=True,
                          batch_size=next(iter(features.values())).shape[0])
-        return loss_dict['loss']
+        # Offline CRZR validation has a separate aggregate because online labels are unavailable.
+        return loss_dict["loss"] if "loss" in loss_dict else loss_dict["loss_offline"]
 
     def training_step(self, batch: Tuple[Dict[str, Tensor], Dict[str, Tensor]], batch_idx: int) -> Tensor:
         """

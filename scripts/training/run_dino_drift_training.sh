@@ -28,7 +28,8 @@ case "$mode" in
     ) ;;
   baseline)
     exp_name="${EXP_NAME:-dino_drift_w4s_ep${EPOCHS}}"
-    mode_args=(agent.config.architecture_mode=baseline) ;;
+    mode_args=(agent.config.architecture_mode=baseline
+               agent.config.dedup_lat_scale=0 agent.config.positive_weight_mode=utility_softmax) ;;
   *)
     echo "用法: bash $0 [crzr|baseline] [Hydra 参数...]" >&2
     exit 2 ;;

@@ -48,7 +48,7 @@ config:
   cache_teacher_targets: true
   max_teacher_positives: 8
   gt_majority_mass: 0.6
-  positive_weight_mode: 'utility_softmax'
+  positive_weight_mode: 'uniform'
   positive_temperature: 1.0
   max_step_distance: 15.0
   max_speed_change: 6.0
@@ -57,6 +57,9 @@ config:
   gate_ttc: 0.80
   gate_ddc: 0.85
   min_pairwise_distance: 0.25
+  dedup_lat_scale: 0.9
+  dedup_lon_ratio: 0.10
+  dedup_lon_min: 1.0
   selector_type: 'drivor_quality'
   selector_num_layers: 2
   architecture_mode: 'baseline'
@@ -65,7 +68,9 @@ config:
   future_loss_weight: 1.0
   rank_loss_weight: 0.5
   rank_temperature: 1.0
-  repair_weight: 0.5
+  repair_weight: 0.0
+  relaxed_wta_eps: 0.05
+  latent_distill_weight: 0.5
   use_aux_quality_loss: null
   validate_student_scores: false
   rec_weight: 1.0

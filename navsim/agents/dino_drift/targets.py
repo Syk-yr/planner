@@ -50,7 +50,7 @@ def gt_anchor_indices(fixed_anchor_xy: Tensor, gt_poses: Tensor) -> Tensor:
 
 @torch.no_grad()
 def teacher_positive_bank(gt: Tensor, targets: Mapping[str, Tensor], config, current_velocity=None):
-    """Greedily choose safe, distinct teacher modes for attraction and weak reconstruction."""
+    """Select distinct teacher supports using the same physical scales for the whole scene."""
     poses = targets["teacher_trajectories"].float()
     logits = targets["teacher_subscore_logits"].float()
     if poses.ndim != 4 or poses.shape[1] == 0 or poses.shape[2:] != (8, 3) or gt.shape != (poses.shape[0], 8, 3):
@@ -69,22 +69,37 @@ def teacher_positive_bank(gt: Tensor, targets: Mapping[str, Tensor], config, cur
     eligible &= steps.diff(dim=2).norm(dim=-1).amax(-1) / .5 <= config.max_speed_change
     thresholds = logits.new_tensor([config.gate_nc, config.gate_dac, config.gate_ddc, config.gate_ttc])
     eligible &= (logits[..., :4].sigmoid() >= thresholds).all(-1)
-    eligible &= (xy - gt[:, None, :, :2]).norm(dim=-1).mean(-1) >= config.min_pairwise_distance
+    if config.dedup_lat_scale:
+        travel = xy[:, :, -1].norm(dim=-1).masked_fill(~eligible, 0.).amax(dim=1)
+        travel = torch.maximum(travel, gt[:, -1, :2].norm(dim=-1))
+        lon_scale = (config.dedup_lon_ratio * travel).clamp_min(config.dedup_lon_min)
+        scale = torch.stack((lon_scale, torch.full_like(lon_scale, config.dedup_lat_scale)), dim=-1)[:, None, None]
+        threshold = 1.
+    else:
+        scale, threshold = 1., config.min_pairwise_distance
+
+    def distinct_from(reference):
+        return ((xy - reference[:, None, :, :2]) / scale).norm(dim=-1).mean(-1) >= threshold
+
+    eligible &= distinct_from(gt)
     scores = nav1_selection_scores(logits)
     batch = torch.arange(len(gt), device=gt.device)
-    selected = gt[:, None].expand(-1, 1 + config.max_teacher_positives, -1, -1).clone()
-    selected_scores = scores.new_zeros(len(gt), config.max_teacher_positives)
+    slots = config.max_teacher_positives
+    if config.architecture_mode == "crzr":
+        slots = min(slots, 8, config.num_modes - 1)
+    selected = gt[:, None].expand(-1, 1 + slots, -1, -1).clone()
+    selected_scores = scores.new_zeros(len(gt), slots)
     valid = torch.zeros_like(selected_scores, dtype=torch.bool)
-    for slot in range(config.max_teacher_positives):
+    for slot in range(slots):
         index = scores.masked_fill(~eligible, -torch.inf).argmax(dim=1)
         active = eligible[batch, index]
         candidate = poses[batch, index]
         selected[:, slot + 1] = torch.where(active[:, None, None], candidate, gt)
         selected_scores[:, slot] = scores[batch, index]
         valid[:, slot] = active
-        eligible &= (xy - candidate[:, None, :, :2]).norm(dim=-1).mean(-1) >= config.min_pairwise_distance
+        eligible &= distinct_from(candidate)
         eligible[batch, index] = False
-    if config.max_teacher_positives == 0:
+    if slots == 0:
         return selected, gt.new_ones(len(gt), 1)
     active = valid.any(dim=1, keepdim=True)
     weight_logits = torch.zeros_like(selected_scores)

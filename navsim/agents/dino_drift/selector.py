@@ -63,12 +63,29 @@ def ranking_kl_loss(student_logits: Tensor, teacher_logits: Tensor, temperature:
         return F.kl_div(log_q, log_p, reduction="batchmean", log_target=True) * temperature ** 2
 
 
+class PrefixSceneAttention(nn.Module):
+    """Each trajectory prefix queries the shared scene independently."""
+
+    def __init__(self, dim, heads):
+        super().__init__()
+        self.query_norm = nn.LayerNorm(dim)
+        self.cross_attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.ffn_norm = nn.LayerNorm(dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    def forward(self, query, memory):
+        attended, _ = self.cross_attn(self.query_norm(query), memory, memory, need_weights=False)
+        x = query + attended
+        return x + self.ffn(self.ffn_norm(x))
+
+
 class TrajectoryQualitySelector(nn.Module):
     """Score a set of physical ego-frame trajectories against four-view scene tokens."""
 
     def __init__(
         self, scene_dim: int = 256, ego_dim: int = 11, hidden_dim: int = 256, num_heads: int = 4,
-        num_layers: int = 2, legacy: bool = False, causal_rollout: bool = False, with_future_readout: bool = False
+        num_layers: int = 2, legacy: bool = False, causal_rollout: bool = False, with_future_readout: bool = False,
+        with_latent_readout: bool = False, legacy_prefix: bool = False,
     ):
         super().__init__()
 
@@ -76,6 +93,7 @@ class TrajectoryQualitySelector(nn.Module):
             return nn.Sequential(nn.Linear(steps * 3, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, hidden_dim))
 
         self.causal_rollout = causal_rollout
+        self.independent_prefix = causal_rollout and not legacy_prefix
         if causal_rollout:
             if legacy or num_layers != 2:
                 raise ValueError("Causal rollout requires two non-legacy selector layers")
@@ -89,6 +107,8 @@ class TrajectoryQualitySelector(nn.Module):
             if not causal_rollout:
                 raise ValueError("The +2s readout requires a prefix encoder")
             self.future_readout_2s = nn.Linear(hidden_dim, 384)
+        if with_latent_readout:
+            self.latent_readout = nn.Linear(hidden_dim, 256, bias=False)
         self.scene_projection = (
             nn.Identity() if scene_dim == hidden_dim else nn.Linear(scene_dim, hidden_dim)
         )
@@ -98,7 +118,10 @@ class TrajectoryQualitySelector(nn.Module):
                 d_model=hidden_dim, nhead=num_heads, dim_feedforward=hidden_dim * 4,
                 dropout=0.0, activation="gelu", batch_first=True, norm_first=True,
             )
-        self.scene_attention = layer() if legacy else nn.ModuleList(layer() for _ in range(num_layers))
+        if self.independent_prefix:
+            self.scene_attention = nn.ModuleList([PrefixSceneAttention(hidden_dim, num_heads), layer()])
+        else:
+            self.scene_attention = layer() if legacy else nn.ModuleList(layer() for _ in range(num_layers))
         self.scene_norm = nn.Identity() if legacy else nn.LayerNorm(hidden_dim)
         self.ego_projection = nn.Linear(ego_dim, hidden_dim)
         if not legacy:
@@ -114,8 +137,11 @@ class TrajectoryQualitySelector(nn.Module):
             nn.Linear(hidden_dim, len(SUBSCORE_NAMES)),
         )
 
-    def _prefix_state(self, prefix, memory):
-        return self.stage1_norm(self.scene_attention[0](self.prefix_encoder(prefix.flatten(2)), memory))
+    def _prefix_state(self, prefix, memory, ego_emb):
+        query = self.prefix_encoder(prefix.flatten(2))
+        if self.independent_prefix:
+            query = query + ego_emb
+        return self.stage1_norm(self.scene_attention[0](query, memory))
 
     def _evaluate(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor):
         if candidates.ndim != 4 or candidates.shape[-2:] != (8, 3) or candidates.shape[1] == 0:
@@ -128,9 +154,10 @@ class TrajectoryQualitySelector(nn.Module):
         # Give the selector actual candidate geometry without a score gradient to the generator.
         poses = candidates.detach()
         memory = self.scene_norm(self.scene_projection(scene_tokens))
+        ego_emb = self.ego_projection(ego_status)[:, None]
         z_2s = z_4s = None
         if self.causal_rollout:
-            z_2s = self._prefix_state(poses[:, :, :4], memory)
+            z_2s = self._prefix_state(poses[:, :, :4], memory, ego_emb)
             queries = z_2s + self.suffix_encoder(poses[:, :, 4:].flatten(2))
             z_4s = self.stage2_norm(self.scene_attention[1](queries, memory))
             context = z_4s
@@ -141,7 +168,8 @@ class TrajectoryQualitySelector(nn.Module):
             else:
                 for layer in self.scene_attention:
                     context = layer(context, memory)
-        context = context + self.ego_projection(ego_status)[:, None]
+        if not self.independent_prefix:
+            context = context + ego_emb
         if self.legacy:
             logits = self.subscore_head(context)
         else:
@@ -153,7 +181,7 @@ class TrajectoryQualitySelector(nn.Module):
     def predict_logits(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Tensor:
         return self._evaluate(candidates, scene_tokens, ego_status)[0]
 
-    def loss_on_gt_future(self, gt_poses, scene_tokens, future_emb_2s, future_emb_valid):
+    def loss_on_gt_future(self, gt_poses, scene_tokens, ego_status, future_emb_2s, future_emb_valid):
         if not hasattr(self, "future_readout_2s"):
             raise ValueError("loss_on_gt_future requires with_future_readout=True")
         if scene_tokens.ndim != 3 or scene_tokens.shape[0] == 0 or scene_tokens.shape[1] == 0:
@@ -169,11 +197,22 @@ class TrajectoryQualitySelector(nn.Module):
             # The realized-future target trains the prefix branch and its readout only.
             with torch.no_grad():
                 memory = self.scene_norm(self.scene_projection(scene_tokens.float()))
-            prefix = self._prefix_state(gt_poses.detach()[:, None, :4].float(), memory)
+                ego_emb = self.ego_projection(ego_status.float())[:, None] if self.independent_prefix else None
+            prefix = self._prefix_state(gt_poses.detach()[:, None, :4].float(), memory, ego_emb)
             pred = self.future_readout_2s(prefix[:, 0])
             denom = (pred.norm(dim=-1) * target.norm(dim=-1)).clamp_min(1e-8)
             error = 1. - (pred * target).sum(dim=-1) / denom
             return error.masked_fill(~future_emb_valid, 0.).sum() / future_emb_valid.sum().clamp_min(1)
+
+    def loss_on_teacher_latents(self, z_4s, teacher_latent):
+        """Mean candidate-wise cosine error for a single paired teacher/student group."""
+        with torch.autocast(z_4s.device.type, enabled=False):
+            pred = self.latent_readout(z_4s.float())
+            if pred.shape != teacher_latent.shape or pred.ndim != 3:
+                raise ValueError("Teacher latents must pair with student candidates [B,K,256]")
+            target = teacher_latent.detach().float()
+            denom = (pred.norm(dim=-1) * target.norm(dim=-1)).clamp_min(1e-8)
+            return (1. - (pred * target).sum(dim=-1) / denom).mean()
 
     def loss_on_teacher_candidates(
         self, targets: Mapping[str, Tensor], scene_tokens: Tensor, ego_status: Tensor

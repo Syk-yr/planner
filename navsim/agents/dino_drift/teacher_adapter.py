@@ -90,14 +90,15 @@ class ReferencePlanner(nn.Module):
         params.update({"vision." + k: v for k, v in visual.items()})
         self.load_state_dict(params, strict=True)
 
-    def score(self, poses, scene, ego):
+    def score(self, poses, scene, ego, return_latent=False):
         q = self.pos_embed(poses.detach().flatten(2))
         if self.world:
             q = self.future_predictor.out_norm(self.future_predictor.predictor(q, scene))
         else:
             q = self.scorer_attention(q, scene)
         features = q + ego
-        return torch.cat([self.scorer.pred_score[name](features) for name in SUBSCORE_NAMES], dim=-1)
+        logits = torch.cat([self.scorer.pred_score[name](features) for name in SUBSCORE_NAMES], dim=-1)
+        return (logits, q) if return_latent else logits
 
     def generate(self, scene, ego):
         tokens = self.trajectory_decoder(self.init_feature.weight[None] + ego, scene)
@@ -121,7 +122,7 @@ class TeacherAdapter:
         return source
 
     @torch.no_grad()
-    def label(self, features, *, candidates=None, prior_candidates=None, native=True):
+    def label(self, features, *, candidates=None, prior_candidates=None, native=True, return_latent=False):
         """Score complete groups independently, sharing one clean image encoding."""
         device = self.device_for(features["image"].device)
         if self._model is None or self._pid != os.getpid():
@@ -141,12 +142,17 @@ class TeacherAdapter:
                 poses = model.generate(scene, ego)
                 logits = model.score(poses, scene, ego)
                 result.update(pack_world4scorer_targets(poses, logits, to_cpu=False))
-            if prior_candidates is not None:
-                prior = prior_candidates.detach().float().to(device)
-                result["prior_subscore_logits"] = model.score(prior, scene, ego)
-            if candidates is not None:
-                poses = candidates.detach().float().to(device)
-                result.update(student_trajectories=poses, student_subscore_logits=model.score(poses, scene, ego))
+            for name, group in (("prior", prior_candidates), ("student", candidates)):
+                if group is None:
+                    continue
+                poses = group.detach().float().to(device)
+                if return_latent:
+                    logits, result[name + "_teacher_latent"] = model.score(poses, scene, ego, return_latent=True)
+                else:
+                    logits = model.score(poses, scene, ego)
+                result[name + "_subscore_logits"] = logits
+                if name == "student":
+                    result["student_trajectories"] = poses
         if any(not tensor.isfinite().all() for tensor in result.values()):
             raise ValueError("Non-finite teacher candidate geometry or scores")
         return {k: v.to(features["image"].device) for k, v in result.items()}

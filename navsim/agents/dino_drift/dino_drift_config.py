@@ -44,13 +44,16 @@ class DinoDriftConfig:
     snapshot_tag: Optional[str] = None
     max_teacher_positives: int = 8
     gt_majority_mass: float = 0.6
-    positive_weight_mode: str = "utility_softmax"
+    positive_weight_mode: str = "uniform"
     positive_temperature: float = 1.
     gate_nc: float = .90
     gate_dac: float = .90
     gate_ttc: float = .80
     gate_ddc: float = .85
     min_pairwise_distance: float = .25
+    dedup_lat_scale: float = .9
+    dedup_lon_ratio: float = .10
+    dedup_lon_min: float = 1.
     max_step_distance: float = 15.
     max_speed_change: float = 6.
     selector_type: str = "drivor_quality"
@@ -74,7 +77,9 @@ class DinoDriftConfig:
     future_loss_weight: float = 1.0
     rank_loss_weight: float = 0.5
     rank_temperature: float = 1.0
-    repair_weight: float = 0.5
+    repair_weight: float = 0.0  # Accepted for compatibility with old Hydra configs.
+    relaxed_wta_eps: float = .05
+    latent_distill_weight: float = .5
 
     def __post_init__(self):
         import math
@@ -88,7 +93,8 @@ class DinoDriftConfig:
         if self.selector_num_layers < 1 or not math.isfinite(self.visual_lr_multiplier) or self.visual_lr_multiplier <= 0:
             raise ValueError("Invalid selector depth or visual learning rate multiplier")
         for name in ("rec_weight", "drift_weight", "consistency_weight", "quality_weight",
-                     "anchor_cls_weight", "weight_decay", "future_loss_weight", "rank_loss_weight", "repair_weight"):
+                     "anchor_cls_weight", "weight_decay", "future_loss_weight", "rank_loss_weight", "repair_weight",
+                     "latent_distill_weight", "dedup_lat_scale", "dedup_lon_ratio"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
@@ -137,13 +143,11 @@ class DinoDriftConfig:
             if (self.selector_type != "drivor_quality" or self.selector_num_layers != 2 or
                     not self.is_seg_decoder or (self.action_len, self.action_overlap) != (4, 2)):
                 raise ValueError("CRZR requires the two-layer quality selector and length-4 segments with overlap 2")
-            if self.repair_weight > 0 and self.gate_nc + self.gate_dac + self.gate_ttc == 0:
-                raise ValueError("CRZR repair needs a positive sum of NC, DAC and TTC thresholds")
             if self.snapshot_tag:
                 raise ValueError("CRZR requires online teacher scoring or native cache, not snapshot labels")
         if any(not math.isfinite(v) or v <= 0 for v in (
-            self.max_step_distance, self.max_speed_change, self.positive_temperature, *self.temperatures
-        )) or not self.temperatures or not self.min_pairwise_distance >= 0:
+            self.max_step_distance, self.max_speed_change, self.positive_temperature, self.dedup_lon_min, *self.temperatures
+        )) or not self.temperatures or not self.min_pairwise_distance >= 0 or not 0 <= self.relaxed_wta_eps <= 1:
             raise ValueError("Invalid temperature or trajectory filter thresholds")
         for tag in (self.teacher_cache_tag, self.snapshot_tag):
             if tag and not re.fullmatch(r"[A-Za-z0-9_-]+", tag):
