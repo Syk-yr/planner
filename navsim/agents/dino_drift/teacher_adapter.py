@@ -53,22 +53,28 @@ class ReferenceDecoder(nn.Module):
         return x
 
 
+def teacher_vision(config):
+    return FourViewEncoder(replace(config, scene_dim=256, num_scene_tokens_per_cam=16,
+                                   use_lora=True, lora_rank=32, use_grid_mask=False))
+
+
 class ReferencePlanner(nn.Module):
     """Inference operations and state keys of the released 64-candidate models."""
-    def __init__(self, config):
+    def __init__(self, config, *, scoring_only=False):
         super().__init__()
         self.world = config.teacher_type == "world4scorer"
-        self.vision = FourViewEncoder(replace(config, scene_dim=256, num_scene_tokens_per_cam=16,
-                                              use_lora=True, lora_rank=32, use_grid_mask=False))
         self.hist_encoding = nn.Linear(11, 256)
-        self.init_feature = nn.Embedding(64, 256)
-        self.trajectory_decoder = ReferenceDecoder()
-        self.traj_head = nn.ModuleList()
-        for _ in range(1 if self.world else 5):
-            head = nn.Module()
-            head.mlp = nn.Sequential(nn.Linear(256, 1024), nn.LayerNorm(1024), nn.ReLU(),
-                                     nn.Linear(1024, 1024), nn.LayerNorm(1024), nn.ReLU(), nn.Linear(1024, 24))
-            self.traj_head.append(head)
+        self.scoring_only = scoring_only
+        if not scoring_only:
+            self.vision = teacher_vision(config)
+            self.init_feature = nn.Embedding(64, 256)
+            self.trajectory_decoder = ReferenceDecoder()
+            self.traj_head = nn.ModuleList()
+            for _ in range(1 if self.world else 5):
+                head = nn.Module()
+                head.mlp = nn.Sequential(nn.Linear(256, 1024), nn.LayerNorm(1024), nn.ReLU(),
+                                         nn.Linear(1024, 1024), nn.LayerNorm(1024), nn.ReLU(), nn.Linear(1024, 24))
+                self.traj_head.append(head)
         self.pos_embed = nn.Sequential(nn.Linear(24, 1024), nn.ReLU(), nn.Linear(1024, 256))
         if self.world:
             self.future_predictor = nn.Module()
@@ -84,10 +90,12 @@ class ReferencePlanner(nn.Module):
 
     def load_reference(self, path):
         state = reference_state(path)
-        visual = self.vision.reference_keys(state)
-        params = {k: v for k, v in state.items() if not k.startswith(("image_backbone.", "future_predictor.realized_head."))
-                  and k != "scene_embeds"}
-        params.update({"vision." + k: v for k, v in visual.items()})
+        excluded = ("image_backbone.", "future_predictor.realized_head.")
+        if self.scoring_only:
+            excluded += ("init_feature.", "trajectory_decoder.", "traj_head.")
+        params = {k: v for k, v in state.items() if k != "scene_embeds" and not k.startswith(excluded)}
+        if not self.scoring_only:
+            params.update({"vision." + k: v for k, v in self.vision.reference_keys(state).items()})
         self.load_state_dict(params, strict=True)
 
     def score(self, poses, scene, ego, return_latent=False):
@@ -122,20 +130,40 @@ class TeacherAdapter:
         return source
 
     @torch.no_grad()
-    def label(self, features, *, candidates=None, prior_candidates=None, native=True, return_latent=False):
+    def label(self, features, *, candidates=None, prior_candidates=None, native=True, return_latent=False,
+              scene_tokens=None, scene_valid=None):
         """Score complete groups independently, sharing one clean image encoding."""
         device = self.device_for(features["image"].device)
-        if self._model is None or self._pid != os.getpid():
-            model = ReferencePlanner(self.config)
+        scoring_only = scene_tokens is not None and not native
+        if (self._model is None or self._pid != os.getpid()
+                or getattr(self._model, "scoring_only", False) != scoring_only):
+            model = ReferencePlanner(self.config, scoring_only=scoring_only)
             model.load_reference(self.config.teacher_checkpoint_path)
             self._model = model.requires_grad_(False).eval().to(device)
             self._pid = os.getpid()
         model = self._model
-        if model.init_feature.weight.device != device:
+        if model.hist_encoding.weight.device != device:
             model.to(device)
         # Keep teacher labels independent of the student's mixed-precision policy.
         with torch.autocast(device_type=device.type, enabled=False):
-            scene = model.vision(features["image"].to(device))
+            if scene_tokens is None:
+                scene = model.vision(features["image"].to(device))
+            else:
+                if scene_tokens.shape != (len(features["ego_status"]), 64, 256) or scene_tokens.dtype != torch.float32:
+                    raise ValueError("Cached teacher_scene_tokens must be FP32 [B,64,256]")
+                scene = scene_tokens.detach().to(device)
+                if scene_valid is not None:
+                    if scene_valid.shape != scene.shape[:1] or scene_valid.dtype != torch.bool:
+                        raise ValueError("teacher_scene_valid must be boolean [B]")
+                    missing = (~scene_valid).nonzero().flatten()
+                    if missing.numel():
+                        if not hasattr(model, "vision"):
+                            vision = teacher_vision(self.config)
+                            path = self.config.teacher_checkpoint_path
+                            vision.load_reference(reference_state(path), path)
+                            model.vision = vision.requires_grad_(False).eval().to(device)
+                        images = features["image"].index_select(0, missing.to(features["image"].device))
+                        scene = scene.index_copy(0, missing.to(device), model.vision(images.to(device)))
             ego = model.hist_encoding(features["ego_status"][:, -1].to(device).float())[:, None]
             result = {}
             if native:

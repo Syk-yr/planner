@@ -43,6 +43,7 @@ config:
   snapshot_checkpoint_path: null
   teacher_type: 'world4scorer'
   teacher_checkpoint_path: ${oc.env:W4S_CKPT,null}
+  use_cached_teacher_scene: false
   cache_features_enabled: true
   feature_cache_path: ${oc.select:cache_path,null}
   cache_teacher_targets: true

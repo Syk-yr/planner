@@ -34,6 +34,7 @@ class DinoDriftConfig:
     online_teacher_mode: str = "off"
     teacher_type: str = "world4scorer"
     teacher_checkpoint_path: Optional[str] = None
+    use_cached_teacher_scene: bool = False
     teacher_device: str = "auto"
     cache_features_enabled: bool = True
     feature_cache_path: Optional[str] = None

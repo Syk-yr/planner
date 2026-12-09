@@ -78,6 +78,9 @@ class DinoDriftModel(nn.Module):
             if teacher is None:
                 raise ValueError("Online teacher supervision requires a TeacherAdapter runtime")
             groups = {"prior_candidates": prior} if crzr and online_student else {}
+            if cfg.use_cached_teacher_scene and "teacher_scene_tokens" in features:
+                groups.update(scene_tokens=features["teacher_scene_tokens"],
+                              scene_valid=features["teacher_scene_valid"])
             if crzr and online_student and cfg.latent_distill_weight > 0:
                 groups["return_latent"] = True
             live_labels = teacher.label(features, native=cfg.online_native_labels,

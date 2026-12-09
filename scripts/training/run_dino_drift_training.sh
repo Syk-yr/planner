@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -eo pipefail
 
-export OPENSCENE_DATA_ROOT="/mnt/F/navsim"
-export NUPLAN_MAPS_ROOT="/home/syk/workspace/Planner/dataset/nuplan/maps"
-export NAVSIM_EXP_ROOT="/mnt/F"
-export W4S_CKPT="/home/syk/workspace/planner-navsim/exp/ckpt/w4s_navsim_ep23.ckpt"
+export OPENSCENE_DATA_ROOT="/home/syk/planner/data/navsim"
+export NUPLAN_MAPS_ROOT="/home/syk/planner/data/maps"
+export NAVSIM_EXP_ROOT="/home/syk/planner/data"
+export W4S_CKPT="/home/syk/planner/data/ckpt/w4s_navsim_ep23.ckpt"
 DINO_CACHE="${DINO_CACHE:-$NAVSIM_EXP_ROOT/dino_w4s_cache_v1}"
 TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtrain}"
-BATCH_SIZE="${BATCH_SIZE:-8}"
+BATCH_SIZE="${BATCH_SIZE:-4}"
 EPOCHS="${EPOCHS:-20}"
 NUM_WORKERS="${NUM_WORKERS:-$(nproc)}"
 
@@ -23,6 +23,7 @@ case "$mode" in
     mode_args=(
       agent.config.architecture_mode=crzr
       agent.config.online_teacher_mode=score_student_only
+      "agent.config.use_cached_teacher_scene=${USE_CACHED_TEACHER_SCENE:-true}"
       agent.config.use_future_emb_loss=true
       "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
     ) ;;

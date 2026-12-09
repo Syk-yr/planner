@@ -7,3 +7,5 @@ tests/*
 dino_w4s_cache_v1/*
 *.pyc
 tests/*
+data/*
+navsim.egg-info

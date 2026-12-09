@@ -28,6 +28,13 @@ def dump_feature_target_to_pickle(path: Path, data_dict: Dict[str, torch.Tensor]
         pickle.dump(data_dict, f)
 
 
+def _load_cached_features(builder, path):
+    features = load_feature_target_from_pickle(path)
+    if hasattr(builder, "load_cached_extras"):
+        features.update(builder.load_cached_extras(path))
+    return features
+
+
 class CacheOnlyDataset(torch.utils.data.Dataset):
     """Dataset wrapper for feature/target datasets from cache only."""
 
@@ -120,7 +127,7 @@ class CacheOnlyDataset(torch.utils.data.Dataset):
         features: Dict[str, torch.Tensor] = {}
         for builder in self._feature_builders:
             data_dict_path = token_path / (builder.get_unique_name() + ".gz")
-            data_dict = load_feature_target_from_pickle(data_dict_path)
+            data_dict = _load_cached_features(builder, data_dict_path)
             features.update(data_dict)
 
         targets: Dict[str, torch.Tensor] = {}
@@ -220,7 +227,7 @@ class Dataset(torch.utils.data.Dataset):
         features: Dict[str, torch.Tensor] = {}
         for builder in self._feature_builders:
             data_dict_path = token_path / (builder.get_unique_name() + ".gz")
-            data_dict = load_feature_target_from_pickle(data_dict_path)
+            data_dict = _load_cached_features(builder, data_dict_path)
             features.update(data_dict)
 
         targets: Dict[str, torch.Tensor] = {}

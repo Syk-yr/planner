@@ -28,7 +28,20 @@ class DinoDriftFeatureBuilder(AbstractFeatureBuilder):
         self.config = config
 
     def get_unique_name(self):
+        if self.config.use_cached_teacher_scene and self.config.teacher_checkpoint_path and not hasattr(self, "_scene_filename"):
+            from .teacher_scene_cache import scene_filename
+            self._scene_filename = scene_filename(self.config)
         return "dino_drift_feature_v1" + size_suffix(self.config) + ("" if self.config.save_calibration else "_nocalib")
+
+    def load_cached_extras(self, pixel_path):
+        if not self.config.use_cached_teacher_scene or not self.config.teacher_checkpoint_path:
+            return {}
+        from .teacher_scene_cache import read_scene
+        self.get_unique_name()
+        tokens = read_scene(pixel_path, self._scene_filename)
+        valid = tokens is not None
+        return {"teacher_scene_tokens": tokens if valid else torch.zeros(64, 256, dtype=torch.float32),
+                "teacher_scene_valid": torch.tensor(valid)}
 
     def compute_features(self, agent_input):
         images, intrinsics, transforms = [], [], []
