@@ -19,8 +19,8 @@ class ReferenceAttention(nn.Module):
         super().__init__()
         self.attn = nn.MultiheadAttention(256, 1, batch_first=True)
 
-    def forward(self, query, memory):
-        return self.attn(query, memory, memory, need_weights=False)[0]
+    def forward(self, query, memory, attn_mask=None):
+        return self.attn(query, memory, memory, attn_mask=attn_mask, need_weights=False)[0]
 
 
 class ReferenceBlock(nn.Module):
@@ -35,9 +35,9 @@ class ReferenceBlock(nn.Module):
         self.mlp_norm = nn.LayerNorm(256)
         self.mlp = Mlp(256, 1024)
 
-    def forward(self, x, memory):
+    def forward(self, x, memory, attn_mask=None):
         q = self.self_attn_norm(x)
-        x = x + self.self_attn(q, q)
+        x = x + self.self_attn(q, q, attn_mask)
         x = x + self.cross_attn(self.cross_attn_norm_q(x), self.cross_attn_norm_kv(memory))
         return x + self.mlp(self.mlp_norm(x))
 
@@ -47,10 +47,31 @@ class ReferenceDecoder(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList(ReferenceBlock() for _ in range(4))
 
-    def forward(self, x, memory):
+    def forward(self, x, memory, attn_mask=None):
         for layer in self.layers:
-            x = layer(x, memory)
+            x = layer(x, memory, attn_mask)
         return x
+
+
+def shepard_attention_mask(anchors, queries):
+    """One-way self-attention on native rows followed by independent ghost rows."""
+    # Direct coordinate differences preserve exact matches, including duplicate anchors.
+    d2 = torch.cdist(queries.flatten(2).double(), anchors.flatten(2).double(),
+                     compute_mode="donot_use_mm_for_euclid_dist").square()
+    nearest_d2, nearest = d2.min(-1, keepdim=True)
+    matches = d2 == 0
+    mass = torch.where(nearest_d2 == 0, matches.to(d2.dtype), nearest_d2 / d2.masked_fill(matches, 1.))
+    total = mass.sum(-1, keepdim=True)
+    log_prior = torch.log1p(-mass / total)
+    # Avoid cancelling a tiny positive complement at a nearly coincident anchor.
+    other_mass = mass.scatter(-1, nearest, 0.).sum(-1, keepdim=True)
+    log_prior.scatter_(-1, nearest, other_mass.log() - total.log())
+    batch, count, native = d2.shape
+    mask = anchors.new_full((batch, native + count, native + count), -torch.inf)
+    mask[:, :native, :native] = 0.
+    mask[:, native:, :native] = log_prior.to(mask.dtype)
+    mask[:, native:, native:].diagonal(dim1=1, dim2=2).zero_()
+    return mask
 
 
 def teacher_vision(config):
@@ -98,12 +119,12 @@ class ReferencePlanner(nn.Module):
             params.update({"vision." + k: v for k, v in self.vision.reference_keys(state).items()})
         self.load_state_dict(params, strict=True)
 
-    def score(self, poses, scene, ego, return_latent=False):
+    def score(self, poses, scene, ego, return_latent=False, attn_mask=None):
         q = self.pos_embed(poses.detach().flatten(2))
         if self.world:
-            q = self.future_predictor.out_norm(self.future_predictor.predictor(q, scene))
+            q = self.future_predictor.out_norm(self.future_predictor.predictor(q, scene, attn_mask))
         else:
-            q = self.scorer_attention(q, scene)
+            q = self.scorer_attention(q, scene, attn_mask)
         features = q + ego
         logits = torch.cat([self.scorer.pred_score[name](features) for name in SUBSCORE_NAMES], dim=-1)
         return (logits, q) if return_latent else logits
@@ -131,10 +152,11 @@ class TeacherAdapter:
 
     @torch.no_grad()
     def label(self, features, *, candidates=None, prior_candidates=None, native=True, return_latent=False,
-              scene_tokens=None, scene_valid=None):
+              scene_tokens=None, scene_valid=None, ghost_candidates=None, native_anchors=None):
         """Score complete groups independently, sharing one clean image encoding."""
         device = self.device_for(features["image"].device)
-        scoring_only = scene_tokens is not None and not native
+        generate_anchors = native or (ghost_candidates is not None and native_anchors is None)
+        scoring_only = scene_tokens is not None and not generate_anchors
         if (self._model is None or self._pid != os.getpid()
                 or getattr(self._model, "scoring_only", False) != scoring_only):
             model = ReferencePlanner(self.config, scoring_only=scoring_only)
@@ -166,10 +188,23 @@ class TeacherAdapter:
                         scene = scene.index_copy(0, missing.to(device), model.vision(images.to(device)))
             ego = model.hist_encoding(features["ego_status"][:, -1].to(device).float())[:, None]
             result = {}
-            if native:
-                poses = model.generate(scene, ego)
-                logits = model.score(poses, scene, ego)
-                result.update(pack_world4scorer_targets(poses, logits, to_cpu=False))
+            if generate_anchors:
+                native_anchors = model.generate(scene, ego)
+            if ghost_candidates is not None:
+                anchors = native_anchors.detach().to(device=device, dtype=torch.float32)
+                queries = ghost_candidates.detach().to(device=device, dtype=torch.float32)
+                if anchors.shape != (len(scene), 64, 8, 3) or not anchors.isfinite().all():
+                    raise ValueError("Ghost scoring requires the teacher's 64 finite native trajectories")
+                mask = shepard_attention_mask(anchors, queries)
+                logits, latent = model.score(torch.cat((anchors, queries), 1), scene, ego,
+                                             return_latent=True, attn_mask=mask)
+                count = anchors.shape[1]
+                result.update(teacher_trajectories=anchors, teacher_subscore_logits=logits[:, :count],
+                              native_teacher_latent=latent[:, :count], student_subscore_logits=logits[:, count:],
+                              student_teacher_latent=latent[:, count:])
+            elif native:
+                logits = model.score(native_anchors, scene, ego)
+                result.update(pack_world4scorer_targets(native_anchors, logits, to_cpu=False))
             for name, group in (("prior", prior_candidates), ("student", candidates)):
                 if group is None:
                     continue

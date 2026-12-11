@@ -40,12 +40,19 @@ case "$mode" in
       agent.config.use_future_emb_loss=true
       "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
     ) ;;
+  frontier)
+    exp_name="${EXP_NAME:-dino_drift_frontier_ep${EPOCHS}}"
+    mode_args=(agent.config.freeze_proposal_frontend=true
+      "agent.config.use_cached_teacher_scene=${USE_CACHED_TEACHER_SCENE:-true}"
+      "agent.config.teacher_checkpoint_path='$W4S_CKPT'")
+    ;;
   baseline)
     exp_name="${EXP_NAME:-dino_drift_w4s_ep${EPOCHS}}"
     mode_args=(agent.config.architecture_mode=baseline
                agent.config.dedup_lat_scale=0 agent.config.positive_weight_mode=utility_softmax) ;;
   --help|-h)
-    echo "用法: $0 [pdm|crzr|baseline] [Hydra 参数...]"
+    echo "用法: $0 [pdm|crzr|baseline|frontier] [Hydra 参数...]"
+    echo "frontier 用 agent.checkpoint_path 指定已训练的源规划器，用 ckpt_path 恢复已有的逐候选评分器训练。"
     echo "默认 pdm 读取已准备的固定候选和 EMA 源权重，按 val/selected_pdms 选模。"
     echo "先运行 scripts/data/prepare_dino_drift_pdm.sh 准备数据。PDM_READY_FILE 或 PDM_CACHE 可指定已准备的数据。"
     echo "BATCH_SIZE 和 EPOCHS 设置训练批量和最多轮数。"

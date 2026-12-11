@@ -81,6 +81,11 @@ class DinoDriftConfig:
     repair_weight: float = 0.0  # Accepted for compatibility with old Hydra configs.
     relaxed_wta_eps: float = .05
     latent_distill_weight: float = .5
+    freeze_proposal_frontend: bool = False
+    frontier_weight: float = 1.
+    hard_negative_count: int = 4
+    hard_negative_weight: float = .25
+    latent_utility_weight: float = 1.
     pdm_aux_weight: float = .1
     pdm_failure_weight: float = 4.
     pdm_prior_anchor_weight: float = .5
@@ -100,7 +105,8 @@ class DinoDriftConfig:
             raise ValueError("Invalid selector depth or visual learning rate multiplier")
         for name in ("rec_weight", "drift_weight", "consistency_weight", "quality_weight",
                      "anchor_cls_weight", "weight_decay", "future_loss_weight", "rank_loss_weight", "repair_weight",
-                     "latent_distill_weight", "dedup_lat_scale", "dedup_lon_ratio"):
+                     "latent_distill_weight", "dedup_lat_scale", "dedup_lon_ratio",
+                     "frontier_weight", "hard_negative_weight", "latent_utility_weight"):
             value = getattr(self, name)
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
@@ -143,6 +149,12 @@ class DinoDriftConfig:
             raise ValueError("Safety gate probabilities must be in [0,1]")
         if not math.isfinite(self.rank_temperature) or self.rank_temperature <= 0:
             raise ValueError("rank_temperature must be finite and positive")
+        if not isinstance(self.hard_negative_count, int) or not 0 <= self.hard_negative_count <= 32:
+            raise ValueError("hard_negative_count must be an integer from 0 to 32")
+        if self.freeze_proposal_frontend and (
+            self.supervision_mode not in ("offline_teacher", "online_teacher") or self.snapshot_tag
+        ):
+            raise ValueError("Frozen-proposal distillation requires native or online teacher supervision")
         if self.use_future_emb_loss and self.architecture_mode != "crzr":
             raise ValueError("use_future_emb_loss requires architecture_mode='crzr'")
         if self.supervision_mode == "pdm_selector":

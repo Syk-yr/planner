@@ -19,16 +19,18 @@ SUBSCORE_NAMES = (
 )
 
 
-def nav1_selection_scores(logits: Tensor) -> Tensor:
-    """Compute the teacher's NAVSIM-v1 log utility for every candidate."""
+def nav1_log_terms(logits: Tensor):
+    """Log safety gates and weighted log additive terms, in cache column order."""
     if logits.ndim != 3 or logits.shape[-1] != len(SUBSCORE_NAMES):
         raise ValueError("Expected subscore logits [B,K,6]")
-    # DDC has zero ranking weight in v1 but is still trained by the subscore loss.
-    nc, dac, _, ttc, progress, comfort = F.logsigmoid(logits.float()).unbind(dim=-1)
-    weighted_terms = torch.stack(
-        (ttc + math.log(5), progress + math.log(5), comfort + math.log(2)), dim=-1
-    )
-    return nc + dac + torch.logsumexp(weighted_terms, dim=-1)
+    log_p = F.logsigmoid(logits.float())
+    return log_p[..., :2], log_p[..., 3:] + log_p.new_tensor((math.log(5), math.log(5), math.log(2)))
+
+
+def nav1_selection_scores(logits: Tensor) -> Tensor:
+    """Compute the teacher's NAVSIM-v1 log utility for every candidate."""
+    gates, additive = nav1_log_terms(logits)
+    return gates[..., 0] + gates[..., 1] + torch.logsumexp(additive, dim=-1)
 
 
 def distillation_loss(student_logits: Tensor, teacher_logits: Tensor) -> Tensor:
@@ -85,7 +87,7 @@ class TrajectoryQualitySelector(nn.Module):
     def __init__(
         self, scene_dim: int = 256, ego_dim: int = 11, hidden_dim: int = 256, num_heads: int = 4,
         num_layers: int = 2, legacy: bool = False, causal_rollout: bool = False, with_future_readout: bool = False,
-        with_latent_readout: bool = False, legacy_prefix: bool = False,
+        with_latent_readout: bool = False, legacy_prefix: bool = False, pointwise: bool = False,
     ):
         super().__init__()
 
@@ -94,6 +96,9 @@ class TrajectoryQualitySelector(nn.Module):
 
         self.causal_rollout = causal_rollout
         self.independent_prefix = causal_rollout and not legacy_prefix
+        self.pointwise = pointwise
+        if pointwise and not self.independent_prefix:
+            raise ValueError("Pointwise scoring requires two independent prefix/suffix stages")
         if causal_rollout:
             if legacy or num_layers != 2:
                 raise ValueError("Causal rollout requires two non-legacy selector layers")
@@ -107,7 +112,16 @@ class TrajectoryQualitySelector(nn.Module):
             if not causal_rollout:
                 raise ValueError("The +2s readout requires a prefix encoder")
             self.future_readout_2s = nn.Linear(hidden_dim, 384)
-        if with_latent_readout:
+        if pointwise:
+            self.q_null_1 = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+            self.q_null_2 = nn.Parameter(torch.zeros(1, 1, hidden_dim))
+            self.cf_transform = nn.Linear(hidden_dim, hidden_dim, bias=False)
+            nn.init.eye_(self.cf_transform.weight)
+            self.score_norm = nn.LayerNorm(hidden_dim)
+            if with_latent_readout:
+                self.base_readout = nn.Linear(hidden_dim, 256)
+                self.diff_readout = nn.Linear(hidden_dim, 256, bias=False)
+        elif with_latent_readout:
             self.latent_readout = nn.Linear(hidden_dim, 256, bias=False)
         self.scene_projection = (
             nn.Identity() if scene_dim == hidden_dim else nn.Linear(scene_dim, hidden_dim)
@@ -119,7 +133,9 @@ class TrajectoryQualitySelector(nn.Module):
                 dropout=0.0, activation="gelu", batch_first=True, norm_first=True,
             )
         if self.independent_prefix:
-            self.scene_attention = nn.ModuleList([PrefixSceneAttention(hidden_dim, num_heads), layer()])
+            first = PrefixSceneAttention(hidden_dim, num_heads)
+            second = PrefixSceneAttention(hidden_dim, num_heads) if pointwise else layer()
+            self.scene_attention = nn.ModuleList([first, second])
         else:
             self.scene_attention = layer() if legacy else nn.ModuleList(layer() for _ in range(num_layers))
         self.scene_norm = nn.Identity() if legacy else nn.LayerNorm(hidden_dim)
@@ -137,8 +153,10 @@ class TrajectoryQualitySelector(nn.Module):
             nn.Linear(hidden_dim, len(SUBSCORE_NAMES)),
         )
 
-    def _prefix_state(self, prefix, memory, ego_emb):
+    def _prefix_state(self, prefix, memory, ego_emb, include_null=False):
         query = self.prefix_encoder(prefix.flatten(2))
+        if include_null:
+            query = torch.cat((self.q_null_1.to(query).expand(len(query), -1, -1), query), dim=1)
         if self.independent_prefix:
             query = query + ego_emb
         return self.stage1_norm(self.scene_attention[0](query, memory))
@@ -155,12 +173,19 @@ class TrajectoryQualitySelector(nn.Module):
         poses = candidates.detach()
         memory = self.scene_norm(self.scene_projection(scene_tokens))
         ego_emb = self.ego_projection(ego_status)[:, None]
-        z_2s = z_4s = None
+        z_2s = z_4s = z_base = None
         if self.causal_rollout:
-            z_2s = self._prefix_state(poses[:, :, :4], memory, ego_emb)
-            queries = z_2s + self.suffix_encoder(poses[:, :, 4:].flatten(2))
-            z_4s = self.stage2_norm(self.scene_attention[1](queries, memory))
-            context = z_4s
+            z_2s = self._prefix_state(poses[:, :, :4], memory, ego_emb, include_null=self.pointwise)
+            suffix = self.suffix_encoder(poses[:, :, 4:].flatten(2))
+            if self.pointwise:
+                suffix = torch.cat((self.q_null_2.to(suffix).expand(batch, -1, -1), suffix), dim=1)
+            z_4s = self.stage2_norm(self.scene_attention[1](z_2s + suffix, memory))
+            if self.pointwise:
+                z_base, z_4s = z_4s[:, :1], z_4s[:, 1:]
+                z_2s = z_2s[:, 1:]
+                context = self.score_norm(z_base + self.cf_transform(z_4s - z_base))
+            else:
+                context = z_4s
         else:
             context = self.trajectory_encoder(poses.flatten(2))
             if self.legacy:
@@ -176,7 +201,7 @@ class TrajectoryQualitySelector(nn.Module):
             logits = torch.cat([head(context) for head in self.subscore_heads.values()], dim=-1)
         if not torch.isfinite(logits).all():
             raise ValueError("Non-finite predicted trajectory subscores")
-        return logits, z_2s, z_4s
+        return logits, z_2s, z_4s, z_base
 
     def predict_logits(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Tensor:
         return self._evaluate(candidates, scene_tokens, ego_status)[0]
@@ -235,8 +260,11 @@ class TrajectoryQualitySelector(nn.Module):
     def forward_rollout(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Dict[str, Tensor]:
         if not self.causal_rollout:
             raise ValueError("forward_rollout requires the CRZR selector")
-        logits, z_2s, z_4s = self._evaluate(candidates, scene_tokens, ego_status)
-        return dict(self._select(candidates, logits), z_2s=z_2s, z_4s=z_4s)
+        logits, z_2s, z_4s, z_base = self._evaluate(candidates, scene_tokens, ego_status)
+        result = dict(self._select(candidates, logits), z_2s=z_2s, z_4s=z_4s)
+        if self.pointwise:
+            result["z_base"] = z_base
+        return result
 
     def forward(self, candidates: Tensor, scene_tokens: Tensor, ego_status: Tensor) -> Dict[str, Tensor]:
         if self.causal_rollout:

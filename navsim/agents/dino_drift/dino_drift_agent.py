@@ -73,6 +73,8 @@ class DinoDriftAgent(AbstractAgent):
             from .dino_drift_model import DinoDriftModel
             if checkpoint_path or resume_path:
                 self._load_checkpoint(resume_path or checkpoint_path, resume=bool(resume_path))
+            elif config.freeze_proposal_frontend:
+                raise ValueError("Frozen-proposal distillation needs a trained planner checkpoint_path")
             elif config.supervision_mode == "pdm_selector":
                 raise ValueError("PDM selector training needs the frozen CRZR source checkpoint")
             elif config.visual_init_mode == "dinov2" or config.visual_pretrained_ckpt or config.teacher_checkpoint_path:
@@ -90,33 +92,49 @@ class DinoDriftAgent(AbstractAgent):
         raw = _model_keys(checkpoint.get("state_dict", checkpoint))
         legacy = "decoder.context.query.weight" in raw
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
+        saved_frontier = "final_selector.q_null_1" in raw
+        frontier = saved_frontier or self.config.freeze_proposal_frontend
         saved_pool = any(k.startswith("prior_selector.") for k in raw)
         fixed_pool = saved_pool or self.config.supervision_mode == "pdm_selector"
         if self.config.architecture_mode == "crzr" and architecture != "crzr":
             raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
         readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias",
                         "selector.latent_readout.weight")
-        with_future = (resume or fixed_pool) and readout_keys[0] in raw
-        with_latent = (resume or fixed_pool) and readout_keys[2] in raw
-        if fixed_pool and self.config.latent_distill_weight and not with_latent:
+        with_future = not frontier and (resume or fixed_pool) and readout_keys[0] in raw
+        with_latent = not frontier and (resume or fixed_pool) and readout_keys[2] in raw
+        if fixed_pool and not frontier and self.config.latent_distill_weight and not with_latent:
             raise ValueError("PDM latent distillation requires the training checkpoint with selector.latent_readout")
         legacy_prefix = architecture == "crzr" and "selector.scene_attention.0.self_attn.in_proj_weight" in raw
         ego_key = "selector.ego_projection.weight" if "selector.ego_projection.weight" in raw else "decoder.ego_projection.weight"
         ego_width = raw[ego_key].shape[1]
         if ego_width not in (self.config.ego_dim, 4 * self.config.ego_dim):
             raise ValueError(f"Unsupported checkpoint ego input width {ego_width}")
-        self.config = replace(self.config, architecture_mode=architecture,
-                              supervision_mode="pdm_selector" if fixed_pool else self.config.supervision_mode,
+        frontier_readouts = "final_selector.base_readout.weight" in raw
+        use_latent = with_latent or (frontier and (not saved_frontier or frontier_readouts))
+        source_selector = self.config.selector_type
+        source_aux = self.config.use_aux_quality_loss
+        if frontier:
+            source_selector = "anchor_cls" if "anchor_selector.0.weight" in raw else "drivor_quality"
+            source_aux = any(k.startswith("selector.") for k in raw)
+        self.config = replace(self.config, architecture_mode=architecture, freeze_proposal_frontend=frontier,
+                              selector_type=source_selector, use_aux_quality_loss=source_aux,
+                              supervision_mode="pdm_selector" if fixed_pool and not frontier else self.config.supervision_mode,
                               full_history_status=ego_width == 4 * self.config.ego_dim,
                               use_future_emb_loss=with_future,
-                              latent_distill_weight=self.config.latent_distill_weight if with_latent else 0.)
+                              latent_distill_weight=self.config.latent_distill_weight if use_latent else 0.)
         if legacy and self.config.selector_type == "anchor_cls" and self.config.use_aux_quality_loss is None:
             self.config = replace(self.config, use_aux_quality_loss=any(key.startswith("selector.") for key in raw))
-        self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy,
+        source_config = replace(self.config, freeze_proposal_frontend=False) if frontier else self.config
+        self._model = DinoDriftModel(source_config, initialize_visual=False, legacy=legacy,
                                      legacy_prefix=legacy_prefix, with_latent_readout=with_latent)
+        self._model.config = self.config
         if saved_pool:
             self._model.enable_fixed_pool()
+        if saved_frontier:
+            self._model.enable_frontier_selector(with_readouts=frontier_readouts)
         if resume:
+            if frontier and not saved_frontier:
+                raise ValueError("Use agent.checkpoint_path to start from a source planner and ckpt_path to resume distillation")
             if fixed_pool and not saved_pool:
                 raise ValueError("Use checkpoint_path to warm-start from CRZR and ckpt_path to resume a PDM run")
             # Lightning restores live weights, optimizer, scheduler, and callback state together.
@@ -127,8 +145,11 @@ class DinoDriftAgent(AbstractAgent):
         ema = _model_keys(checkpoint["ema_state_dict"]) if use_ema and "ema_state_dict" in checkpoint else None
         if fixed_pool and not saved_pool and not ema:
             raise ValueError("The frozen CRZR producer needs the source EMA state")
-        if architecture == "crzr" and not fixed_pool:
-            for key in readout_keys:
+        if architecture == "crzr" and (not fixed_pool or frontier):
+            unused = list(readout_keys)
+            if frontier and saved_pool:
+                unused.extend("prior_" + key for key in readout_keys)
+            for key in unused:
                 raw.pop(key, None)
                 if ema is not None:
                     ema.pop(key, None)
@@ -140,6 +161,8 @@ class DinoDriftAgent(AbstractAgent):
         self._model.load_state_dict(raw, strict=True)
         if fixed_pool and not saved_pool:
             self._model.enable_fixed_pool()
+        if frontier and not saved_frontier:
+            self._model.enable_frontier_selector(with_readouts=self.config.latent_distill_weight > 0)
         self._loaded_path = str(path)
 
     def initialize(self):
@@ -147,6 +170,11 @@ class DinoDriftAgent(AbstractAgent):
             raise ValueError("NAVSIM evaluation requires a trained DinoDrift checkpoint_path")
         if self._loaded_path != str(self.checkpoint_path):
             self._load_checkpoint(self.checkpoint_path)
+        final_selector = getattr(self._model, "final_selector", None)
+        if final_selector is not None:
+            self._teacher = None
+            if hasattr(final_selector, "base_readout"):
+                del final_selector.base_readout, final_selector.diff_readout
         self.eval()
         if torch.cuda.is_available():
             self.to(torch.device("cuda", torch.cuda.current_device()))
@@ -171,7 +199,7 @@ class DinoDriftAgent(AbstractAgent):
                 and not cfg.cache_teacher_targets and not cfg.snapshot_tag):
             return [DinoDriftFutureEmbTargetBuilder(cfg)]
         targets = []
-        if not self.builders_only or cfg.cache_features_enabled:
+        if not cfg.freeze_proposal_frontend and (not self.builders_only or cfg.cache_features_enabled):
             targets.append(DinoDriftTargetBuilder())
         if cfg.supervision_mode == "offline_pdm":
             targets.append(_CachedPdmTarget(cfg))
@@ -190,7 +218,7 @@ class DinoDriftAgent(AbstractAgent):
         if self._model is None:
             raise RuntimeError("Planning requires initialized student weights or a configured visual initialization checkpoint")
         needs_teacher = self.config.supervision_mode != "pdm_selector" and targets is not None and (
-            self.config.online_native_labels or self.config.score_student_online(self.training))
+            self.config.freeze_proposal_frontend or self.config.online_native_labels or self.config.score_student_online(self.training))
         eval_teacher = targets is None and self.teacher_selection
         if (needs_teacher or eval_teacher) and self._teacher is None:
             from .teacher_adapter import TeacherAdapter

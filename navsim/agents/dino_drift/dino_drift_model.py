@@ -37,6 +37,8 @@ class DinoDriftModel(nn.Module):
         if config.selector_type == "anchor_cls":
             self.anchor_selector = nn.Sequential(nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim),
                                                  nn.ReLU(), nn.Linear(config.hidden_dim, 1))
+        if config.freeze_proposal_frontend:
+            self.enable_frontier_selector(with_readouts=config.latent_distill_weight > 0)
 
     def enable_fixed_pool(self):
         self.prior_selector = deepcopy(self.selector)
@@ -44,9 +46,27 @@ class DinoDriftModel(nn.Module):
         self.selector.requires_grad_(True)
         self.train(self.training)
 
+    def enable_frontier_selector(self, *, with_readouts):
+        self.requires_grad_(False)
+        final = TrajectoryQualitySelector(
+            self.config.scene_dim, self.decoder.ego_projection.in_features, causal_rollout=True,
+            pointwise=True, with_latent_readout=with_readouts,
+        )
+        if hasattr(self, "selector"):
+            source = self.selector.state_dict()
+            shared = {k: source[k] for k, v in final.state_dict().items()
+                      if k in source and source[k].shape == v.shape}
+            final.load_state_dict(shared, strict=False)
+        self.final_selector = final
+        self.train(self.training)
+
     def train(self, mode=True):
         super().train(mode)
-        if hasattr(self, "prior_selector"):
+        if hasattr(self, "final_selector"):
+            for name, module in self.named_children():
+                if name != "final_selector":
+                    module.eval()
+        elif hasattr(self, "prior_selector"):
             self.vision.eval()
             self.decoder.eval()
             self.prior_selector.eval()
@@ -73,13 +93,44 @@ class DinoDriftModel(nn.Module):
     @torch.no_grad()
     def fixed_candidates(self, features):
         device = features["image"].device.type
-        with torch.autocast(device_type=device, dtype=torch.float16, enabled=device == "cuda"):
+        # Ordinary NAVSIM inference runs the source in FP32. PDM replay sources
+        # explicitly generate in FP16, so keep their original deployment precision.
+        fp16 = device == "cuda" and (hasattr(self, "prior_selector") or not self.config.freeze_proposal_frontend)
+        with torch.autocast(device_type=device, dtype=torch.float16, enabled=fp16):
             scene, ego = self.scene_inputs(features)
             poses, _, _, prior, _ = self.generate_candidates(features, scene, ego)
         return scene, ego, poses, prior
 
+    def _frontier_forward(self, features, targets, teacher, teacher_selection):
+        scene, ego, poses, prior = self.fixed_candidates(features)
+        scene, ego = scene.float(), ego.float()
+        output = self.final_selector(poses.float(), scene, ego)
+        output["trajectory_candidates"] = poses
+        if prior is not None:
+            output["prior_candidates"] = prior
+        if targets is None and not teacher_selection:
+            return output
+        if teacher is None:
+            raise ValueError("Ghost supervision requires a TeacherAdapter runtime")
+        cached = self.config.use_cached_teacher_scene
+        labels = teacher.label(features, native=False, ghost_candidates=poses,
+                               native_anchors=targets.get("teacher_trajectories") if targets is not None else None,
+                               scene_tokens=features.get("teacher_scene_tokens") if cached else None,
+                               scene_valid=features.get("teacher_scene_valid") if cached else None)
+        if targets is not None:
+            from .frontier_loss import frontier_losses
+            output["losses"] = frontier_losses(self.final_selector, output, poses, scene, ego, labels, self.config)
+        else:
+            scores = nav1_selection_scores(labels["student_subscore_logits"])
+            chosen = scores.argmax(1)
+            output.update(selection_scores=scores, selected_index=chosen,
+                          trajectory=poses[torch.arange(len(poses), device=poses.device), chosen])
+        return output
+
     def forward(self, features, targets=None, teacher=None, teacher_selection=False):
         cfg = self.config
+        if cfg.freeze_proposal_frontend:
+            return self._frontier_forward(features, targets, teacher, teacher_selection)
         if hasattr(self, "prior_selector"):
             if targets is not None:
                 from .pdm_selector import pdm_pool_loss

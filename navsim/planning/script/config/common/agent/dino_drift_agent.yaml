@@ -72,6 +72,11 @@ config:
   repair_weight: 0.0
   relaxed_wta_eps: 0.05
   latent_distill_weight: 0.5
+  freeze_proposal_frontend: false
+  frontier_weight: 1.0
+  hard_negative_count: 4
+  hard_negative_weight: 0.25
+  latent_utility_weight: 1.0
   pdm_failure_weight: 4.0
   pdm_aux_weight: 0.1
   pdm_prior_anchor_weight: 0.5
