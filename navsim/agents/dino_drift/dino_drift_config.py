@@ -81,6 +81,9 @@ class DinoDriftConfig:
     repair_weight: float = 0.0  # Accepted for compatibility with old Hydra configs.
     relaxed_wta_eps: float = .05
     latent_distill_weight: float = .5
+    pdm_aux_weight: float = .1
+    pdm_failure_weight: float = 1.
+    pdm_patience: int = 5
 
     def __post_init__(self):
         import math
@@ -103,7 +106,7 @@ class DinoDriftConfig:
             "architecture_mode": ("baseline", "crzr"),
             "visual_init_mode": ("world4scorer", "drivor", "dinov2"),
             "prior_context_type": ("token_cross_attn", "cam_projective_attn"),
-            "supervision_mode": ("offline_teacher", "online_teacher", "offline_pdm", "gt_only"),
+            "supervision_mode": ("offline_teacher", "online_teacher", "offline_pdm", "pdm_selector", "gt_only"),
             "online_teacher_mode": ("off", "score_student_only", "full_online"),
             "teacher_type": ("world4scorer", "drivor"),
             "positive_weight_mode": ("uniform", "utility_softmax"),
@@ -140,6 +143,13 @@ class DinoDriftConfig:
             raise ValueError("rank_temperature must be finite and positive")
         if self.use_future_emb_loss and self.architecture_mode != "crzr":
             raise ValueError("use_future_emb_loss requires architecture_mode='crzr'")
+        if self.supervision_mode == "pdm_selector":
+            if self.architecture_mode != "crzr" or self.teacher_type != "world4scorer" or self.num_modes != 20:
+                raise ValueError("Fixed-pool PDM training requires the 20-mode CRZR World4Scorer configuration")
+            if not math.isfinite(self.pdm_failure_weight) or self.pdm_failure_weight <= 0:
+                raise ValueError("pdm_failure_weight must be positive and finite")
+            if not math.isfinite(self.pdm_aux_weight) or self.pdm_aux_weight < 0 or self.pdm_patience < 1:
+                raise ValueError("Invalid PDM auxiliary weight or patience")
         if self.architecture_mode == "crzr":
             if (self.selector_type != "drivor_quality" or self.selector_num_layers != 2 or
                     not self.is_seg_decoder or (self.action_len, self.action_overlap) != (4, 2)):

@@ -21,6 +21,31 @@ from navsim.planning.simulation.planner.pdm_planner.utils.pdm_enums import Multi
 from navsim.planning.metric_caching.metric_cache import MetricCache
 
 
+def score_pdm_candidate_group(metric_cache, candidates, future_sampling, simulator, scorer):
+    """Simulate the group once and use each candidate's own reference pair for progress."""
+    ego = metric_cache.ego_state
+    trajectories = [metric_cache.trajectory] + [transform_trajectory(t, ego) for t in candidates]
+    states = np.stack([get_trajectory_as_array(t, future_sampling, ego.time_point) for t in trajectories])
+    simulated = simulator.simulate_proposals(states, ego)
+    scorer.score_proposals(simulated, metric_cache.observation, metric_cache.centerline,
+                           metric_cache.route_lane_ids, metric_cache.drivable_area_map)
+    multi = scorer._multi_metrics
+    gate = multi.prod(axis=0)
+    progress = scorer._progress_raw * gate
+    denominator = np.maximum(progress[0], progress[1:])
+    weighted = scorer._weighted_metrics[:, 1:].copy()
+    ep = np.divide(progress[1:], denominator, out=(gate[1:] > 0).astype(np.float64),
+                   where=denominator > scorer._config.progress_distance_threshold)
+    weighted[WeightedMetricIndex.PROGRESS] = ep
+    weights = scorer._config.weighted_metrics_array
+    scores = gate[1:] * (weighted * weights[:, None]).sum(axis=0) / weights.sum()
+    return dict(no_at_fault_collisions=multi[MultiMetricIndex.NO_COLLISION, 1:].copy(),
+                drivable_area_compliance=multi[MultiMetricIndex.DRIVABLE_AREA, 1:].copy(),
+                driving_direction_compliance=weighted[WeightedMetricIndex.DRIVING_DIRECTION],
+                time_to_collision_within_bound=weighted[WeightedMetricIndex.TTC], ego_progress=ep,
+                comfort=weighted[WeightedMetricIndex.COMFORTABLE], score=scores)
+
+
 def transform_trajectory(pred_trajectory: Trajectory, initial_ego_state: EgoState) -> InterpolatedTrajectory:
     """
     Transform trajectory in global frame and return as InterpolatedTrajectory

@@ -1,4 +1,6 @@
 """Camera-only Drift generator and trajectory-conditioned quality selector."""
+from copy import deepcopy
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -36,25 +38,70 @@ class DinoDriftModel(nn.Module):
             self.anchor_selector = nn.Sequential(nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim),
                                                  nn.ReLU(), nn.Linear(config.hidden_dim, 1))
 
+    def enable_fixed_pool(self):
+        self.prior_selector = deepcopy(self.selector)
+        self.requires_grad_(False)
+        self.selector.requires_grad_(True)
+        self.train(self.training)
+
+    def train(self, mode=True):
+        super().train(mode)
+        if hasattr(self, "prior_selector"):
+            self.vision.eval()
+            self.decoder.eval()
+            self.prior_selector.eval()
+        return self
+
+    def scene_inputs(self, features):
+        scene = self.vision(features["image"])
+        if self.view_embedding is not None:
+            views = scene.reshape(len(scene), 4, -1, scene.shape[-1])
+            scene = (views + self.view_embedding.to(scene.dtype)).flatten(1, 2)
+        history = features["ego_status"]
+        return scene, history.flatten(1) if self.config.full_history_status else history[:, -1]
+
+    def generate_candidates(self, features, scene, ego, compute_overlap=False):
+        prior = prior_rollout = None
+        if self.config.architecture_mode == "crzr":
+            prior = self.decoder.prior.sample_poses(len(scene))
+            prior_selector = getattr(self, "prior_selector", self.selector)
+            prior_rollout = prior_selector.forward_rollout(prior, scene, ego)
+        poses, modes, overlap = self.decoder(scene, ego, features, compute_overlap=compute_overlap,
+                                             prior_poses=prior, prior_rollout=prior_rollout)
+        return poses, modes, overlap, prior, prior_rollout
+
+    @torch.no_grad()
+    def fixed_candidates(self, features):
+        device = features["image"].device.type
+        with torch.autocast(device_type=device, dtype=torch.float16, enabled=device == "cuda"):
+            scene, ego = self.scene_inputs(features)
+            poses, _, _, prior, _ = self.generate_candidates(features, scene, ego)
+        return scene, ego, poses, prior
+
     def forward(self, features, targets=None, teacher=None, teacher_selection=False):
         cfg = self.config
+        if hasattr(self, "prior_selector"):
+            if targets is not None:
+                from .pdm_selector import pdm_pool_loss
+                source_selector = None if self.training else self.prior_selector
+                return pdm_pool_loss(self.selector, features, targets, cfg, source_selector=source_selector)
+            scene, ego, poses, prior = self.fixed_candidates(features)
+            with torch.autocast(device_type=scene.device.type, dtype=torch.float16, enabled=scene.is_cuda):
+                output = self.selector(poses, scene, ego)
+            if teacher_selection:
+                scores = nav1_selection_scores(teacher.score_external_candidates(features, poses))
+                chosen = scores.argmax(1)
+                output.update(selection_scores=scores, selected_index=chosen,
+                              trajectory=poses[torch.arange(len(poses), device=poses.device), chosen])
+            return dict(output, trajectory_candidates=poses, prior_candidates=prior)
         crzr = cfg.architecture_mode == "crzr"
         online_student = cfg.score_student_online(self.training)
         if crzr and targets is not None and self.training and not online_student and (
             cfg.latent_distill_weight > 0 or cfg.rank_loss_weight > 0
         ):
             raise ValueError("CRZR latent distillation and ranking require online student scores during training")
-        scene = self.vision(features["image"])
-        if self.view_embedding is not None:
-            views = scene.reshape(len(scene), 4, -1, scene.shape[-1])
-            scene = (views + self.view_embedding.to(scene.dtype)).flatten(1, 2)
-        ego = features["ego_status"].flatten(1) if cfg.full_history_status else features["ego_status"][:, -1]
-        prior = prior_rollout = None
-        if crzr:
-            prior = self.decoder.prior.sample_poses(len(scene))
-            prior_rollout = self.selector.forward_rollout(prior, scene, ego)
-        poses, modes, overlap = self.decoder(scene, ego, features, compute_overlap=targets is not None,
-                                             prior_poses=prior, prior_rollout=prior_rollout)
+        scene, ego = self.scene_inputs(features)
+        poses, modes, overlap, prior, prior_rollout = self.generate_candidates(features, scene, ego, targets is not None)
         if cfg.selector_type == "drivor_quality":
             output = self.selector(poses, scene, ego)
         else:

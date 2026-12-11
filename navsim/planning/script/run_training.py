@@ -4,7 +4,7 @@ import logging
 
 import hydra
 from hydra.utils import instantiate
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 import pytorch_lightning as pl
 
@@ -90,6 +90,12 @@ def main(cfg: DictConfig) -> None:
 
     logger.info(f"Path where all results are stored: {cfg.output_dir}")
 
+    if (cfg.ckpt_path and OmegaConf.select(cfg, "agent.config.supervision_mode") == "pdm_selector"
+            and not cfg.agent.checkpoint_path):
+        from navsim.agents.dino_drift.pdm_pool_cache import resume_pool_paths
+        source, manifest = resume_pool_paths(cfg.ckpt_path, cfg.cache_path)
+        cfg.agent.checkpoint_path, cfg.cache_path = str(source), str(manifest)
+
     logger.info("Building Agent")
     agent: AbstractAgent = instantiate(cfg.agent)
 
@@ -98,7 +104,17 @@ def main(cfg: DictConfig) -> None:
         agent=agent,
     )
 
-    if cfg.use_cache_without_dataset:
+    val_loader_params = dict(cfg.dataloader.params)
+    if getattr(getattr(agent, "config", None), "supervision_mode", None) == "pdm_selector":
+        from navsim.agents.dino_drift.pdm_pool_cache import file_digest, replay_datasets
+        train_data, val_data = replay_datasets(cfg.cache_path, cfg.agent.checkpoint_path, cfg.train_logs, cfg.val_logs)
+        lightning_module.pdm_training_source = dict(
+            checkpoint=str(Path(cfg.agent.checkpoint_path).resolve()), sha256=train_data.source_sha256,
+            manifest=str(Path(cfg.cache_path).resolve()), manifest_sha256=file_digest(cfg.cache_path),
+        )
+        # Deployment scores one scene at a time. FP16 batching can change the winner of a near tie.
+        val_loader_params["batch_size"] = 1
+    elif cfg.use_cache_without_dataset:
         logger.info("Using cached data without building SceneLoader")
         assert (
             not cfg.force_cache_computation
@@ -125,7 +141,7 @@ def main(cfg: DictConfig) -> None:
     logger.info("Building Datasets")
     train_dataloader = DataLoader(train_data, **cfg.dataloader.params, shuffle=True)
     logger.info("Num training samples: %d", len(train_data))
-    val_dataloader = DataLoader(val_data, **cfg.dataloader.params, shuffle=False)
+    val_dataloader = DataLoader(val_data, **val_loader_params, shuffle=False)
     logger.info("Num validation samples: %d", len(val_data))
 
     logger.info("Building Trainer")

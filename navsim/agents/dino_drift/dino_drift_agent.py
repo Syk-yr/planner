@@ -59,6 +59,7 @@ class DinoDriftAgent(AbstractAgent):
         self.requires_metric_cache = pdm_selection
         self.teacher_selection = teacher_selection
         self.checkpoint_path = checkpoint_path
+        self._resume_dir = str(Path(resume_path).resolve().parent) if resume_path else None
         if not math.isfinite(lr) or lr <= 0:
             raise ValueError("lr must be positive and finite")
         self.lr = lr
@@ -72,6 +73,8 @@ class DinoDriftAgent(AbstractAgent):
             from .dino_drift_model import DinoDriftModel
             if checkpoint_path or resume_path:
                 self._load_checkpoint(resume_path or checkpoint_path, resume=bool(resume_path))
+            elif config.supervision_mode == "pdm_selector":
+                raise ValueError("PDM selector training needs the frozen CRZR source checkpoint")
             elif config.visual_init_mode == "dinov2" or config.visual_pretrained_ckpt or config.teacher_checkpoint_path:
                 self._model = DinoDriftModel(config)
             # Deployment code may set checkpoint_path immediately before initialize().
@@ -87,18 +90,23 @@ class DinoDriftAgent(AbstractAgent):
         raw = _model_keys(checkpoint.get("state_dict", checkpoint))
         legacy = "decoder.context.query.weight" in raw
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
+        saved_pool = any(k.startswith("prior_selector.") for k in raw)
+        fixed_pool = saved_pool or self.config.supervision_mode == "pdm_selector"
         if self.config.architecture_mode == "crzr" and architecture != "crzr":
             raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
         readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias",
                         "selector.latent_readout.weight")
-        with_future = resume and readout_keys[0] in raw
-        with_latent = resume and readout_keys[2] in raw
+        with_future = (resume or fixed_pool) and readout_keys[0] in raw
+        with_latent = (resume or fixed_pool) and readout_keys[2] in raw
+        if fixed_pool and self.config.latent_distill_weight and not with_latent:
+            raise ValueError("PDM latent distillation requires the training checkpoint with selector.latent_readout")
         legacy_prefix = architecture == "crzr" and "selector.scene_attention.0.self_attn.in_proj_weight" in raw
         ego_key = "selector.ego_projection.weight" if "selector.ego_projection.weight" in raw else "decoder.ego_projection.weight"
         ego_width = raw[ego_key].shape[1]
         if ego_width not in (self.config.ego_dim, 4 * self.config.ego_dim):
             raise ValueError(f"Unsupported checkpoint ego input width {ego_width}")
         self.config = replace(self.config, architecture_mode=architecture,
+                              supervision_mode="pdm_selector" if fixed_pool else self.config.supervision_mode,
                               full_history_status=ego_width == 4 * self.config.ego_dim,
                               use_future_emb_loss=with_future,
                               latent_distill_weight=self.config.latent_distill_weight if with_latent else 0.)
@@ -106,13 +114,20 @@ class DinoDriftAgent(AbstractAgent):
             self.config = replace(self.config, use_aux_quality_loss=any(key.startswith("selector.") for key in raw))
         self._model = DinoDriftModel(self.config, initialize_visual=False, legacy=legacy,
                                      legacy_prefix=legacy_prefix, with_latent_readout=with_latent)
+        if saved_pool:
+            self._model.enable_fixed_pool()
         if resume:
+            if fixed_pool and not saved_pool:
+                raise ValueError("Use checkpoint_path to warm-start from CRZR and ckpt_path to resume a PDM run")
             # Lightning restores live weights, optimizer, scheduler, and callback state together.
             self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
                                           len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
             return
-        ema = _model_keys(checkpoint["ema_state_dict"]) if self.config.use_ema and "ema_state_dict" in checkpoint else None
-        if architecture == "crzr":
+        use_ema = self.config.use_ema or (fixed_pool and not saved_pool)
+        ema = _model_keys(checkpoint["ema_state_dict"]) if use_ema and "ema_state_dict" in checkpoint else None
+        if fixed_pool and not saved_pool and not ema:
+            raise ValueError("The frozen CRZR producer needs the source EMA state")
+        if architecture == "crzr" and not fixed_pool:
             for key in readout_keys:
                 raw.pop(key, None)
                 if ema is not None:
@@ -123,6 +138,8 @@ class DinoDriftAgent(AbstractAgent):
                 raise ValueError("Incomplete student EMA checkpoint")
             raw.update(ema)
         self._model.load_state_dict(raw, strict=True)
+        if fixed_pool and not saved_pool:
+            self._model.enable_fixed_pool()
         self._loaded_path = str(path)
 
     def initialize(self):
@@ -172,7 +189,7 @@ class DinoDriftAgent(AbstractAgent):
     def forward(self, features, targets=None):
         if self._model is None:
             raise RuntimeError("Planning requires initialized student weights or a configured visual initialization checkpoint")
-        needs_teacher = targets is not None and (
+        needs_teacher = self.config.supervision_mode != "pdm_selector" and targets is not None and (
             self.config.online_native_labels or self.config.score_student_online(self.training))
         eval_teacher = targets is None and self.teacher_selection
         if (needs_teacher or eval_teacher) and self._teacher is None:
@@ -233,4 +250,13 @@ class DinoDriftAgent(AbstractAgent):
         callbacks = [] if self._legacy_optimizer else [SetScheduleDuration()]
         if self.config.use_ema:
             callbacks.append(TrainableEMA())
+        if self.config.supervision_mode == "pdm_selector":
+            from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
+            monitor = "val/selected_pdms"
+            callbacks.extend([
+                ModelCheckpoint(dirpath=self._resume_dir, monitor=monitor, mode="max", save_top_k=1, save_last=True,
+                                filename="epoch={epoch:02d}-pdms={val/selected_pdms:.5f}",
+                                auto_insert_metric_name=False),
+                EarlyStopping(monitor=monitor, mode="max", patience=self.config.pdm_patience),
+            ])
         return callbacks
