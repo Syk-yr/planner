@@ -72,9 +72,11 @@ config:
   repair_weight: 0.0
   relaxed_wta_eps: 0.05
   latent_distill_weight: 0.5
-  pdm_failure_weight: 1.0
+  pdm_failure_weight: 4.0
   pdm_aux_weight: 0.1
-  pdm_patience: 5
+  pdm_prior_anchor_weight: 0.5
+  pdm_trunk_lr_multiplier: 0.1
+  pdm_patience: 10
   use_aux_quality_loss: null
   validate_student_scores: false
   rec_weight: 1.0

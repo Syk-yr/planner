@@ -45,7 +45,10 @@ def optimizer_groups(model, lr, config):
             continue
         visual = name.startswith("vision.") or name == "view_embedding"
         decay = param.ndim > 1 and id(param) not in embeddings and name not in ("view_embedding", "vision.scene_embeds")
-        rate = lr * config.visual_lr_multiplier if visual else lr
+        if config.supervision_mode == "pdm_selector":
+            rate = lr if name.startswith("selector.subscore_heads.") else lr * config.pdm_trunk_lr_multiplier
+        else:
+            rate = lr * config.visual_lr_multiplier if visual else lr
         key = (rate, config.weight_decay if decay else 0.)
         groups.setdefault(key, []).append(param)
     return [{"params": params, "lr": rate, "weight_decay": decay} for (rate, decay), params in groups.items()]

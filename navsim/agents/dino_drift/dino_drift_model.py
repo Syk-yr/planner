@@ -83,8 +83,8 @@ class DinoDriftModel(nn.Module):
         if hasattr(self, "prior_selector"):
             if targets is not None:
                 from .pdm_selector import pdm_pool_loss
-                source_selector = None if self.training else self.prior_selector
-                return pdm_pool_loss(self.selector, features, targets, cfg, source_selector=source_selector)
+                return pdm_pool_loss(self.selector, features, targets, cfg, source_selector=self.prior_selector,
+                                     eval_source=not self.training)
             scene, ego, poses, prior = self.fixed_candidates(features)
             with torch.autocast(device_type=scene.device.type, dtype=torch.float16, enabled=scene.is_cuda):
                 output = self.selector(poses, scene, ego)

@@ -82,8 +82,10 @@ class DinoDriftConfig:
     relaxed_wta_eps: float = .05
     latent_distill_weight: float = .5
     pdm_aux_weight: float = .1
-    pdm_failure_weight: float = 1.
-    pdm_patience: int = 5
+    pdm_failure_weight: float = 4.
+    pdm_prior_anchor_weight: float = .5
+    pdm_trunk_lr_multiplier: float = .1
+    pdm_patience: int = 10
 
     def __post_init__(self):
         import math
@@ -148,8 +150,10 @@ class DinoDriftConfig:
                 raise ValueError("Fixed-pool PDM training requires the 20-mode CRZR World4Scorer configuration")
             if not math.isfinite(self.pdm_failure_weight) or self.pdm_failure_weight <= 0:
                 raise ValueError("pdm_failure_weight must be positive and finite")
-            if not math.isfinite(self.pdm_aux_weight) or self.pdm_aux_weight < 0 or self.pdm_patience < 1:
-                raise ValueError("Invalid PDM auxiliary weight or patience")
+            if (not math.isfinite(self.pdm_aux_weight) or self.pdm_aux_weight < 0 or self.pdm_patience < 1
+                    or not math.isfinite(self.pdm_prior_anchor_weight) or self.pdm_prior_anchor_weight < 0
+                    or not math.isfinite(self.pdm_trunk_lr_multiplier) or self.pdm_trunk_lr_multiplier <= 0):
+                raise ValueError("Invalid PDM auxiliary weight, anchor weight, trunk LR multiplier, or patience")
         if self.architecture_mode == "crzr":
             if (self.selector_type != "drivor_quality" or self.selector_num_layers != 2 or
                     not self.is_seg_decoder or (self.action_len, self.action_overlap) != (4, 2)):

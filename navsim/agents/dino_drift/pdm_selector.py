@@ -5,7 +5,7 @@ from torch.nn import functional as F
 from .selector import nav1_selection_scores
 
 
-def pdm_pool_loss(selector, features, targets, config, *, source_selector=None):
+def pdm_pool_loss(selector, features, targets, config, *, source_selector=None, eval_source=True):
     scene = features["scene_tokens"].float()
     history = features["ego_status"].float()
     ego = history.flatten(1) if config.full_history_status else history[:, -1]
@@ -20,7 +20,7 @@ def pdm_pool_loss(selector, features, targets, config, *, source_selector=None):
     # Cache and teacher order: NC, DAC, DDC, TTC, EP, Comfort.
     safety = labels[..., [0, 1, 3]]
     errors = F.binary_cross_entropy_with_logits(logits[..., [0, 1, 3]], safety, reduction="none")
-    weights = torch.where(safety == 0, config.pdm_failure_weight, 1.)
+    weights = 1. + (config.pdm_failure_weight - 1.) * (1. - safety)
     safety_loss = (weights * errors).sum((0, 1)) / weights.sum((0, 1))
     valid = (safety[..., 0] * safety[..., 1]) > 0
     ep_error = F.binary_cross_entropy_with_logits(logits[..., 4], labels[..., 4], reduction="none")
@@ -39,6 +39,15 @@ def pdm_pool_loss(selector, features, targets, config, *, source_selector=None):
         rank = (kl * informative).sum() * temp**2 / informative.sum().clamp_min(1)
         total = total + config.rank_loss_weight * rank
         losses["loss_rank_pdm"] = rank
+    prior_out = None
+    if source_selector is not None and (eval_source or config.pdm_prior_anchor_weight):
+        with torch.no_grad():
+            prior_out = source_selector(poses, scene, ego)
+    if prior_out is not None and config.pdm_prior_anchor_weight:
+        prior_safety = prior_out["subscore_logits"].float()[..., [0, 1, 3]].sigmoid()
+        anchor = F.binary_cross_entropy_with_logits(logits[..., [0, 1, 3]], prior_safety, reduction="none").sum(-1).mean()
+        total = total + config.pdm_prior_anchor_weight * anchor
+        losses["loss_prior_anchor"] = anchor
     if config.pdm_aux_weight:
         aux = F.binary_cross_entropy_with_logits(logits[..., [2, 5]], targets["teacher_aux_prob"].float())
         total = total + config.pdm_aux_weight * aux
@@ -72,8 +81,8 @@ def pdm_pool_loss(selector, features, targets, config, *, source_selector=None):
                       selected_dac0=(chosen_labels[:, 1] == 0).float().mean(),
                       selected_ttc0=(chosen_labels[:, 3] == 0).float().mean(),
                       selected_ade=(final["trajectory"][..., :2] - targets["trajectory"][..., :2]).norm(dim=-1).mean())
-        if source_selector is not None:
-            source_index = source_selector(poses, scene, ego)["selected_index"]
+        if eval_source and prior_out is not None:
+            source_index = prior_out["selected_index"]
             source_selected = scores[batch, source_index]
             losses.update(
                 source_selected_pdms=source_selected.mean(),

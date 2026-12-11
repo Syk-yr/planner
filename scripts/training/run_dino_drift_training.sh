@@ -18,13 +18,17 @@ if (( $# )) && [[ $1 != *=* ]]; then mode=$1; shift; fi
 case "$mode" in
   pdm)
     exp_name="${EXP_NAME:-crzr_pdm_selector_ep${EPOCHS}}"
-    BATCH_SIZE="${BATCH_SIZE:-32}"
+    BATCH_SIZE="${BATCH_SIZE:-256}"
     NUM_WORKERS="${NUM_WORKERS:-4}"
     mode_args=(agent.config.architecture_mode=crzr agent.config.supervision_mode=pdm_selector
       agent.config.online_teacher_mode=off agent.config.use_future_emb_loss=true agent.config.use_ema=true
-      "agent.lr=${PDM_LR:-0.0001}"
+      "agent.lr=${PDM_LR:-0.00005}"
+      "agent.config.warm_up_epoch=${PDM_WARMUP_EPOCH:-1}"
       "agent.config.rank_loss_weight=${RANK_LOSS_WEIGHT:-0.5}"
-      "agent.config.pdm_failure_weight=${PDM_FAILURE_WEIGHT:-1}"
+      "agent.config.rank_temperature=${RANK_TEMPERATURE:-0.2}"
+      "agent.config.pdm_failure_weight=${PDM_FAILURE_WEIGHT:-4.0}"
+      "agent.config.pdm_prior_anchor_weight=${PDM_PRIOR_ANCHOR_WEIGHT:-0.5}"
+      "agent.config.pdm_trunk_lr_multiplier=${PDM_TRUNK_LR_MULT:-0.1}"
       trainer.params.strategy=auto "++trainer.params.devices=1")
     ;;
   crzr)
