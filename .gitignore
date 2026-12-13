@@ -9,3 +9,7 @@ dino_w4s_cache_v1/*
 tests/*
 data/*
 navsim.egg-info
+!tests/test_dino_drift_frontier_replay.py
+
+# Independent upstream checkout used for reference only
+/World4Scorer/

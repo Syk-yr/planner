@@ -105,7 +105,8 @@ def main(cfg: DictConfig) -> None:
     )
 
     val_loader_params = dict(cfg.dataloader.params)
-    if getattr(getattr(agent, "config", None), "supervision_mode", None) == "pdm_selector":
+    agent_cfg = getattr(agent, "config", None)
+    if getattr(agent_cfg, "supervision_mode", None) == "pdm_selector":
         from navsim.agents.dino_drift.pdm_pool_cache import file_digest, replay_datasets
         train_data, val_data = replay_datasets(cfg.cache_path, cfg.agent.checkpoint_path, cfg.train_logs, cfg.val_logs)
         lightning_module.pdm_training_source = dict(
@@ -114,6 +115,20 @@ def main(cfg: DictConfig) -> None:
         )
         # Deployment scores one scene at a time. FP16 batching can change the winner of a near tie.
         val_loader_params["batch_size"] = 1
+    elif (
+        getattr(agent_cfg, "freeze_proposal_frontend", False)
+        and cfg.cache_path is not None
+        and Path(cfg.cache_path).is_file()
+    ):
+        logger.info("Using pre-extracted Frontier FP32 pool manifest: %s", cfg.cache_path)
+        from navsim.agents.dino_drift.frontier_pool_cache import frontier_replay_datasets
+        train_data, val_data = frontier_replay_datasets(
+            manifest_path=cfg.cache_path,
+            checkpoint_path=cfg.agent.checkpoint_path,
+            teacher_path=getattr(agent_cfg, "teacher_checkpoint_path", None),
+            train_logs=cfg.train_logs,
+            val_logs=cfg.val_logs,
+        )
     elif cfg.use_cache_without_dataset:
         logger.info("Using cached data without building SceneLoader")
         assert (

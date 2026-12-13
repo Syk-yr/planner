@@ -132,6 +132,8 @@ class DinoDriftAgent(AbstractAgent):
             self._model.enable_fixed_pool()
         if saved_frontier:
             self._model.enable_frontier_selector(with_readouts=frontier_readouts)
+        if "manifold_ensemble_scorer.w11_a.ref.pos_embed.0.weight" in raw:
+            self._model.enable_manifold_ensemble_scorer()
         if resume:
             if frontier and not saved_frontier:
                 raise ValueError("Use agent.checkpoint_path to start from a source planner and ckpt_path to resume distillation")
@@ -175,6 +177,8 @@ class DinoDriftAgent(AbstractAgent):
             self._teacher = None
             if hasattr(final_selector, "base_readout"):
                 del final_selector.base_readout, final_selector.diff_readout
+        if hasattr(self._model, "manifold_ensemble_scorer"):
+            self._teacher = None
         self.eval()
         if torch.cuda.is_available():
             self.to(torch.device("cuda", torch.cuda.current_device()))
@@ -217,8 +221,15 @@ class DinoDriftAgent(AbstractAgent):
     def forward(self, features, targets=None):
         if self._model is None:
             raise RuntimeError("Planning requires initialized student weights or a configured visual initialization checkpoint")
-        needs_teacher = self.config.supervision_mode != "pdm_selector" and targets is not None and (
-            self.config.freeze_proposal_frontend or self.config.online_native_labels or self.config.score_student_online(self.training))
+        from .dino_drift_model import is_frontier_replay_batch
+        frontier_replay = self.config.freeze_proposal_frontend and is_frontier_replay_batch(features, targets)
+        needs_teacher = (
+            not frontier_replay
+            and self.config.supervision_mode != "pdm_selector"
+            and targets is not None
+            and (self.config.freeze_proposal_frontend or self.config.online_native_labels
+                 or self.config.score_student_online(self.training))
+        )
         eval_teacher = targets is None and self.teacher_selection
         if (needs_teacher or eval_teacher) and self._teacher is None:
             from .teacher_adapter import TeacherAdapter

@@ -91,6 +91,7 @@ class DinoDriftConfig:
     pdm_prior_anchor_weight: float = .5
     pdm_trunk_lr_multiplier: float = .1
     pdm_patience: int = 10
+    debug_check_finite: bool = False
 
     def __post_init__(self):
         import math

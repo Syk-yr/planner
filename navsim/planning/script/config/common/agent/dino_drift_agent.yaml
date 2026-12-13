@@ -82,6 +82,7 @@ config:
   pdm_prior_anchor_weight: 0.5
   pdm_trunk_lr_multiplier: 0.1
   pdm_patience: 10
+  debug_check_finite: false
   use_aux_quality_loss: null
   validate_student_scores: false
   rec_weight: 1.0

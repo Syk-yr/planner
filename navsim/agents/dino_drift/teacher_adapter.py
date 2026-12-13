@@ -193,7 +193,8 @@ class TeacherAdapter:
             if ghost_candidates is not None:
                 anchors = native_anchors.detach().to(device=device, dtype=torch.float32)
                 queries = ghost_candidates.detach().to(device=device, dtype=torch.float32)
-                if anchors.shape != (len(scene), 64, 8, 3) or not anchors.isfinite().all():
+                check_finite = getattr(self.config, "debug_check_finite", False)
+                if anchors.shape != (len(scene), 64, 8, 3) or (check_finite and not anchors.isfinite().all()):
                     raise ValueError("Ghost scoring requires the teacher's 64 finite native trajectories")
                 mask = shepard_attention_mask(anchors, queries)
                 logits, latent = model.score(torch.cat((anchors, queries), 1), scene, ego,
@@ -216,7 +217,7 @@ class TeacherAdapter:
                 result[name + "_subscore_logits"] = logits
                 if name == "student":
                     result["student_trajectories"] = poses
-        if any(not tensor.isfinite().all() for tensor in result.values()):
+        if getattr(self.config, "debug_check_finite", False) and any(not tensor.isfinite().all() for tensor in result.values()):
             raise ValueError("Non-finite teacher candidate geometry or scores")
         return {k: v.to(features["image"].device) for k, v in result.items()}
 

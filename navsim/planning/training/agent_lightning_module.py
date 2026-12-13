@@ -39,7 +39,8 @@ class AgentLightningModule(pl.LightningModule):
         """
         features, targets = batch
         prediction = self.agent.forward(features, targets)
-        pdm_validation = logging_prefix == "val" and "pdm_failure_counts" in prediction
+        is_val = logging_prefix == "val"
+        pdm_validation = is_val and "pdm_failure_counts" in prediction
         if pdm_validation:
             counts = prediction["pdm_failure_counts"]
             self._pdm_counts = counts if self._pdm_counts is None else self._pdm_counts + counts
@@ -49,7 +50,7 @@ class AgentLightningModule(pl.LightningModule):
         loss_dict = self.agent.compute_loss(features, targets, prediction)
         for k, v in loss_dict.items():
             if v is not None:
-                self.log(f"{logging_prefix}/{k}", v, on_step=not pdm_validation, on_epoch=True, prog_bar=True, sync_dist=True,
+                self.log(f"{logging_prefix}/{k}", v, on_step=not is_val, on_epoch=True, prog_bar=True, sync_dist=True,
                          batch_size=next(iter(features.values())).shape[0])
         # Offline CRZR validation has a separate aggregate because online labels are unavailable.
         return loss_dict["loss"] if "loss" in loss_dict else loss_dict["loss_offline"]

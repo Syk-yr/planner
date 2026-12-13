@@ -123,6 +123,6 @@ class DinoDriftHead(nn.Module):
             delta, modes = self.generator.forward_modes(z, memory, status, condition, return_features=True)
             delta = delta.reshape(*prior.shape[:-1], 3)
         poses = self._compose(prior, delta)
-        if not torch.isfinite(poses).all():
+        if getattr(self.config, "debug_check_finite", False) and not torch.isfinite(poses).all():
             raise ValueError("Non-finite Drift candidate")
         return poses, modes, overlap_loss

@@ -62,7 +62,10 @@ def _hard_indices(anchors, utility, poses, count):
     return low.gather(1, chosen), distance.gather(1, chosen).isfinite()
 
 
-def frontier_losses(selector, output, poses, scene, ego, labels, config):
+def frontier_losses(
+    selector, output, poses, scene, ego, labels, config,
+    *, hard_output=None, hard_index=None, hard_valid=None, native_u=None,
+):
     teacher = labels["student_subscore_logits"].detach().float()
     native = labels["native_teacher_latent"].detach().float()
     center = native.mean(1, keepdim=True)
@@ -75,16 +78,22 @@ def frontier_losses(selector, output, poses, scene, ego, labels, config):
     losses = {"loss_frontier_kl": calibrated.detach()}
 
     native_logits = labels["teacher_subscore_logits"].detach().float()
-    native_u = nav1_selection_scores(native_logits)
+    if native_u is None:
+        native_u = nav1_selection_scores(native_logits)
     target_u = nav1_selection_scores(teacher)
     valid = torch.ones_like(target_u, dtype=torch.bool)
     z_base = output["z_base"]
     delta = output["z_4s"] - z_base
     if config.hard_negative_count:
-        anchors = labels["teacher_trajectories"]
-        index, hard_valid = _hard_indices(anchors, native_u, poses, config.hard_negative_count)
         batch = torch.arange(len(poses), device=poses.device)[:, None]
-        hard = selector(anchors[batch, index], scene, ego)
+        if hard_output is not None:
+            if hard_index is None or hard_valid is None:
+                raise ValueError("Precomputed hard_output requires hard_index and hard_valid")
+            index, hard = hard_index, hard_output
+        else:
+            anchors = labels["teacher_trajectories"]
+            index, hard_valid = _hard_indices(anchors, native_u, poses, config.hard_negative_count)
+            hard = selector(anchors[batch, index], scene, ego)
         hard_kl = _bernoulli_kl(hard["subscore_logits"], native_logits[batch, index]).sum(-1)
         hard_loss = (hard_kl.masked_fill(~hard_valid, 0.).sum(1) / hard_valid.sum(1).clamp_min(1)).mean()
         total = total + config.hard_negative_weight * hard_loss

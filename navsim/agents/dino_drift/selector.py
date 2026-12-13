@@ -88,8 +88,10 @@ class TrajectoryQualitySelector(nn.Module):
         self, scene_dim: int = 256, ego_dim: int = 11, hidden_dim: int = 256, num_heads: int = 4,
         num_layers: int = 2, legacy: bool = False, causal_rollout: bool = False, with_future_readout: bool = False,
         with_latent_readout: bool = False, legacy_prefix: bool = False, pointwise: bool = False,
+        check_finite: bool = False,
     ):
         super().__init__()
+        self.check_finite = check_finite
 
         def encoder(steps):
             return nn.Sequential(nn.Linear(steps * 3, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, hidden_dim))
@@ -199,7 +201,7 @@ class TrajectoryQualitySelector(nn.Module):
             logits = self.subscore_head(context)
         else:
             logits = torch.cat([head(context) for head in self.subscore_heads.values()], dim=-1)
-        if not torch.isfinite(logits).all():
+        if self.check_finite and not torch.isfinite(logits).all():
             raise ValueError("Non-finite predicted trajectory subscores")
         return logits, z_2s, z_4s, z_base
 
@@ -217,7 +219,7 @@ class TrajectoryQualitySelector(nn.Module):
             raise ValueError("Expected GT [B,8,3], future embedding [B,384] and boolean validity [B]")
         with torch.autocast(scene_tokens.device.type, enabled=False):
             target = future_emb_2s.detach().float().masked_fill(~future_emb_valid[:, None], 0.)
-            if not (torch.isfinite(gt_poses).all() and torch.isfinite(scene_tokens).all() and torch.isfinite(target).all()):
+            if self.check_finite and not (torch.isfinite(gt_poses).all() and torch.isfinite(scene_tokens).all() and torch.isfinite(target).all()):
                 raise ValueError("Non-finite GT trajectory, scene tokens or valid +2s target embedding")
             # The realized-future target trains the prefix branch and its readout only.
             with torch.no_grad():

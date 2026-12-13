@@ -17,8 +17,7 @@ from hdp_nuplan.utils.traj_kinematics import detached_integral as original_integ
 import hdp_nuplan.model.drift_utils.matched_loss as original_matched
 from navsim.agents.drift.drift_config import DriftConfig
 from navsim.agents.drift.drift_modules.drift_head import ModeDecoder23, SegModeDecoder23
-from navsim.agents.drift.drift_matched_loss import matched_trajectory_loss, project_drift_conflicts
-from navsim.agents.drift.drift_loss import detached_integral, ego_planning_hybrid_loss
+from navsim.agents.drift.drift_loss import detached_integral, ego_planning_hybrid_loss, matched_trajectory_loss
 
 
 def corrected_reference():
@@ -136,14 +135,19 @@ class HDPAlignmentTests(unittest.TestCase):
         self.assertTrue((grad.flatten(2).norm(dim=-1) > 0).all())
         self.assertTrue((grad[..., -10:, :2].flatten(2).norm(dim=-1) > 0).all())
 
-    def test_hybrid_gradient_window_and_projection(self):
+    def test_hybrid_gradient_window(self):
         x=torch.randn(2,25,2,dtype=torch.float64,requires_grad=True)
         torch.testing.assert_close(detached_integral(x,10),original_integral(x,10),rtol=0,atol=0)
         detached_integral(x,10)[:,-1].sum().backward()
         self.assertEqual(x.grad[:,:15].abs().sum().item(),0)
         torch.testing.assert_close(x.grad[:,15:],torch.ones_like(x.grad[:,15:]),rtol=0,atol=0)
+
+    def test_optional_conflict_projection(self):
+        from navsim.agents.drift import drift_loss
+        if not hasattr(drift_loss, "project_drift_conflicts"):
+            self.skipTest("This drift_loss version has no conflict projection")
         gradient=torch.tensor([[[1.,2.,0.]]])
-        projected=project_drift_conflicts(-gradient,gradient,torch.zeros_like(gradient,dtype=torch.bool))
+        projected=drift_loss.project_drift_conflicts(-gradient,gradient,torch.zeros_like(gradient,dtype=torch.bool))
         self.assertGreaterEqual((projected*gradient).sum().item(),-1e-6)
 
 

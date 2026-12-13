@@ -12,6 +12,27 @@ from .selector import TrajectoryQualitySelector, distillation_loss, nav1_selecti
 from .targets import gt_anchor_indices, teacher_positive_bank
 
 
+FRONTIER_REPLAY_FEATURE_KEYS = ("scene_tokens", "ego_status")
+FRONTIER_REPLAY_TARGET_KEYS = (
+    "trajectory_candidates",
+    "student_subscore_logits",
+    "student_teacher_latent",
+    "teacher_trajectories",
+    "teacher_subscore_logits",
+    "native_teacher_latent",
+)
+
+
+def is_frontier_replay_batch(features, targets) -> bool:
+    """Return True when pre-extracted FP32 frontier replay tensors are already present."""
+    return (
+        features is not None
+        and targets is not None
+        and all(k in features for k in FRONTIER_REPLAY_FEATURE_KEYS)
+        and all(k in targets for k in FRONTIER_REPLAY_TARGET_KEYS)
+    )
+
+
 class DinoDriftModel(nn.Module):
     def __init__(self, config, initialize_visual=True, legacy=False, legacy_prefix=False, with_latent_readout=None):
         super().__init__()
@@ -33,6 +54,7 @@ class DinoDriftModel(nn.Module):
                 config.scene_dim, ego_dim, num_layers=config.selector_num_layers, legacy=legacy,
                 causal_rollout=config.architecture_mode == "crzr", with_future_readout=config.use_future_emb_loss,
                 legacy_prefix=legacy_prefix, with_latent_readout=with_latent_readout,
+                check_finite=config.debug_check_finite,
             )
         if config.selector_type == "anchor_cls":
             self.anchor_selector = nn.Sequential(nn.LayerNorm(config.hidden_dim), nn.Linear(config.hidden_dim, config.hidden_dim),
@@ -50,7 +72,7 @@ class DinoDriftModel(nn.Module):
         self.requires_grad_(False)
         final = TrajectoryQualitySelector(
             self.config.scene_dim, self.decoder.ego_projection.in_features, causal_rollout=True,
-            pointwise=True, with_latent_readout=with_readouts,
+            pointwise=True, with_latent_readout=with_readouts, check_finite=self.config.debug_check_finite,
         )
         if hasattr(self, "selector"):
             source = self.selector.state_dict()
@@ -60,9 +82,19 @@ class DinoDriftModel(nn.Module):
         self.final_selector = final
         self.train(self.training)
 
+    def enable_manifold_ensemble_scorer(self):
+        from .frontier_dual_scorer import FrontierManifoldEnsembleScorer
+        self.requires_grad_(False)
+        self.manifold_ensemble_scorer = FrontierManifoldEnsembleScorer(self.config)
+        self.train(self.training)
+
     def train(self, mode=True):
         super().train(mode)
-        if hasattr(self, "final_selector"):
+        if hasattr(self, "manifold_ensemble_scorer"):
+            for name, module in self.named_children():
+                if name != "manifold_ensemble_scorer":
+                    module.eval()
+        elif hasattr(self, "final_selector"):
             for name, module in self.named_children():
                 if name != "final_selector":
                     module.eval()
@@ -101,30 +133,99 @@ class DinoDriftModel(nn.Module):
             poses, _, _, prior, _ = self.generate_candidates(features, scene, ego)
         return scene, ego, poses, prior
 
+
+    def select_frontier_candidates(self, poses, scene, ego, *, features=None, scene_w4s=None, anchors_w4s=None):
+        """Select among frozen Stage-1 proposals using FrontierManifoldEnsembleScorer or final_selector."""
+        if hasattr(self, "manifold_ensemble_scorer"):
+            crzr_rollout = self.selector.forward_rollout(poses.float(), scene.float(), ego.float())
+            if scene_w4s is not None and anchors_w4s is not None:
+                return self.manifold_ensemble_scorer.score_from_cached(
+                    poses, scene, scene_w4s, anchors_w4s, ego, crzr_rollout
+                )
+            if features is None:
+                raise ValueError("Manifold ensemble scorer requires raw features or cached scoring inputs")
+            return self.manifold_ensemble_scorer(features, poses, scene, ego, crzr_rollout)
+        return self.final_selector(poses.float(), scene.float(), ego.float())
+
     def _frontier_forward(self, features, targets, teacher, teacher_selection):
-        scene, ego, poses, prior = self.fixed_candidates(features)
-        scene, ego = scene.float(), ego.float()
-        output = self.final_selector(poses.float(), scene, ego)
-        output["trajectory_candidates"] = poses
-        if prior is not None:
-            output["prior_candidates"] = prior
-        if targets is None and not teacher_selection:
-            return output
-        if teacher is None:
-            raise ValueError("Ghost supervision requires a TeacherAdapter runtime")
-        cached = self.config.use_cached_teacher_scene
-        labels = teacher.label(features, native=False, ghost_candidates=poses,
-                               native_anchors=targets.get("teacher_trajectories") if targets is not None else None,
-                               scene_tokens=features.get("teacher_scene_tokens") if cached else None,
-                               scene_valid=features.get("teacher_scene_valid") if cached else None)
-        if targets is not None:
-            from .frontier_loss import frontier_losses
-            output["losses"] = frontier_losses(self.final_selector, output, poses, scene, ego, labels, self.config)
+        replay = is_frontier_replay_batch(features, targets)
+        if replay:
+            scene = features["scene_tokens"].float()
+            history = features["ego_status"].float()
+            ego = history.flatten(1) if self.config.full_history_status else history[:, -1]
+            poses = targets["trajectory_candidates"]
+            prior = None
+            labels = targets
         else:
+            scene, ego, poses, prior = self.fixed_candidates(features)
+            scene, ego = scene.float(), ego.float()
+            if targets is None and not teacher_selection:
+                output = self.select_frontier_candidates(poses, scene, ego, features=features)
+                output["trajectory_candidates"] = poses
+                if prior is not None:
+                    output["prior_candidates"] = prior
+                return output
+            if teacher is None:
+                raise ValueError("Ghost supervision requires a TeacherAdapter runtime")
+            cached = self.config.use_cached_teacher_scene
+            labels = teacher.label(features, native=False, ghost_candidates=poses,
+                                   native_anchors=targets.get("teacher_trajectories") if targets is not None else None,
+                                   scene_tokens=features.get("teacher_scene_tokens") if cached else None,
+                                   scene_valid=features.get("teacher_scene_valid") if cached else None)
+
+        poses_f = poses.float()
+        if targets is None:
+            output = self.final_selector(poses_f, scene, ego)
+            output["trajectory_candidates"] = poses
+            if prior is not None:
+                output["prior_candidates"] = prior
             scores = nav1_selection_scores(labels["student_subscore_logits"])
             chosen = scores.argmax(1)
             output.update(selection_scores=scores, selected_index=chosen,
                           trajectory=poses[torch.arange(len(poses), device=poses.device), chosen])
+            return output
+
+        from .frontier_loss import _hard_indices, frontier_losses
+
+        hard_count = self.config.hard_negative_count
+        hard_output = hard_index = hard_valid = native_u = None
+        if hard_count:
+            # Pointwise final_selector has zero cross-candidate attention, so evaluating
+            # [deploy_20, hard_K_h] in one call shares memory/ego_emb/z_base identically.
+            anchors = labels["teacher_trajectories"]
+            native_u = nav1_selection_scores(labels["teacher_subscore_logits"].detach().float())
+            hard_index, hard_valid = _hard_indices(anchors, native_u, poses_f, hard_count)
+            batch_idx = torch.arange(len(poses_f), device=poses_f.device)[:, None]
+            hard_poses = anchors[batch_idx, hard_index].float()
+            num_deploy = poses_f.shape[1]
+            combined = self.final_selector(torch.cat((poses_f, hard_poses), dim=1), scene, ego)
+            deploy_logits = combined["subscore_logits"][:, :num_deploy]
+            deploy_scores = combined["selection_scores"][:, :num_deploy]
+            chosen = deploy_scores.argmax(dim=1)
+            output = {
+                "subscore_logits": deploy_logits,
+                "selection_scores": deploy_scores,
+                "selected_index": chosen,
+                "trajectory": poses_f[torch.arange(len(poses_f), device=poses_f.device), chosen],
+                "z_2s": combined["z_2s"][:, :num_deploy],
+                "z_4s": combined["z_4s"][:, :num_deploy],
+                "z_base": combined["z_base"],
+            }
+            hard_output = {
+                "subscore_logits": combined["subscore_logits"][:, num_deploy:],
+                "z_4s": combined["z_4s"][:, num_deploy:],
+                "z_base": combined["z_base"],
+            }
+        else:
+            output = self.final_selector(poses_f, scene, ego)
+
+        output["trajectory_candidates"] = poses
+        if prior is not None:
+            output["prior_candidates"] = prior
+        output["losses"] = frontier_losses(
+            self.final_selector, output, poses, scene, ego, labels, self.config,
+            hard_output=hard_output, hard_index=hard_index, hard_valid=hard_valid, native_u=native_u,
+        )
         return output
 
     def forward(self, features, targets=None, teacher=None, teacher_selection=False):
