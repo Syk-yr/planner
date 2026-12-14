@@ -91,6 +91,12 @@ class DinoDriftConfig:
     pdm_prior_anchor_weight: float = .5
     pdm_trunk_lr_multiplier: float = .1
     pdm_patience: int = 10
+    frontier_folds: int = 3
+    frontier_metric_cache_path: Optional[str] = None
+    frontier_ready_file: Optional[str] = None
+    frontier_step: str = "build"
+    frontier_device: str = "cuda"
+    frontier_producer_epochs: int = 20
     debug_check_finite: bool = False
 
     def __post_init__(self):
@@ -115,12 +121,13 @@ class DinoDriftConfig:
             "architecture_mode": ("baseline", "crzr"),
             "visual_init_mode": ("world4scorer", "drivor", "dinov2"),
             "prior_context_type": ("token_cross_attn", "cam_projective_attn"),
-            "supervision_mode": ("offline_teacher", "online_teacher", "offline_pdm", "pdm_selector", "gt_only"),
+            "supervision_mode": ("offline_teacher", "online_teacher", "offline_pdm", "pdm_selector", "frontier_pdm", "gt_only"),
             "online_teacher_mode": ("off", "score_student_only", "full_online"),
             "teacher_type": ("world4scorer", "drivor"),
             "positive_weight_mode": ("uniform", "utility_softmax"),
             "selector_type": ("drivor_quality", "anchor_cls"),
             "image_cache_codec": ("webp_lossless", "jpeg95", "jpeg92", "raw"),
+            "frontier_step": ("plan", "build", "smoke"),
         }
         for field, values in choices.items():
             if getattr(self, field) not in values:
@@ -158,6 +165,11 @@ class DinoDriftConfig:
             raise ValueError("Frozen-proposal distillation requires native or online teacher supervision")
         if self.use_future_emb_loss and self.architecture_mode != "crzr":
             raise ValueError("use_future_emb_loss requires architecture_mode='crzr'")
+        if self.supervision_mode == "frontier_pdm":
+            if self.architecture_mode != "crzr" or self.num_modes != 20:
+                raise ValueError("Frontier PDM mode requires the 20-mode CRZR configuration")
+            if self.frontier_folds < 2 or self.frontier_producer_epochs < 1:
+                raise ValueError("frontier_folds must be >= 2 and frontier_producer_epochs must be positive")
         if self.supervision_mode == "pdm_selector":
             if self.architecture_mode != "crzr" or self.teacher_type != "world4scorer" or self.num_modes != 20:
                 raise ValueError("Fixed-pool PDM training requires the 20-mode CRZR World4Scorer configuration")

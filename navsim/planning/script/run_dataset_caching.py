@@ -90,6 +90,17 @@ def main(cfg: DictConfig) -> None:
         logger.info("Caching Drift features, perception labels, metrics and refined trajectories in one pass")
         return run_drift_caching.main.__wrapped__(_drift_multimodal_config(cfg))
 
+    if OmegaConf.select(cfg, "agent._target_") == "navsim.agents.dino_drift.dino_drift_agent.DinoDriftAgent":
+        if OmegaConf.select(cfg, "agent.config.supervision_mode") == "frontier_pdm":
+            from navsim.agents.dino_drift.frontier_recording import run_frontier_caching
+
+            logger.info("Caching recording-disjoint Frontier FP32 pool via run_dataset_caching")
+            return run_frontier_caching(cfg)
+        from navsim.agents.dino_drift import cache_by_log
+
+        logger.info("Caching DinoDrift features/targets by log via run_dataset_caching")
+        return cache_by_log.main.__wrapped__(cfg)
+
     logger.info("Building Worker")
     worker: WorkerPool = instantiate(cfg.worker)
 

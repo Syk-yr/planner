@@ -115,6 +115,14 @@ def main(cfg: DictConfig) -> None:
         )
         # Deployment scores one scene at a time. FP16 batching can change the winner of a near tie.
         val_loader_params["batch_size"] = 1
+    elif getattr(agent_cfg, "supervision_mode", None) == "frontier_pdm":
+        from navsim.agents.dino_drift.frontier_recording import frontier_recording_datasets
+        train_data, val_data, audit_bundle = frontier_recording_datasets(
+            cfg.cache_path, cfg.agent.checkpoint_path,
+        )
+        agent.frontier_audit_bundle = audit_bundle
+        # Match single-scene FP32 deployment during validation selection.
+        val_loader_params["batch_size"] = 1
     elif (
         getattr(agent_cfg, "freeze_proposal_frontend", False)
         and cfg.cache_path is not None

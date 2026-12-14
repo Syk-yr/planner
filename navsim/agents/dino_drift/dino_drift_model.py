@@ -68,6 +68,12 @@ class DinoDriftModel(nn.Module):
         self.selector.requires_grad_(True)
         self.train(self.training)
 
+    def enable_pointwise_frontier_scorer(self):
+        from .frontier_scorer import FrontierScorer
+        self.requires_grad_(False)
+        self.final_selector = FrontierScorer(self.config.scene_dim, self.decoder.ego_projection.in_features)
+        self.train(self.training)
+
     def enable_frontier_selector(self, *, with_readouts):
         self.requires_grad_(False)
         final = TrajectoryQualitySelector(
@@ -204,8 +210,42 @@ class DinoDriftModel(nn.Module):
         )
         return output
 
+    def _frontier_pdm_forward(self, features, targets):
+        if targets is None:
+            scene, ego, poses, prior = self.fixed_candidates(features)
+            output = self.final_selector(poses.float(), scene.float(), ego.float())
+            output["trajectory_candidates"] = poses
+            if prior is not None:
+                output["prior_candidates"] = prior
+            return output
+        from .frontier_scorer import conditional_pdm_bce
+
+        poses = features["trajectory_candidates"].float()
+        scene = features["scene_tokens"].float()
+        history = features["ego_status"].float()
+        ego = history.flatten(1) if self.config.full_history_status else history[:, -1]
+        output = self.final_selector(poses, scene, ego)
+        output["trajectory_candidates"] = poses
+        labels = targets["pdm_subscores"].float()
+        loss = conditional_pdm_bce(output["subscore_logits"], labels)
+        with torch.no_grad():
+            pdms = targets["pdms"].float()
+            rows = torch.arange(len(poses), device=poses.device)
+            chosen = output["selected_index"]
+            losses = {
+                "loss": loss,
+                "selected_pdms": pdms[rows, chosen].mean(),
+                "oracle_pdms": pdms.amax(dim=1).mean(),
+            }
+            if "baseline_index" in targets:
+                losses["crzr_pdms"] = pdms[rows, targets["baseline_index"].long()].mean()
+        output["losses"] = losses
+        return output
+
     def forward(self, features, targets=None, teacher=None, teacher_selection=False):
         cfg = self.config
+        if cfg.supervision_mode == "frontier_pdm":
+            return self._frontier_pdm_forward(features, targets)
         if cfg.freeze_proposal_frontend:
             return self._frontier_forward(features, targets, teacher, teacher_selection)
         if hasattr(self, "prior_selector"):

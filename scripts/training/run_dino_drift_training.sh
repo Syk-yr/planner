@@ -33,7 +33,7 @@ case "$mode" in
       "agent.config.pdm_trunk_lr_multiplier=${PDM_TRUNK_LR_MULT:-0.1}"
       trainer.params.strategy=auto "++trainer.params.devices=1")
     ;;
-  crzr)
+  crzr|crzr-folds)
     exp_name="${EXP_NAME:-crzr_drift_ep${EPOCHS}}"
     mode_args=(
       agent.config.architecture_mode=crzr
@@ -43,17 +43,35 @@ case "$mode" in
       "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
     ) ;;
   frontier)
-    exp_name="${EXP_NAME:-dino_drift_frontier_ep${EPOCHS}}" ;;
+    exp_name="${EXP_NAME:-dino_drift_frontier_ep${EPOCHS}}"
+    BATCH_SIZE="${BATCH_SIZE:-128}"
+    NUM_WORKERS="${NUM_WORKERS:-2}"
+    mode_args=(
+      agent.config.architecture_mode=crzr
+      agent.config.supervision_mode=frontier_pdm
+      agent.config.use_ema=false
+      "agent.lr=${FRONTIER_LR:-2e-4}"
+      "agent.config.weight_decay=${FRONTIER_WEIGHT_DECAY:-1e-4}"
+      "agent.config.warm_up_epoch=${FRONTIER_WARMUP_EPOCH:-0}"
+      "seed=${FRONTIER_SEED:-42}"
+      trainer.params.precision=32-true
+      trainer.params.strategy=auto
+      "++trainer.params.devices=1"
+    ) ;;
   baseline)
     exp_name="${EXP_NAME:-dino_drift_w4s_ep${EPOCHS}}"
     mode_args=(agent.config.architecture_mode=baseline
                agent.config.dedup_lat_scale=0 agent.config.positive_weight_mode=utility_softmax) ;;
   --help|-h)
-    echo "用法: $0 [pdm|crzr|baseline|frontier] [Hydra 参数...]"
-    echo "frontier 为默认模式。先运行 scripts/data/prepare_dino_drift_frontier.sh，再用已有记录隔离缓存训练评分器。"
-    echo "frontier 接受 EPOCHS、BATCH_SIZE、NUM_WORKERS、EXP_NAME、FRONTIER_POOL_DIR、FRONTIER_READY_FILE、FRONTIER_LR、FRONTIER_SEED。"
-    echo "pdm 读取 scripts/data/prepare_dino_drift_pdm.sh 生成的固定候选，按 val/selected_pdms 选模。"
-    echo "从本次 PDM 实验断点续训可设 PDM_RESUME=/path/to/last.ckpt。"
+    echo "用法: $0 [crzr|crzr-folds|frontier|pdm|baseline] [Hydra 参数...]"
+    echo "所有训练模式均通过 navsim/planning/script/run_training.py 执行，不包含数据处理。"
+    echo "  crzr-folds : 训练记录隔离的折内 CRZR（自动复用已有 full 与已完成折，覆盖不完整折）。"
+    echo "               支持 FRONTIER_POOL_DIR、CKPT、FRONTIER_FOLDS、FRONTIER_PRODUCER、EPOCHS、BATCH_SIZE、NUM_WORKERS。"
+    echo "  frontier   : 默认模式。读取 scripts/data/prepare_dino_drift_frontier.sh 准备的缓存训练精简评分器，并导出 frontier.ckpt。"
+    echo "               支持 EPOCHS、BATCH_SIZE、NUM_WORKERS、EXP_NAME、FRONTIER_POOL_DIR、FRONTIER_READY_FILE、FRONTIER_LR、FRONTIER_SEED、FRONTIER_RESUME。"
+    echo "  crzr       : 训练全量一阶段 CRZR 生成器。"
+    echo "  pdm        : 读取 scripts/data/prepare_dino_drift_pdm.sh 准备的固定候选，按 val/selected_pdms 选模。"
+    echo "  baseline   : 训练基础 DINO-Drift 模型。"
     exit 0 ;;
   *) echo "未知训练模式 $mode，请使用 --help" >&2; exit 2 ;;
 esac
@@ -64,6 +82,81 @@ if [[ ${CONDA_DEFAULT_ENV:-} != plan ]] && [[ -f /home/syk/miniconda3/etc/profil
 fi
 set -u
 unset DINO_CPU_AFFINITY
+
+if [[ $mode == crzr-folds ]]; then
+  pool="${FRONTIER_POOL_DIR:-$NAVSIM_EXP_ROOT/frontier_pool}"
+  ckpt="${CKPT:-$NAVSIM_EXP_ROOT/ckpt/crzr_drift_ep19.ckpt}"
+  folds="${FRONTIER_FOLDS:-3}"
+  BATCH_SIZE="${BATCH_SIZE:-4}"
+  NUM_WORKERS="${NUM_WORKERS:-4}"
+  export OMP_NUM_THREADS="${FRONTIER_OMP_THREADS:-1}" OPENBLAS_NUM_THREADS="${FRONTIER_BLAS_THREADS:-1}"
+  export NVIDIA_TF32_OVERRIDE=0
+
+  jobs_file=$(mktemp "${TMPDIR:-/tmp}/frontier-fold-jobs.XXXXXXXX")
+  trap 'rm -f -- "$jobs_file"' EXIT
+  python -X faulthandler - "$pool" "$DINO_CACHE" "$W4S_CKPT" "$ckpt" "$NAVSIM_EXP_ROOT" "$folds" "$EPOCHS" "${FRONTIER_PRODUCER:-}" "$jobs_file" <<'PY'
+import json, sys
+from navsim.agents.dino_drift.frontier_recording import prepare_fold_training_jobs
+
+pool, cache, teacher, ckpt, exp_root, folds, epochs, producer, out = sys.argv[1:10]
+jobs = prepare_fold_training_jobs(
+    pool, cache, teacher, ckpt, exp_root, int(folds), int(epochs), producer or None,
+)
+with open(out, "w", encoding="utf-8") as stream:
+    for job in jobs:
+        stream.write(json.dumps(job) + "\n")
+PY
+
+  if [[ ! -s "$jobs_file" ]]; then
+    echo "所有 CRZR 生产者均已就绪，无需重复训练。"
+    exit 0
+  fi
+
+  extra_args=()
+  if [[ $NUM_WORKERS == 0 ]]; then extra_args+=(dataloader.params.prefetch_factor=null); fi
+
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    name=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$line")
+    run_dir=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["output_dir"])' "$line")
+    train_logs=$(python -c 'import json,sys; print(",".join(json.loads(sys.argv[1])["train_logs"]))' "$line")
+    echo "[$name] 通过 run_training.py 训练折内 CRZR -> $run_dir"
+    python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
+      agent=dino_drift_agent \
+      agent.config.image_cache_codec=raw \
+      "train_test_split=$TRAIN_TEST_SPLIT" \
+      "experiment_name=frontier_recording_${name}" \
+      "output_dir='$run_dir'" \
+      "cache_path='$DINO_CACHE'" \
+      use_cache_without_dataset=true \
+      force_cache_computation=false \
+      "train_logs=[$train_logs]" \
+      "val_logs=[]" \
+      trainer.params.limit_val_batches=0 \
+      trainer.params.strategy=auto \
+      "++trainer.params.devices=1" \
+      "dataloader.params.batch_size=$BATCH_SIZE" \
+      "dataloader.params.num_workers=$NUM_WORKERS" \
+      "trainer.params.max_epochs=$EPOCHS" \
+      "${mode_args[@]}" \
+      "${extra_args[@]}" \
+      "$@"
+    if [[ " $* " != *" --cfg "* ]]; then
+      python -X faulthandler - "$pool" "$DINO_CACHE" "$W4S_CKPT" "$folds" "$EPOCHS" "$name" <<'PY'
+import sys
+from navsim.agents.dino_drift.frontier_recording import inspect_producer, plan_from_cache
+
+pool, cache, teacher, folds, epochs, name = sys.argv[1:7]
+groups = plan_from_cache(cache, int(folds))
+info = inspect_producer(pool, groups, name, epochs=int(epochs), teacher=teacher, cache=cache)
+if info is None:
+    raise RuntimeError(f"Training completed for {name}, but no valid final-epoch EMA checkpoint was found.")
+print(f"{name}: verified {info['checkpoint']} (sha256={info['sha256'][:12]})", flush=True)
+PY
+    fi
+  done < "$jobs_file"
+  exit 0
+fi
 
 if [[ $mode == pdm ]]; then
   pool="${PDM_CACHE:-$NAVSIM_EXP_ROOT/crzr_pdm_pool}"
@@ -91,13 +184,25 @@ if [[ $mode == pdm ]]; then
   export OPENBLAS_NUM_THREADS="${PDM_BLAS_THREADS:-1}" OMP_NUM_THREADS="${PDM_OMP_THREADS:-1}"
 elif [[ $mode == frontier ]]; then
   pool="${FRONTIER_POOL_DIR:-$NAVSIM_EXP_ROOT/frontier_pool}"
+  ready="${FRONTIER_READY_FILE:-$pool/ready.txt}"
+  if [[ ! -s $ready ]]; then
+    echo "找不到已准备的 Frontier 数据索引 $ready。请先运行 bash scripts/data/prepare_dino_drift_frontier.sh" >&2
+    exit 2
+  fi
+  mapfile -t prepared < "$ready"
+  if (( ${#prepared[@]} != 2 )) || [[ ! -f ${prepared[0]} || ! -f ${prepared[1]} ]]; then
+    echo "索引 $ready 中的源 checkpoint 或 manifest.json 缺失。请重新运行 bash scripts/data/prepare_dino_drift_frontier.sh" >&2
+    exit 2
+  fi
+  if [[ -n ${FRONTIER_RESUME:-} ]]; then
+    mode_args+=("ckpt_path='$FRONTIER_RESUME'")
+  else
+    mode_args+=("agent.checkpoint_path='${prepared[0]}'")
+  fi
+  DINO_CACHE="${prepared[1]}"
+  mode_args+=("output_dir='${FRONTIER_OUTPUT_DIR:-$NAVSIM_EXP_ROOT/$exp_name}'")
   export OMP_NUM_THREADS="${FRONTIER_OMP_THREADS:-1}" OPENBLAS_NUM_THREADS="${FRONTIER_BLAS_THREADS:-1}"
   export NVIDIA_TF32_OVERRIDE=0
-  exec python -X faulthandler -m scripts.training.train_frontier \
-    --ready-file "${FRONTIER_READY_FILE:-$pool/ready.txt}" --output "$NAVSIM_EXP_ROOT/$exp_name" \
-    --epochs "$EPOCHS" --batch-size "${BATCH_SIZE:-128}" --workers "${NUM_WORKERS:-2}" \
-    --lr "${FRONTIER_LR:-2e-4}" --weight-decay "${FRONTIER_WEIGHT_DECAY:-1e-4}" \
-    --seed "${FRONTIER_SEED:-42}" --device "${FRONTIER_DEVICE:-cuda}" "$@"
 fi
 
 BATCH_SIZE="${BATCH_SIZE:-64}"

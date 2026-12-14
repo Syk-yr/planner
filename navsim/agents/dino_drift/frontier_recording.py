@@ -1,14 +1,33 @@
-"""Deterministic recording-level cross-fitting for the NAVSIM navtrain token set."""
-import collections
+"""Recording-disjoint Frontier caching, producer verification, dataset and frozen audit."""
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
-import re
+import logging
+import multiprocessing
+import os
 from pathlib import Path
+import re
+import shutil
+from tempfile import NamedTemporaryFile
 
 import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+import yaml
 
 from .frontier_pool_cache import _atomic_write_bytes, load_log_splits
+from .frontier_scorer import FrontierScorer, PDM_COLUMNS, conditional_pdm_bce
+from .image_codec import load_pickle_gz
+from .pdm_pool_cache import file_digest, score_candidates
+from .pdm_selector_metrics import build_log, complete_metric
 
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic recording-level split and manifest validation
+# ---------------------------------------------------------------------------
 
 def recording_id(log):
     match = re.fullmatch(r"(.+_veh-\d+)_\d+_\d+", log)
@@ -18,7 +37,7 @@ def recording_id(log):
 
 
 def _assign(keys, count):
-    by_recording = collections.defaultdict(list)
+    by_recording = defaultdict(list)
     for key in keys:
         log, _ = key.split("/")
         by_recording[recording_id(log)].append(key)
@@ -46,14 +65,14 @@ def logs(keys):
     return sorted({key.split("/")[0] for key in keys})
 
 
+def fold_names(groups):
+    return sorted(name for name in groups if name.startswith("fold_"))
+
+
 def fit_logs(groups, producer):
     if producer != "full" and producer not in fold_names(groups):
         raise ValueError(f"Unknown CRZR producer {producer}")
     return logs(k for name in fold_names(groups) if name != producer for k in groups[name])
-
-
-def fold_names(groups):
-    return sorted(name for name in groups if name.startswith("fold_"))
 
 
 def check_navtrain(groups):
@@ -75,6 +94,10 @@ def write_once(path, data):
         _atomic_write_bytes(path, payload)
 
 
+def write_json(path, data):
+    _atomic_write_bytes(path, json.dumps(data, sort_keys=True, indent=2).encode())
+
+
 def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -83,7 +106,7 @@ def plan_from_cache(cache, folds):
     train, val, allowed_logs, allowed_tokens = load_log_splits("navtrain")
     fields = ("dino_drift_feature_v1.gz", "dino_drift_teacher_w4s_v1.gz",
               "dino_drift_target_v1.gz", "dino_drift_future_emb_v1.gz")
-    # CacheOnlyDataset filters by log only, so extra usable tokens must not pass silently.
+
     def scan(log_names):
         keys = []
         for log in sorted(set(log_names) & allowed_logs):
@@ -96,6 +119,7 @@ def plan_from_cache(cache, folds):
                     continue
                 keys.append(f"{log}/{entry.name}")
         return keys
+
     groups = make_plan(scan(train), scan(val), folds)
     check_navtrain(groups)
     return groups
@@ -121,7 +145,7 @@ def validate_manifest(manifest, groups):
         raise ValueError("Run scripts/data/prepare_dino_drift_frontier.sh before training")
     sources = manifest["sources"]
     if (set(sources) != set(fold_names(groups) + ["full"])
-            or len(set(s["sha256"] for s in sources.values())) != len(sources)):
+            or len({s["sha256"] for s in sources.values()}) != len(sources)):
         raise ValueError("Missing or duplicate CRZR producers")
     plan_hash = digest(groups)
     for name, source in sources.items():
@@ -132,8 +156,10 @@ def validate_manifest(manifest, groups):
         raise ValueError("Wrong producer or row assignment")
 
 
-# Use the original pool's contiguous NPY arrays. Each row has two independent receipts:
-# a changed metric cache does not require another vision pass.
+# ---------------------------------------------------------------------------
+# Contiguous NPY storage and row-level receipts
+# ---------------------------------------------------------------------------
+
 FEATURES = ("scene_tokens", "ego_status", "trajectory_candidates")
 TRUTH = ("pdm_subscores", "pdms")
 FIELDS = {
@@ -147,7 +173,7 @@ FIELDS = {
 
 
 def open_arrays(files, size, *, writable=False):
-    """Open in place. Only a missing or unreadable field can need a replacement file."""
+    """Open in place. Only a missing or unreadable field creates a replacement file."""
     result = {}
     for name, (dtype, dims) in FIELDS.items():
         path = Path(files[name])
@@ -180,3 +206,553 @@ def valid_scores(subscores, pdms):
     expected = nc * dac * (5 * ttc + 5 * ep + 2 * comfort) / 12
     return (np.all((subscores >= 0) & (subscores <= 1), axis=(-2, -1))
             & np.all((pdms >= 0) & (pdms <= 1) & (abs(pdms - expected) <= 1e-7), axis=-1))
+
+
+def storage(root, groups):
+    """Use bound array paths from storage.json when present; fresh pools are self-contained."""
+    path = Path(root) / "storage.json"
+    if not path.exists():
+        return {name: {field: str(Path(root) / name / f"{field}.npy") for field in FIELDS}
+                for name, keys in split_keys(groups).items() if keys}
+    layout = json.loads(path.read_text())
+    if layout["keys"] != digest(split_keys(groups)):
+        raise ValueError("Refusing to overwrite arrays with a different log/token order")
+    return layout["files"]
+
+
+# ---------------------------------------------------------------------------
+# CRZR producer verification (read-only; training is always run via run_training.py)
+# ---------------------------------------------------------------------------
+
+def validate_fit(config, expected_logs, epochs):
+    trainer = config["trainer"]["params"]
+    if (sorted(config["train_logs"]) != expected_logs or config["val_logs"] or trainer["limit_val_batches"]
+            or trainer["max_epochs"] != epochs or config["ckpt_path"] or config["agent"]["checkpoint_path"]
+            or config["agent"]["config"]["architecture_mode"] != "crzr"):
+        raise ValueError("Wrong CRZR training logs, validation, warm start or epoch budget")
+
+
+def full_source(checkpoint, groups, *, exp_root, cache, teacher, epochs):
+    """Reuse an existing final-epoch full-train CRZR EMA checkpoint after verifying its scope."""
+    checkpoint = Path(checkpoint).resolve()
+    if not checkpoint.is_file():
+        return None
+    sha = file_digest(checkpoint)
+    step = torch.load(checkpoint, map_location="meta", weights_only=True, mmap=True)
+    epoch = step["epoch"]
+    supplied = os.environ.get("PDM_SOURCE_RUN")
+    runs = [Path(supplied)] if supplied else list((Path(exp_root) / f"crzr_drift_ep{epochs}").glob("*/"))
+    matches = [run for run in runs for ckpt in run.glob(
+        f"lightning_logs/version_*/checkpoints/epoch={epoch}-step={step['global_step']}.ckpt")
+        if file_digest(ckpt) == sha]
+    if len(matches) != 1:
+        raise ValueError("Set PDM_SOURCE_RUN to the original CRZR run matching CKPT")
+    run, = matches
+    config = run / "code/hydra/config.yaml"
+    cfg = yaml.load(config.read_text(), Loader=yaml.CSafeLoader)
+    agent = cfg["agent"]["config"]
+    run_cache = Path(cfg["cache_path"]).resolve()
+    available = {p.name for p in run_cache.iterdir() if p.is_dir()}
+    train = sorted(available.intersection(cfg["train_logs"]))
+    expected = sum(len(groups[f]) for f in fold_names(groups))
+    callbacks = [v for k, v in step["callbacks"].items() if k.startswith("ModelCheckpoint")]
+    if (run_cache != Path(cache).resolve() or train != fit_logs(groups, "full")
+            or set(train).intersection(cfg["val_logs"]) or not cfg["use_cache_without_dataset"]
+            or cfg["ckpt_path"] or cfg["agent"]["checkpoint_path"]
+            or agent["architecture_mode"] != "crzr" or not agent["use_ema"] or not step.get("ema_state_dict")
+            or Path(agent["teacher_checkpoint_path"]).resolve() != Path(teacher).resolve()
+            or epoch + 1 != cfg["trainer"]["params"]["max_epochs"] or epoch + 1 != epochs
+            or not callbacks or any(c["monitor"] is not None for c in callbacks)
+            or f"Num training samples: {expected}\n" not in (run / "run_training.log").read_text()):
+        raise ValueError("Existing CRZR is not the final unmonitored EMA for the training records")
+    logger.info("full: reuse %s (epoch %d, %d logs, %d scenes)", checkpoint, epoch, len(train), expected)
+    return dict(train_logs=train, epochs=epochs, config_sha256=file_digest(config),
+                teacher=file_digest(teacher), checkpoint=str(checkpoint), sha256=sha, plan=digest(groups))
+
+
+def inspect_producer(pool, groups, name, *, epochs, teacher, cache):
+    """Inspect <pool>/producers/<name> and return verified metadata, or None if missing/incomplete."""
+    pool = Path(pool).resolve()
+    run = pool / "producers" / name
+    config = run / "code/hydra/config.yaml"
+    if not config.is_file():
+        return None
+    try:
+        cfg = yaml.load(config.read_text(), Loader=yaml.CSafeLoader)
+        expected = fit_logs(groups, name)
+        validate_fit(cfg, expected, epochs)
+        if Path(cfg["cache_path"]).resolve() != Path(cache).resolve():
+            return None
+        if Path(cfg["agent"]["config"]["teacher_checkpoint_path"]).resolve() != Path(teacher).resolve():
+            return None
+        ckpts = sorted(run.glob(f"lightning_logs/version_*/checkpoints/epoch={epochs - 1}-step=*.ckpt"))
+        if len(ckpts) != 1:
+            return None
+        ckpt = ckpts[0]
+        meta = torch.load(ckpt, map_location="meta", weights_only=True, mmap=True)
+        if meta.get("epoch") != epochs - 1 or not meta.get("ema_state_dict"):
+            return None
+        info = dict(
+            train_logs=expected,
+            epochs=epochs,
+            config_sha256=file_digest(config),
+            teacher=file_digest(teacher),
+            checkpoint=str(ckpt.relative_to(pool)),
+            sha256=file_digest(ckpt),
+            plan=digest(groups),
+        )
+        write_json(run / "producer.json", info)
+        return info
+    except (OSError, ValueError, KeyError, RuntimeError, yaml.YAMLError) as exc:
+        logger.warning("Producer %s under %s is incomplete or invalid (%s)", name, run, exc)
+        return None
+
+
+def resolve_producers(pool, groups, *, checkpoint, exp_root, cache, teacher, epochs):
+    """Resolve and validate all CRZR producers (fold_0..k-1 and full). Never trains models."""
+    full = full_source(checkpoint, groups, exp_root=exp_root, cache=cache, teacher=teacher, epochs=epochs)
+    if full is None:
+        full = inspect_producer(pool, groups, "full", epochs=epochs, teacher=teacher, cache=cache)
+    result = {}
+    missing = []
+    for name in fold_names(groups):
+        info = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache)
+        if info is None:
+            missing.append(name)
+        else:
+            result[name] = info
+    if full is None:
+        missing.append("full")
+    else:
+        result["full"] = full
+    if missing:
+        raise FileNotFoundError(
+            f"Missing or incomplete CRZR producer(s): {missing} under {Path(pool) / 'producers'}. "
+            "Run 'bash scripts/training/run_dino_drift_training.sh crzr-folds' first."
+        )
+    if len({r["sha256"] for r in result.values()}) != len(result):
+        raise ValueError("Do not reuse one CRZR checkpoint across folds")
+    return result
+
+
+def prepare_fold_training_jobs(pool, cache, teacher, checkpoint, exp_root, folds, epochs, producer=None):
+    """Return pending fold training jobs; reuse valid producers and remove incomplete runs."""
+    pool = Path(pool).resolve()
+    cache = Path(cache).resolve()
+    teacher = Path(teacher).resolve()
+    groups = plan_from_cache(cache, folds)
+    write_once(pool / "plan.json", groups)
+
+    full = full_source(checkpoint, groups, exp_root=exp_root, cache=cache, teacher=teacher, epochs=epochs)
+    names = fold_names(groups) + ([] if full else ["full"])
+    if producer:
+        if producer == "full" and full is not None:
+            return []
+        if producer not in names:
+            raise ValueError(f"Unknown producer {producer!r}; choose from {names}")
+        names = [producer]
+
+    jobs = []
+    for name in names:
+        existing = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache)
+        if existing is not None:
+            print(f"{name}: reuse {pool / existing['checkpoint']}", flush=True)
+            continue
+        run_dir = pool / "producers" / name
+        if run_dir.exists():
+            print(f"{name}: removing incomplete/invalid run at {run_dir} before retraining", flush=True)
+            shutil.rmtree(run_dir)
+        jobs.append(dict(name=name, output_dir=str(run_dir), train_logs=fit_logs(groups, name)))
+    return jobs
+
+
+# ---------------------------------------------------------------------------
+# Pure data caching (called ONLY via navsim/planning/script/run_dataset_caching.py)
+# ---------------------------------------------------------------------------
+
+def metric_paths(metrics_root, navsim_logs, maps_root, keys, pool):
+    from navsim.planning.scenario_builder.navsim_scenario import DUMMY_SCENARIO_TYPE
+
+    metrics_root = Path(metrics_root)
+    paths, missing = {}, defaultdict(list)
+    for key in keys:
+        log, token = key.split("/")
+        path = metrics_root / log / DUMMY_SCENARIO_TYPE / token / "metric_cache.pkl"
+        if not complete_metric(path):
+            missing[log].append(token)
+        paths[key] = path
+    if missing:
+        opts = dict(num_history_frames=4, num_future_frames=10, frame_interval=1, has_route=True)
+        jobs = [(log, tokens, Path(navsim_logs), metrics_root, Path(maps_root), opts)
+                for log, tokens in missing.items()]
+        for _ in pool.map(build_log, jobs):
+            pass
+    return paths
+
+
+def load_model(checkpoint, device):
+    from .dino_drift_agent import DinoDriftAgent
+    from .dino_drift_config import DinoDriftConfig
+
+    return DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(checkpoint))._model.eval().to(device)
+
+
+@torch.no_grad()
+def extract(model, pixels, arrays, i, device):
+    features = {k: v[None].to(device) for k, v in load_pickle_gz(pixels).items()}
+    scene, _, poses, _ = model.fixed_candidates(features)
+    for field, value in zip(FEATURES, (scene, features["ego_status"], poses)):
+        row = value[0].cpu().numpy()
+        if row.dtype != np.float32 or not np.isfinite(row).all():
+            raise ValueError(f"Invalid {field} at {pixels}")
+        arrays[field][i] = row
+
+
+@torch.no_grad()
+def choose(model, arrays, i, device):
+    scene, ego, poses = (torch.as_tensor(arrays[k][i], device=device)[None] for k in FEATURES)
+    return model.selector(poses, scene, ego[:, -1])["selected_index"].item()
+
+
+def save_scores(job, arrays):
+    i, signature, future = job
+    subscores, pdms = future.result()
+    if not valid_scores(subscores, pdms):
+        raise ValueError(f"Invalid closed-loop scores at row {i}")
+    arrays["pdm_subscores"][i] = subscores
+    arrays["pdms"][i] = pdms
+    arrays["status"][i]["truth"] = signature()
+
+
+def build_group(args, name, keys, rows, source, arrays, pool):
+    paths = metric_paths(args.metrics, args.navsim_logs, args.maps_root, keys, pool)
+    pending = deque()
+    model = None
+    counts = Counter()
+    force = bool(getattr(args, "force", False))
+    for n, (key, i) in enumerate(zip(keys, rows, strict=True), 1):
+        status = arrays["status"][i]
+        pixels = args.cache / key / "dino_drift_feature_v1.gz"
+
+        def features():
+            return receipt(key, source["sha256"], pixels, arrays, FEATURES, i)
+
+        # The pose bytes are part of the truth signature. Never attach labels to changed candidates.
+        def truth(key=key, i=i):
+            return receipt(key, "navsim-v1", paths[key], arrays, ("trajectory_candidates", *TRUTH), i)
+
+        refresh = force or (status["features"] != features())
+        if refresh or status["chosen"] < 0:
+            if model is None:
+                model = load_model(args.output / source["checkpoint"], args.device)
+            if refresh:
+                status["chosen"] = -1
+                extract(model, pixels, arrays, i, args.device)
+                status["features"] = features()
+                status["batch"] = 1
+                counts["extracted"] += 1
+            status["chosen"] = choose(model, arrays, i, args.device)
+        if force or status["truth"] != truth():
+            job = pool.submit(score_candidates, paths[key], arrays["trajectory_candidates"][i].copy())
+            pending.append((i, truth, job))
+            counts["scored"] += 1
+        if len(pending) >= 2 * args.workers:
+            save_scores(pending.popleft(), arrays)
+        if n % 512 == 0:
+            print(f"{name}: {n}/{len(keys)} {dict(counts)}", flush=True)
+    for job in pending:
+        save_scores(job, arrays)
+    for array in arrays.values():
+        array.flush()
+    print(f"{name}: {len(keys)} rows, {counts['extracted']} extracted, {counts['scored']} simulated", flush=True)
+
+
+def build_pool(args, groups, sources, *, smoke=False):
+    root = args.output / "smoke" if smoke else args.output
+    files = storage(root, groups)
+    assignment = group_rows(groups, sources)
+    manifest = dict(format="frontier_recording_fp32", teacher=file_digest(args.teacher),
+                    sources=sources, groups=assignment, files=files)
+    keys = split_keys(groups)
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
+        for split, paths in files.items():
+            arrays = open_arrays(paths, len(keys[split]), writable=True)
+            for name in (fold_names(groups) if split == "train" else ["val", "calibration"]):
+                if name in groups:
+                    build_group(args, name, groups[name], assignment[name]["rows"],
+                                sources.get(name, sources["full"]), arrays, pool)
+    manifest["sha256"] = {s: {k: file_digest(p) for k, p in paths.items()} for s, paths in files.items()}
+    manifest_path = root / "manifest.json"
+    _atomic_write_bytes(manifest_path, json.dumps(manifest, sort_keys=True).encode())
+    if smoke:
+        write_json(root / "plan.json", groups)
+    else:
+        source = args.output / sources["full"]["checkpoint"]
+        _atomic_write_bytes(args.ready_file, f"{source}\n{manifest_path}\n".encode())
+    print(manifest_path, flush=True)
+    return manifest_path
+
+
+def run_frontier_caching(cfg):
+    """Hydra entrypoint invoked by navsim/planning/script/run_dataset_caching.py."""
+    from types import SimpleNamespace
+    from omegaconf import OmegaConf
+
+    acfg = cfg.agent.config
+    exp_root = Path(os.environ.get("NAVSIM_EXP_ROOT", Path(cfg.cache_path).parent)).resolve()
+    pool = Path(cfg.cache_path).resolve()
+    cache = Path(acfg.feature_cache_path or (exp_root / "dino_w4s_cache_v1")).resolve()
+    teacher = Path(acfg.teacher_checkpoint_path).resolve()
+    metrics = Path(acfg.frontier_metric_cache_path or (exp_root / "pdm_selector_metrics")).resolve()
+    navsim_logs = Path(cfg.navsim_log_path).resolve()
+    maps_root = Path(os.environ.get("NUPLAN_MAPS_ROOT", exp_root / "maps")).resolve()
+    os.environ["NUPLAN_MAPS_ROOT"] = str(maps_root)
+    checkpoint = Path(cfg.agent.checkpoint_path or (exp_root / "ckpt/crzr_drift_ep19.ckpt")).resolve()
+    ready_file = Path(acfg.frontier_ready_file).resolve() if acfg.frontier_ready_file else (pool / "ready.txt")
+    workers = int(OmegaConf.select(cfg, "dataloader.params.num_workers", default=4))
+    if workers < 1:
+        raise ValueError("dataloader.params.num_workers must be positive")
+
+    folds = int(acfg.frontier_folds)
+    step = str(acfg.frontier_step)
+    groups = plan_from_cache(cache, folds)
+    for split, keys in groups.items():
+        names = logs(keys)
+        print(f"{split}: {len(keys)} scenes, {len(names)} logs, {len(set(map(recording_id, names)))} recordings", flush=True)
+
+    args = SimpleNamespace(
+        output=pool,
+        cache=cache,
+        teacher=teacher,
+        metrics=metrics,
+        navsim_logs=navsim_logs,
+        maps_root=maps_root,
+        workers=workers,
+        device=str(acfg.frontier_device),
+        ready_file=ready_file,
+        force=bool(cfg.force_cache_computation),
+    )
+
+    if step == "smoke":
+        keys = groups["val"]
+        sample = [keys[i * len(keys) // 4] for i in range(4)]
+        return build_pool(
+            args,
+            {"val": sample},
+            {"full": dict(checkpoint=str(checkpoint), sha256=file_digest(checkpoint))},
+            smoke=True,
+        )
+
+    if ready_file.exists() and not (pool / "storage.json").exists():
+        raise ValueError("Bind the existing pool (storage.json) before preparing data. See docs/FRONTIER_RECORDING.md")
+    paths = storage(pool, groups)
+    write_once(pool / "plan.json", groups)
+    write_once(pool / "storage.json", dict(keys=digest(split_keys(groups)), files=paths))
+
+    sources = resolve_producers(
+        pool, groups,
+        checkpoint=checkpoint,
+        exp_root=exp_root,
+        cache=cache,
+        teacher=teacher,
+        epochs=int(acfg.frontier_producer_epochs),
+    )
+    if step == "plan":
+        print("All CRZR producers verified and ready for data caching.", flush=True)
+        return None
+    if step != "build":
+        raise ValueError(f"Unsupported frontier_step={step!r}; expected 'plan', 'build', or 'smoke'")
+    return build_pool(args, groups, sources, smoke=False)
+
+
+# ---------------------------------------------------------------------------
+# PyTorch Dataset, Checkpoint Export, and Frozen Calibration Audit
+# (called via navsim/planning/script/run_training.py)
+# ---------------------------------------------------------------------------
+
+class FrontierRecordingDataset(Dataset):
+    """Memmap-backed recording-disjoint dataset returning NAVSIM (features, targets) dicts."""
+
+    def __init__(self, arrays, rows):
+        self.arrays = arrays
+        self.rows = rows
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        i, a = self.rows[index], self.arrays
+        features = {
+            "scene_tokens": torch.from_numpy(a["scene_tokens"][i].copy()),
+            "ego_status": torch.from_numpy(a["ego_status"][i].copy()),
+            "trajectory_candidates": torch.from_numpy(a["trajectory_candidates"][i].copy()),
+        }
+        targets = {
+            "pdm_subscores": torch.from_numpy(a["pdm_subscores"][i][:, PDM_COLUMNS].copy()),
+            "pdms": torch.from_numpy(a["pdms"][i].copy()),
+            "baseline_index": torch.tensor(int(a["status"][i]["chosen"]), dtype=torch.int64),
+        }
+        return features, targets
+
+
+def frontier_recording_datasets(manifest_path, checkpoint_path):
+    """Validate manifest/arrays and return (train_dataset, val_dataset, audit_bundle)."""
+    manifest_file = Path(manifest_path).resolve()
+    if manifest_file.name == "ready.txt":
+        src_line, manifest_line = manifest_file.read_text().splitlines()
+        if not checkpoint_path:
+            checkpoint_path = src_line
+        manifest_file = Path(manifest_line).resolve()
+    elif manifest_file.is_dir():
+        manifest_file = manifest_file / "manifest.json"
+    if not manifest_file.is_file():
+        raise FileNotFoundError(f"Missing Frontier manifest {manifest_file}. Run scripts/data/prepare_dino_drift_frontier.sh")
+
+    root = manifest_file.parent
+    manifest = json.loads(manifest_file.read_text())
+    plan = json.loads((root / "plan.json").read_text())
+    validate_manifest(manifest, plan)
+    full = manifest["sources"]["full"]
+    expected_source = (root / full["checkpoint"]).resolve()
+    source = Path(checkpoint_path).resolve() if checkpoint_path else expected_source
+    if source != expected_source or file_digest(source) != full["sha256"]:
+        raise ValueError("Deployment and validation must use the same CRZR checkpoint")
+
+    arrays = {}
+    for split, keys in split_keys(plan).items():
+        paths = manifest["files"][split]
+        arrays[split] = open_arrays(paths, len(keys))
+        if {k: file_digest(p) for k, p in paths.items()} != manifest["sha256"][split]:
+            raise ValueError(f"Changed {split} cache. Run scripts/data/prepare_dino_drift_frontier.sh to repair it")
+
+    rows = manifest["groups"]
+    train_rows = [row for name in fold_names(rows) for row in rows[name]["rows"]]
+    train_data = FrontierRecordingDataset(arrays["train"], train_rows)
+    val_data = FrontierRecordingDataset(arrays["val"], rows["val"]["rows"])
+    audit_bundle = {
+        "source_path": source,
+        "source_sha256": full["sha256"],
+        "manifest_path": manifest_file,
+        "manifest_sha256": file_digest(manifest_file),
+        "calibration_keys": plan["calibration"],
+        "calibration_dataset": FrontierRecordingDataset(arrays["val"], rows["calibration"]["rows"]),
+    }
+    return train_data, val_data, audit_bundle
+
+
+@torch.no_grad()
+def evaluate_scorer(scorer, loader, device):
+    scorer.to(device).eval()
+    results = []
+    for features, targets in loader:
+        poses = features["trajectory_candidates"].to(device).float()
+        scene = features["scene_tokens"].to(device).float()
+        ego = features["ego_status"][:, -1].to(device).float()
+        idx = scorer(poses, scene, ego)["selected_index"].cpu()
+        rows = torch.arange(len(idx))
+        pdms = targets["pdms"]
+        baseline = targets["baseline_index"]
+        labels = targets["pdm_subscores"]
+        results.append(torch.column_stack((
+            pdms[rows, idx], pdms[rows, baseline], pdms.amax(1), labels[rows, idx],
+        )))
+    return torch.cat(results).numpy()
+
+
+def paired_report(keys, results):
+    """Scene-weighted difference. Resample entire driving recordings in paired blocks."""
+    score, source, oracle = results[:, :3].T
+    delta = score - source
+    _, groups = np.unique([recording_id(k.split("/")[0]) for k in keys], return_inverse=True)
+    counts = np.bincount(groups)
+    sums = np.bincount(groups, weights=delta)
+    rng = np.random.default_rng(0)
+    draw = rng.integers(len(counts), size=(10000, len(counts)))
+    gains = 100 * sums[draw].sum(1) / counts[draw].sum(1)
+    terms = dict(zip(("nc", "dac", "ttc", "ep", "comfort"), (100 * results[:, 3:].mean(0)).tolist()))
+    return dict(scenes=len(keys), recordings=len(counts), pdms=100 * score.mean(), crzr=100 * source.mean(),
+                oracle_gap=100 * (oracle - score).mean(), delta=100 * delta.mean(),
+                paired_ci95=np.quantile(gains, [.025, .975]).tolist(),
+                lost=int(((score == 0) & (source > 0)).sum()),
+                saved=int(((score > 0) & (source == 0)).sum()), **terms)
+
+
+def export_frontier_checkpoint(source, scorer, metadata, target):
+    """Package only the frozen CRZR inference weights and selected FrontierScorer."""
+    from .dino_drift_agent import DinoDriftAgent
+    from .dino_drift_config import DinoDriftConfig
+
+    target = Path(target)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    model = DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(source))._model
+    model.final_selector = scorer
+    state = {"agent._model." + k: v for k, v in model.state_dict().items()}
+    with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            torch.save(dict(state_dict=state, frontier=metadata), stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(target)).eval()
+
+
+def build_frontier_audit_callback():
+    import pytorch_lightning as pl
+    from pytorch_lightning.callbacks import ModelCheckpoint
+
+    class FrontierAuditCallback(pl.Callback):
+        """After val selection finishes, freeze frontier.ckpt and audit once on calibration."""
+
+        def on_fit_end(self, trainer, pl_module):
+            if not trainer.is_global_zero or getattr(trainer, "fast_dev_run", False):
+                return
+            bundle = getattr(pl_module.agent, "frontier_audit_bundle", None)
+            if not bundle:
+                return
+            ckpt_cb = next(
+                (cb for cb in trainer.callbacks
+                 if isinstance(cb, ModelCheckpoint) and cb.monitor == "val/selected_pdms"),
+                None,
+            )
+            if ckpt_cb is None or not ckpt_cb.best_model_path:
+                return
+            best_path = Path(ckpt_cb.best_model_path)
+            best = torch.load(best_path, map_location="cpu", weights_only=True)
+            prefix = "agent._model.final_selector."
+            scorer_state = {k[len(prefix):]: v for k, v in best["state_dict"].items() if k.startswith(prefix)}
+            acfg = pl_module.agent.config
+            ego_dim = pl_module.agent._model.decoder.ego_projection.in_features
+            scorer = FrontierScorer(acfg.scene_dim, ego_dim)
+            scorer.load_state_dict(scorer_state, strict=True)
+
+            out_dir = Path(trainer.default_root_dir)
+            target = out_dir / "frontier.ckpt"
+            metadata = dict(
+                manifest=bundle["manifest_sha256"],
+                source=bundle["source_sha256"],
+                best_epoch=int(best.get("epoch", -1)),
+                val_pdms=float(ckpt_cb.best_model_score) * 100.0 if ckpt_cb.best_model_score is not None else None,
+                lr=float(pl_module.agent.lr),
+                weight_decay=float(acfg.weight_decay),
+                loss="conditional_pdm_bce",
+                selection="val_selected_pdms",
+                best_model_path=str(best_path),
+            )
+            deployed = export_frontier_checkpoint(bundle["source_path"], scorer, metadata, target)
+            deployed.initialize()
+            device = pl_module.device
+            deployed.to(device)
+            write_json(out_dir / "frozen.json", {**metadata, "sha256": file_digest(target)})
+
+            cal_loader = DataLoader(bundle["calibration_dataset"], batch_size=1, shuffle=False, num_workers=0)
+            results = evaluate_scorer(deployed._model.final_selector, cal_loader, device)
+            report = paired_report(bundle["calibration_keys"], results)
+            write_json(out_dir / "calibration.json", report)
+            logger.info("Frozen Frontier checkpoint exported to %s", target)
+            logger.info("Calibration report:\n%s", json.dumps(report, indent=2))
+
+    return FrontierAuditCallback()

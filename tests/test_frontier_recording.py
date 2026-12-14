@@ -1,4 +1,4 @@
-"""Pointwise scoring, recording isolation and conditional PDMS regression."""
+"""Pointwise scoring, recording isolation, incremental caching and Lightning Frontier training."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,6 @@ from torch.utils.data import DataLoader
 
 from navsim.agents.dino_drift import frontier_recording as recording
 from navsim.agents.dino_drift.frontier_scorer import FrontierScorer, conditional_pdm_bce, expected_pdms
-from scripts.training.train_frontier import RecordingDataset, evaluate, fit, paired_report
 
 
 def _keys():
@@ -63,12 +62,11 @@ def test_training_manifest_rejects_full_checkpoint_substitution(monkeypatch):
 
 
 def test_conditional_optimum_for_fractional_nc_and_dependent_targets():
-    # Four observations at the same x, including fractional NC and a closed DAC gate.
     y = torch.tensor([[0., 1., 1., 1., 1.], [.5, 1., 0., .1, 1.],
                       [1., 0., 0., 1., 1.], [1., 1., 1., .8, 0.]])
     gate = y[:, 0] * y[:, 1]
-    mean = (gate * (5*y[:, 2] + 5*y[:, 3] + 2*y[:, 4]) / 12).mean()
-    q = torch.tensor([y[:, 0].mean(), gate.sum()/y[:, 0].sum(), *((gate[:, None]*y[:, 2:]).sum(0)/gate.sum())])
+    mean = (gate * (5 * y[:, 2] + 5 * y[:, 3] + 2 * y[:, 4]) / 12).mean()
+    q = torch.tensor([y[:, 0].mean(), gate.sum() / y[:, 0].sum(), *((gate[:, None] * y[:, 2:]).sum(0) / gate.sum())])
     raw = torch.logit(q).requires_grad_()
     logits = raw.expand(1, 4, 5)
     conditional_pdm_bce(logits, y[None]).backward()
@@ -94,7 +92,7 @@ def test_score_is_pointwise_for_removal_permutation_and_duplicate():
         assert torch.equal(out["trajectory"], poses[torch.arange(2), out["selection_scores"].argmax(1)])
 
 
-def test_recording_training_and_audit_without_ddc(tmp_path):
+def test_recording_dataset_training_step_and_audit_without_ddc(tmp_path):
     rng = np.random.default_rng(8)
     rows = list(range(7))
     paths = {k: tmp_path / f"{k}.npy" for k in recording.FIELDS}
@@ -104,58 +102,32 @@ def test_recording_training_and_audit_without_ddc(tmp_path):
     arrays["pdm_subscores"][:, :, 2] = 99.  # DDC cannot enter the objective.
     arrays["status"]["chosen"] = 3
 
-    def loader(entries):
-        return DataLoader(RecordingDataset(arrays, entries), batch_size=2)
+    train = DataLoader(recording.FrontierRecordingDataset(arrays, rows[:4]), batch_size=2)
+    cal = DataLoader(recording.FrontierRecordingDataset(arrays, rows[4:]), batch_size=1)
+    features, targets = next(iter(train))
+    assert targets["pdm_subscores"].shape == (2, 20, 5)
+    assert targets["pdm_subscores"].max() <= 1.
 
-    train, val = loader(rows[:4]), loader(rows[4:6])
-    assert next(iter(train))[3].max() <= 1.
-    model, metrics = fit(SimpleNamespace(lr=2e-4, weight_decay=1e-4, device="cpu", epochs=1), train, val)
-    assert metrics["epoch"] == 0 and np.isfinite(metrics["val_pdms"])
-    assert np.isfinite(evaluate(model, loader(rows[6:]), "cpu")).all()
+    scorer = FrontierScorer()
+    optimizer = torch.optim.AdamW(scorer.parameters(), lr=2e-4, weight_decay=1e-4)
+    out = scorer(features["trajectory_candidates"], features["scene_tokens"], features["ego_status"][:, -1])
+    loss = conditional_pdm_bce(out["subscore_logits"], targets["pdm_subscores"])
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    optimizer.step()
+    assert torch.isfinite(loss)
+    assert np.isfinite(recording.evaluate_scorer(scorer, cal, "cpu")).all()
+
     results = np.zeros((3, 8))
     results[:, :3] = [[0., 1., 1.], [.5, .5, .5], [1., 0., 1.]]
-    report = paired_report(_keys()[1], results)
+    report = recording.paired_report(_keys()[1], results)
     assert report["recordings"] == 2 and report["delta"] == 0
     assert report["lost"] == report["saved"] == 1
     assert report["paired_ci95"] == [-50., 100.]
 
 
-@pytest.mark.skipif("FRONTIER_TEST_SMOKE" not in os.environ, reason="Set FRONTIER_TEST_SMOKE to the smoke.json file")
-@torch.no_grad()
-def test_sensor_export_and_cached_scores_agree_on_real_scenes(tmp_path):
-    from navsim.agents.dino_drift.image_codec import load_pickle_gz
-    from scripts.training.train_frontier import export
-
-    path = Path(os.environ["FRONTIER_TEST_SMOKE"])
-    smoke = json.loads(path.read_text())
-    keys = json.loads((path.parent / "plan.json").read_text())["val"]
-    arrays = recording.open_arrays(smoke["files"]["val"], len(keys))
-    torch.manual_seed(42)
-    head = FrontierScorer().eval()
-    agent = export(smoke["sources"]["full"]["checkpoint"], head, {"test": True}, tmp_path / "test.ckpt")
-    agent.initialize()
-    device = next(agent.parameters()).device
-    assert not agent.requires_scene and not agent.requires_metric_cache and agent._teacher is None
-    calls = []
-    hook = agent._model.vision.register_forward_hook(lambda *_: calls.append(1))
-    data = RecordingDataset(arrays, smoke["groups"]["val"]["rows"])
-    for i, key in enumerate(keys):
-        raw = load_pickle_gz(Path(os.environ["FRONTIER_TEST_CACHE"]) / key / "dino_drift_feature_v1.gz")
-        online = agent({k: v[None].to(device) for k, v in raw.items()})
-        inputs = [torch.from_numpy(v)[None].to(device) for v in data[i][:3]]
-        cached = head.to(device)(*inputs)
-        torch.testing.assert_close(inputs[0], online["trajectory_candidates"])
-        for field, tensor in cached.items():
-            torch.testing.assert_close(tensor, online[field])
-    hook.remove()
-    assert len(calls) == len(keys)
-    audited = evaluate(agent._model.final_selector, DataLoader(data, batch_size=1), "cpu")
-    assert audited.shape == (len(keys), 8) and np.isfinite(audited).all()
-
-
 def test_incremental_repair_and_changed_producer(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from scripts.data import prepare_frontier_data as prep
 
     keys = ["a_veh-01_00_12/a", "b_veh-01_00_12/b"]
     paths = {name: tmp_path / f"{name}.npy" for name in recording.FIELDS}
@@ -169,9 +141,9 @@ def test_incremental_repair_and_changed_producer(tmp_path, monkeypatch):
         metrics[key].write_bytes(b"metric")
 
     calls = []
-    monkeypatch.setattr(prep, "metric_paths", lambda *_: metrics)
-    monkeypatch.setattr(prep, "load_model", lambda path, _: int(path.name))
-    monkeypatch.setattr(prep, "choose", lambda *_: 0)
+    monkeypatch.setattr(recording, "metric_paths", lambda *_: metrics)
+    monkeypatch.setattr(recording, "load_model", lambda path, _: int(path.name))
+    monkeypatch.setattr(recording, "choose", lambda *_: 0)
 
     def extract(model, pixels, values, i, device):
         calls.append(("vision", i))
@@ -182,14 +154,15 @@ def test_incremental_repair_and_changed_producer(tmp_path, monkeypatch):
         calls.append(("simulation", metric.parent.name))
         return np.ones((20, 6), np.float32), np.ones(20)
 
-    monkeypatch.setattr(prep, "extract", extract)
-    monkeypatch.setattr(prep, "score_candidates", score)
-    args = SimpleNamespace(output=tmp_path, cache=tmp_path, device="cpu", workers=1)
+    monkeypatch.setattr(recording, "extract", extract)
+    monkeypatch.setattr(recording, "score_candidates", score)
+    args = SimpleNamespace(output=tmp_path, cache=tmp_path, metrics=tmp_path, navsim_logs=tmp_path,
+                           maps_root=tmp_path, device="cpu", workers=1, force=False)
 
     def build(version="1"):
         calls.clear()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            prep.build_group(args, "fold_0", keys, [0, 1], dict(sha256=version, checkpoint=version), arrays, pool)
+            recording.build_group(args, "fold_0", keys, [0, 1], dict(sha256=version, checkpoint=version), arrays, pool)
 
     build()
     assert len(calls) == 4

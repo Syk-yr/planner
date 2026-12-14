@@ -17,9 +17,10 @@ export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 # 默认跑完整 World4Scorer 流程（pixels 阶段不再自动执行 repack，直接并行提取剩余未处理 log）。
 mode="${1:-main}"
 if (( $# )); then shift; fi
-usage="用法: bash $0 [main|repack|pixels|w4s|future|drivor|snapshot|pdm|pdm-build] [Hydra 参数...]"
+usage="用法: bash $0 [main|repack|pixels|w4s|future|drivor|snapshot|pdm|pdm-build|frontier] [Hydra 参数...]"
 case "$mode" in
   main) stages=(pixels w4s future) ;;
+  frontier) exec bash "$NAVSIM_DEVKIT_ROOT/scripts/data/prepare_dino_drift_frontier.sh" "$@" ;;
   repack|pixels|w4s|future|drivor|snapshot|pdm|pdm-build) stages=("$mode") ;;
   -h|--help) echo "$usage"; exit 0 ;;
   *) echo "$usage" >&2; exit 2 ;;
@@ -74,12 +75,13 @@ for stage in "${stages[@]}"; do
         agent.config.cache_teacher_targets=false
         "agent.config.pdm_refined_cache_path='${PDM_PACKED:-$NAVSIM_EXP_ROOT/drift_training_cache_v2}'") ;;
     pdm-build)  # 从完整 NAVSIM 数据生成 PDM 标签及原 Drift 的前摄和 LiDAR 特征
-      python navsim/planning/script/run_drift_caching.py train_test_split=navtrain \
+      python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_dataset_caching.py" \
+        agent=drift_agent train_test_split=navtrain \
         worker=sequential "cache_path='$DINO_CACHE'" force_cache_computation=false "$@"
       exit 0 ;;
   esac
   echo "[$stage] 写入 $DINO_CACHE (codec=$IMAGE_CODEC)"
-  python -X faulthandler -m navsim.agents.dino_drift.cache_by_log \
+  python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_dataset_caching.py" \
     agent=dino_drift_agent train_test_split=navtrain agent.builders_only=true \
     "experiment_name=dino_cache_$stage" "cache_path='$DINO_CACHE'" worker=sequential \
     force_cache_computation=false "${options[@]}" "$@"

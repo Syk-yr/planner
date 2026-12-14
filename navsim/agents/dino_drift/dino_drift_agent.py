@@ -69,14 +69,15 @@ class DinoDriftAgent(AbstractAgent):
             raise ValueError("Choose the PDM oracle or the teacher for this evaluation")
         self._teacher = None
         self._model = None
+        self.frontier_audit_bundle = None
         if not builders_only:
             from .dino_drift_model import DinoDriftModel
             if checkpoint_path or resume_path:
                 self._load_checkpoint(resume_path or checkpoint_path, resume=bool(resume_path))
             elif config.freeze_proposal_frontend:
                 raise ValueError("Frozen-proposal distillation needs a trained planner checkpoint_path")
-            elif config.supervision_mode == "pdm_selector":
-                raise ValueError("PDM selector training needs the frozen CRZR source checkpoint")
+            elif config.supervision_mode in ("pdm_selector", "frontier_pdm"):
+                raise ValueError(f"{config.supervision_mode} training needs the frozen CRZR source checkpoint")
             elif config.visual_init_mode == "dinov2" or config.visual_pretrained_ckpt or config.teacher_checkpoint_path:
                 self._model = DinoDriftModel(config)
             # Deployment code may set checkpoint_path immediately before initialize().
@@ -93,16 +94,17 @@ class DinoDriftAgent(AbstractAgent):
         legacy = "decoder.context.query.weight" in raw
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
         pointwise_pdm = "final_selector.pdm_head.weight" in raw
-        saved_frontier = pointwise_pdm or "final_selector.q_null_1" in raw
-        frontier = saved_frontier or self.config.freeze_proposal_frontend
+        frontier_pdm = pointwise_pdm or self.config.supervision_mode == "frontier_pdm"
+        saved_frontier = (not pointwise_pdm) and ("final_selector.q_null_1" in raw)
+        frontier = (not frontier_pdm) and (saved_frontier or self.config.freeze_proposal_frontend)
         saved_pool = any(k.startswith("prior_selector.") for k in raw)
-        fixed_pool = saved_pool or self.config.supervision_mode == "pdm_selector"
+        fixed_pool = (not frontier_pdm) and (saved_pool or self.config.supervision_mode == "pdm_selector")
         if self.config.architecture_mode == "crzr" and architecture != "crzr":
             raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
         readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias",
                         "selector.latent_readout.weight")
-        with_future = not frontier and (resume or fixed_pool) and readout_keys[0] in raw
-        with_latent = not frontier and (resume or fixed_pool) and readout_keys[2] in raw
+        with_future = (not frontier and not frontier_pdm) and (resume or fixed_pool) and readout_keys[0] in raw
+        with_latent = (not frontier and not frontier_pdm) and (resume or fixed_pool) and readout_keys[2] in raw
         if fixed_pool and not frontier and self.config.latent_distill_weight and not with_latent:
             raise ValueError("PDM latent distillation requires the training checkpoint with selector.latent_readout")
         legacy_prefix = architecture == "crzr" and "selector.scene_attention.0.self_attn.in_proj_weight" in raw
@@ -117,9 +119,10 @@ class DinoDriftAgent(AbstractAgent):
         if frontier:
             source_selector = "anchor_cls" if "anchor_selector.0.weight" in raw else "drivor_quality"
             source_aux = any(k.startswith("selector.") for k in raw)
+        mode = "frontier_pdm" if frontier_pdm else ("pdm_selector" if fixed_pool and not frontier else self.config.supervision_mode)
         self.config = replace(self.config, architecture_mode=architecture, freeze_proposal_frontend=frontier,
                               selector_type=source_selector, use_aux_quality_loss=source_aux,
-                              supervision_mode="pdm_selector" if fixed_pool and not frontier else self.config.supervision_mode,
+                              supervision_mode=mode,
                               full_history_status=ego_width == 4 * self.config.ego_dim,
                               use_future_emb_loss=with_future,
                               latent_distill_weight=self.config.latent_distill_weight if use_latent else 0.)
@@ -129,11 +132,10 @@ class DinoDriftAgent(AbstractAgent):
         self._model = DinoDriftModel(source_config, initialize_visual=False, legacy=legacy,
                                      legacy_prefix=legacy_prefix, with_latent_readout=with_latent)
         self._model.config = self.config
-        if saved_pool:
+        if saved_pool and not frontier_pdm:
             self._model.enable_fixed_pool()
         if pointwise_pdm:
-            from .frontier_scorer import FrontierScorer
-            self._model.final_selector = FrontierScorer(self.config.scene_dim, ego_width)
+            self._model.enable_pointwise_frontier_scorer()
         elif saved_frontier:
             self._model.enable_frontier_selector(with_readouts=frontier_readouts)
         if resume:
@@ -141,15 +143,18 @@ class DinoDriftAgent(AbstractAgent):
                 raise ValueError("Use agent.checkpoint_path to start from a source planner and ckpt_path to resume distillation")
             if fixed_pool and not saved_pool:
                 raise ValueError("Use checkpoint_path to warm-start from CRZR and ckpt_path to resume a PDM run")
+            if frontier_pdm and not pointwise_pdm:
+                raise ValueError("Use agent.checkpoint_path to start from CRZR and ckpt_path to resume a Frontier run")
             # Lightning restores live weights, optimizer, scheduler, and callback state together.
             self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
                                           len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
             return
-        use_ema = self.config.use_ema or (fixed_pool and not saved_pool)
+        need_source_ema = (fixed_pool and not saved_pool) or (frontier_pdm and not pointwise_pdm)
+        use_ema = self.config.use_ema or need_source_ema
         ema = _model_keys(checkpoint["ema_state_dict"]) if use_ema and "ema_state_dict" in checkpoint else None
-        if fixed_pool and not saved_pool and not ema:
+        if need_source_ema and not ema:
             raise ValueError("The frozen CRZR producer needs the source EMA state")
-        if architecture == "crzr" and (not fixed_pool or frontier):
+        if architecture == "crzr" and (not fixed_pool or frontier or frontier_pdm):
             unused = list(readout_keys)
             if frontier and saved_pool:
                 unused.extend("prior_" + key for key in readout_keys)
@@ -165,7 +170,9 @@ class DinoDriftAgent(AbstractAgent):
         self._model.load_state_dict(raw, strict=True)
         if fixed_pool and not saved_pool:
             self._model.enable_fixed_pool()
-        if frontier and not saved_frontier:
+        if frontier_pdm and not pointwise_pdm:
+            self._model.enable_pointwise_frontier_scorer()
+        elif frontier and not saved_frontier:
             self._model.enable_frontier_selector(with_readouts=self.config.latent_distill_weight > 0)
         self._loaded_path = str(path)
 
@@ -225,7 +232,7 @@ class DinoDriftAgent(AbstractAgent):
         frontier_replay = self.config.freeze_proposal_frontend and is_frontier_replay_batch(features, targets)
         needs_teacher = (
             not frontier_replay
-            and self.config.supervision_mode != "pdm_selector"
+            and self.config.supervision_mode not in ("pdm_selector", "frontier_pdm")
             and targets is not None
             and (self.config.freeze_proposal_frontend or self.config.online_native_labels
                  or self.config.score_student_online(self.training))
@@ -289,7 +296,17 @@ class DinoDriftAgent(AbstractAgent):
         callbacks = [] if self._legacy_optimizer else [SetScheduleDuration()]
         if self.config.use_ema:
             callbacks.append(TrainableEMA())
-        if self.config.supervision_mode == "pdm_selector":
+        if self.config.supervision_mode == "frontier_pdm":
+            from pytorch_lightning.callbacks import ModelCheckpoint
+            from .frontier_recording import build_frontier_audit_callback
+            callbacks.extend([
+                ModelCheckpoint(dirpath=self._resume_dir, monitor="val/selected_pdms", mode="max",
+                                save_top_k=1, save_last=True,
+                                filename="epoch={epoch:02d}-pdms={val/selected_pdms:.5f}",
+                                auto_insert_metric_name=False),
+                build_frontier_audit_callback(),
+            ])
+        elif self.config.supervision_mode == "pdm_selector":
             from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
             monitor = "val/selected_pdms"
             callbacks.extend([

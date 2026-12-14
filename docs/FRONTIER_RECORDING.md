@@ -1,6 +1,6 @@
 # Frontier 单视觉评分器与按驾驶记录重建数据
 
-2026-12-14　·　使用原有 `prepare_dino_drift_frontier.sh` 和 `run_dino_drift_training.sh frontier` 入口。
+2026-12-14　·　数据与训练完全解耦，所有数据处理均通过 `navsim/planning/script/run_dataset_caching.py`，所有训练均通过 `navsim/planning/script/run_training.py`。
 
 **本轮完成代码和本机小规模验证。尚未运行全量重建、训练或新模型 navtest。** 旧版 94.00585 分只属于 [v13 历史报告](FRONTIER_NAVTEST_REPORT.md)。新评分头需要重新训练，不能直接使用 v13 集成权重。
 
@@ -59,16 +59,25 @@ NC 为 0.5 时保留其数值。若门控期望为零，后续量在该条件下
 - val 取实测 Top-1 PDMS 最大的轮次，并列取较早轮次。选定并严格重载后写 `frozen.json`，再在 calibration 上生成 `calibration.json`。本版没有可拟合的校准参数，故保留该组做冻结审计。不允许反复按审计结果回选。配对差为场景加权均分差，按整条记录成对有放回抽样 10,000 次，区间用 2.5% 和 97.5% 分位数，另报新增零分、挽回零分、分项和 oracle 差距。
 - 三折模型比 full 少见约三分之一的训练数据，冻结生成器的特征也可能跨折漂移。必须看 full 产生的 val 和 calibration 结果。已有历史 navtest 反馈无法通过本轮重划消除，独立泛化结论需另用未触碰的记录。
 
-## 4. 在已登记的训练机运行
+## 4. 在训练机运行（训练与数据处理分离）
+
+流程严格分为三步，所有数据处理只走 `navsim/planning/script/run_dataset_caching.py`，所有训练只走 `navsim/planning/script/run_training.py`：
 
 ```bash
 ssh syk@222.27.81.100
 cd /home/syk/planner
-bash scripts/data/prepare_dino_drift_frontier.sh &&
+
+# 1. 训练折内 CRZR（纯训练；自动复用已有 full CRZR 与已完成折，自动清理并覆盖未完成折）
+bash scripts/training/run_dino_drift_training.sh crzr-folds
+
+# 2. 构建/更新 Frontier 数据集（纯数据处理；复用已有像素、仿真与 val/calibration 池，原位覆盖失效 train）
+bash scripts/data/prepare_dino_drift_frontier.sh
+
+# 3. 训练精简 FrontierScorer（纯训练；val 选模后自动冻结导出 frontier.ckpt 并在 calibration 上审计一次）
 bash scripts/training/run_dino_drift_training.sh frontier
 ```
 
-使用现有 `/home/syk/planner/data`，无需运行像素缓存、旧 PDM 池或独立的 full 训练。三套折内 CRZR 默认各 20 轮，批量 4。评分头默认 10 轮，批量 128。新权重输出到 `data/dino_drift_frontier_ep10/frontier.ckpt`。可选预检查为 `FRONTIER_STEP=dry-run bash scripts/data/prepare_dino_drift_frontier.sh`。完成构建时才更新 `frontier_pool/ready.txt`。勿在原位更新期间并发使用旧池。已有旧池的首次登记脚本留存在该机 `exp/frontier_cleanup/bind_existing.py`，已经登记，无需重跑。
+使用现有 `/home/syk/planner/data`，无需重跑像素缓存、W4S 缓存、仿真缓存或全训练集 CRZR。三套折内 CRZR 默认各 20 轮，批量 4；评分头默认 10 轮，批量 128，严格 FP32 (`precision=32-true`)。新权重及审计报告输出到 `data/dino_drift_frontier_ep10/{frontier.ckpt,frozen.json,calibration.json}`。可选检查：`FRONTIER_STEP=plan bash scripts/data/prepare_dino_drift_frontier.sh`。完成构建时才原子更新 `frontier_pool/ready.txt`。
 
 ## 5. 本机验证与正式评测
 

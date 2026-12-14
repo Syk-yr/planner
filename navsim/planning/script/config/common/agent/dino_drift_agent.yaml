@@ -82,6 +82,12 @@ config:
   pdm_prior_anchor_weight: 0.5
   pdm_trunk_lr_multiplier: 0.1
   pdm_patience: 10
+  frontier_folds: 3
+  frontier_metric_cache_path: null
+  frontier_ready_file: null
+  frontier_step: 'build'
+  frontier_device: 'cuda'
+  frontier_producer_epochs: 20
   debug_check_finite: false
   use_aux_quality_loss: null
   validate_student_scores: false
