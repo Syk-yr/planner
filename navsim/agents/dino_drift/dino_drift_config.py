@@ -97,6 +97,10 @@ class DinoDriftConfig:
     frontier_step: str = "build"
     frontier_device: str = "cuda"
     frontier_producer_epochs: int = 20
+    frontier_arch: str = "crzr_res"
+    frontier_regret_weight: float = 1.5
+    frontier_regret_temperature: float = 0.04
+    frontier_ref_lr_multiplier: float = 0.1
     freeze_vision: bool = False
     scene_tokens_cache_path: Optional[str] = None
     debug_check_finite: bool = False
@@ -129,7 +133,8 @@ class DinoDriftConfig:
             "positive_weight_mode": ("uniform", "utility_softmax"),
             "selector_type": ("drivor_quality", "anchor_cls"),
             "image_cache_codec": ("webp_lossless", "jpeg95", "jpeg92", "raw"),
-            "frontier_step": ("plan", "vision", "build", "smoke"),
+            "frontier_step": ("plan", "vision", "w4s-scene", "build", "smoke"),
+            "frontier_arch": ("pointwise", "crzr_res", "wm_shared_vit", "wm_dual_vit"),
         }
         for field, values in choices.items():
             if getattr(self, field) not in values:
@@ -174,6 +179,10 @@ class DinoDriftConfig:
                 raise ValueError("Frontier PDM mode requires the 20-mode CRZR configuration")
             if self.frontier_folds < 2 or self.frontier_producer_epochs < 1:
                 raise ValueError("frontier_folds must be >= 2 and frontier_producer_epochs must be positive")
+            if (not math.isfinite(self.frontier_regret_weight) or self.frontier_regret_weight < 0
+                    or not math.isfinite(self.frontier_regret_temperature) or self.frontier_regret_temperature <= 0
+                    or not math.isfinite(self.frontier_ref_lr_multiplier) or self.frontier_ref_lr_multiplier <= 0):
+                raise ValueError("Invalid Frontier regret or reference LR parameters")
         if self.supervision_mode == "pdm_selector":
             if self.architecture_mode != "crzr" or self.teacher_type != "world4scorer" or self.num_modes != 20:
                 raise ValueError("Fixed-pool PDM training requires the 20-mode CRZR World4Scorer configuration")

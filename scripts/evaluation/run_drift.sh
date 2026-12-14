@@ -14,11 +14,11 @@ set -euo pipefail
 # experiment_name=drift_agent_pdm_selection "$@"
 
 
-CKPT="${CHECKPOINT:?Set CHECKPOINT to the frozen frontier.ckpt}"
+CKPT=/home/syk/workspace/planner-navsim/exp/dino_drift_frontier_ep10/lightning_logs/version_0/checkpoints/epoch07.ckpt
 python "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py" \
         train_test_split=navtest \
         agent=dino_drift_agent \
-        worker=sequential \
+        # worker=sequential \
         "agent.checkpoint_path=$CKPT" \
         agent.pdm_selection=false \
         agent.teacher_selection=false \

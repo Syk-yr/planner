@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Dataset
 import yaml
 
 from .frontier_pool_cache import _atomic_write_bytes, load_log_splits
-from .frontier_scorer import FrontierScorer, PDM_COLUMNS, conditional_pdm_bce
+from .frontier_scorer import FrontierScorer, PDM_COLUMNS, build_frontier_scorer, conditional_pdm_bce
 from .image_codec import load_pickle_gz
 from .pdm_pool_cache import file_digest, score_candidates
 from .pdm_selector_metrics import build_log, complete_metric
@@ -626,6 +626,9 @@ def run_frontier_caching(cfg):
             raise FileNotFoundError(f"Full CRZR checkpoint required for vision caching: {checkpoint}")
         return ensure_train_vision_cache(args, groups, full)
 
+    if step == "w4s-scene":
+        return pack_w4s_scene_cache(args, groups, acfg)
+
     sources = resolve_producers(
         pool, groups,
         checkpoint=checkpoint,
@@ -638,8 +641,51 @@ def run_frontier_caching(cfg):
         print("All CRZR producers verified and ready for data caching.", flush=True)
         return None
     if step != "build":
-        raise ValueError(f"Unsupported frontier_step={step!r}; expected 'plan', 'vision', 'build', or 'smoke'")
+        raise ValueError(f"Unsupported frontier_step={step!r}; expected 'plan', 'vision', 'w4s-scene', 'build', or 'smoke'")
     return build_pool(args, groups, sources, smoke=False)
+
+
+def pack_w4s_scene_cache(args, groups, acfg):
+    """Pack already-cached FP32 W4S scene tokens from dino_w4s_cache_v1 into contiguous NPY files (0 ViT compute)."""
+    from .teacher_scene_cache import read_scene, scene_filename
+
+    fname = scene_filename(acfg)
+    keys_by_split = split_keys(groups)
+    for split, keys in keys_by_split.items():
+        out_dir = args.output / split
+        out_dir.mkdir(parents=True, exist_ok=True)
+        data_path = out_dir / "w4s_scene_tokens.npy"
+        done_path = out_dir / "w4s_scene_done.npy"
+        shape = (len(keys), 64, 256)
+        try:
+            arr = np.load(data_path, mmap_mode="r+", allow_pickle=False)
+            if arr.shape != shape or arr.dtype != np.float32:
+                raise ValueError("shape/dtype mismatch")
+        except (FileNotFoundError, ValueError, EOFError):
+            arr = np.lib.format.open_memmap(data_path, mode="w+", shape=shape, dtype=np.float32)
+        try:
+            done = np.load(done_path, mmap_mode="r+", allow_pickle=False)
+            if done.shape != (len(keys),) or done.dtype != np.bool_:
+                raise ValueError("done mismatch")
+        except (FileNotFoundError, ValueError, EOFError):
+            done = np.lib.format.open_memmap(done_path, mode="w+", shape=(len(keys),), dtype=np.bool_)
+            done[:] = False
+
+        packed = 0
+        for i, key in enumerate(keys):
+            if not args.force and done[i] and np.isfinite(arr[i]).all():
+                continue
+            tokens = read_scene(args.cache / key / "dino_drift_feature_v1.gz", fname)
+            if tokens is None or tokens.shape != (64, 256) or not tokens.isfinite().all():
+                raise FileNotFoundError(f"Missing or invalid cached W4S scene tokens: {args.cache / key / fname}")
+            arr[i] = tokens.numpy().astype(np.float32, copy=False)
+            done[i] = True
+            packed += 1
+            if packed % 2048 == 0:
+                print(f"w4s-scene({split}): packed {packed}/{len(keys)}", flush=True)
+        arr.flush()
+        done.flush()
+        print(f"w4s-scene({split}): {len(keys)} rows, {packed} packed, {len(keys) - packed} reused", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -727,9 +773,11 @@ class FrozenVisionCRZRDataset(Dataset):
 class FrontierRecordingDataset(Dataset):
     """Memmap-backed recording-disjoint dataset returning NAVSIM (features, targets) dicts."""
 
-    def __init__(self, arrays, rows):
+    def __init__(self, arrays, rows, *, fold_ids=None, w4s_scene=None):
         self.arrays = arrays
         self.rows = rows
+        self.fold_ids = fold_ids
+        self.w4s_scene = w4s_scene
 
     def __len__(self):
         return len(self.rows)
@@ -740,7 +788,10 @@ class FrontierRecordingDataset(Dataset):
             "scene_tokens": torch.from_numpy(a["scene_tokens"][i].copy()),
             "ego_status": torch.from_numpy(a["ego_status"][i].copy()),
             "trajectory_candidates": torch.from_numpy(a["trajectory_candidates"][i].copy()),
+            "fold_id": torch.tensor(int(self.fold_ids[index]) if self.fold_ids is not None else -1, dtype=torch.int64),
         }
+        if self.w4s_scene is not None:
+            features["w4s_scene_tokens"] = torch.from_numpy(self.w4s_scene[i].copy())
         targets = {
             "pdm_subscores": torch.from_numpy(a["pdm_subscores"][i][:, PDM_COLUMNS].copy()),
             "pdms": torch.from_numpy(a["pdms"][i].copy()),
@@ -749,7 +800,37 @@ class FrontierRecordingDataset(Dataset):
         return features, targets
 
 
-def frontier_recording_datasets(manifest_path, checkpoint_path):
+def _load_oof_selectors(manifest, root):
+    """Load frozen out-of-fold CRZR selectors (fold_0..k-1) for leak-free base_logits during training."""
+    from .dino_drift_agent import DinoDriftAgent
+    from .dino_drift_config import DinoDriftConfig
+
+    selectors = {}
+    for name in fold_names(manifest["sources"]):
+        fid = int(name.split("_")[1])
+        ckpt = (root / manifest["sources"][name]["checkpoint"]).resolve()
+        model = DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(ckpt))._model
+        sel = model.selector.eval().requires_grad_(False)
+        selectors[fid] = sel
+    return selectors
+
+
+def _open_w4s_scene_memmap(root, split, expected_len):
+    path = root / split / "w4s_scene_tokens.npy"
+    done_path = root / split / "w4s_scene_done.npy"
+    if not path.is_file() or not done_path.is_file():
+        raise FileNotFoundError(
+            f"Missing packed FP32 W4S scene cache at {path}. "
+            "Run 'FRONTIER_STEP=w4s-scene bash scripts/data/prepare_dino_drift_frontier.sh' first."
+        )
+    done = np.load(done_path, mmap_mode="r", allow_pickle=False)
+    arr = np.load(path, mmap_mode="r", allow_pickle=False)
+    if arr.shape != (expected_len, 64, 256) or arr.dtype != np.float32 or done.shape != (expected_len,) or not bool(done.all()):
+        raise ValueError(f"Incomplete or invalid W4S scene cache at {path}")
+    return arr
+
+
+def frontier_recording_datasets(manifest_path, checkpoint_path, *, frontier_arch="crzr_res"):
     """Validate manifest/arrays and return (train_dataset, val_dataset, audit_bundle)."""
     manifest_file = Path(manifest_path).resolve()
     if manifest_file.name == "ready.txt":
@@ -773,36 +854,56 @@ def frontier_recording_datasets(manifest_path, checkpoint_path):
         raise ValueError("Deployment and validation must use the same CRZR checkpoint")
 
     arrays = {}
-    for split, keys in split_keys(plan).items():
+    keys_by_split = split_keys(plan)
+    for split, keys in keys_by_split.items():
         paths = manifest["files"][split]
         arrays[split] = open_arrays(paths, len(keys))
         if {k: file_digest(p) for k, p in paths.items()} != manifest["sha256"][split]:
             raise ValueError(f"Changed {split} cache. Run scripts/data/prepare_dino_drift_frontier.sh to repair it")
 
+    need_w4s = frontier_arch == "wm_dual_vit"
+    w4s_train = _open_w4s_scene_memmap(root, "train", len(keys_by_split["train"])) if need_w4s else None
+    w4s_val = _open_w4s_scene_memmap(root, "val", len(keys_by_split["val"])) if need_w4s else None
+
     rows = manifest["groups"]
-    train_rows = [row for name in fold_names(rows) for row in rows[name]["rows"]]
-    train_data = FrontierRecordingDataset(arrays["train"], train_rows)
-    val_data = FrontierRecordingDataset(arrays["val"], rows["val"]["rows"])
+    train_rows, train_fids = [], []
+    for name in fold_names(rows):
+        fid = int(name.split("_")[1])
+        fold_r = rows[name]["rows"]
+        train_rows.extend(fold_r)
+        train_fids.extend([fid] * len(fold_r))
+
+    train_data = FrontierRecordingDataset(arrays["train"], train_rows, fold_ids=train_fids, w4s_scene=w4s_train)
+    val_data = FrontierRecordingDataset(arrays["val"], rows["val"]["rows"], w4s_scene=w4s_val)
+    oof_selectors = _load_oof_selectors(manifest, root) if frontier_arch != "pointwise" else None
     audit_bundle = {
         "source_path": source,
         "source_sha256": full["sha256"],
         "manifest_path": manifest_file,
         "manifest_sha256": file_digest(manifest_file),
         "calibration_keys": plan["calibration"],
-        "calibration_dataset": FrontierRecordingDataset(arrays["val"], rows["calibration"]["rows"]),
+        "calibration_dataset": FrontierRecordingDataset(arrays["val"], rows["calibration"]["rows"], w4s_scene=w4s_val),
+        "oof_selectors": oof_selectors,
     }
     return train_data, val_data, audit_bundle
 
 
 @torch.no_grad()
-def evaluate_scorer(scorer, loader, device):
+def evaluate_scorer(scorer, loader, device, *, base_selector=None):
     scorer.to(device).eval()
+    if base_selector is not None:
+        base_selector.to(device).eval()
     results = []
     for features, targets in loader:
         poses = features["trajectory_candidates"].to(device).float()
         scene = features["scene_tokens"].to(device).float()
         ego = features["ego_status"][:, -1].to(device).float()
-        idx = scorer(poses, scene, ego)["selected_index"].cpu()
+        base_logits = (
+            base_selector.predict_logits(poses, scene, ego)[..., PDM_COLUMNS]
+            if base_selector is not None else None
+        )
+        scene_w4s = features["w4s_scene_tokens"].to(device).float() if "w4s_scene_tokens" in features else None
+        idx = scorer(poses, scene, ego, base_logits=base_logits, scene_w4s=scene_w4s)["selected_index"].cpu()
         rows = torch.arange(len(idx))
         pdms = targets["pdms"]
         baseline = targets["baseline_index"]
@@ -856,9 +957,10 @@ def export_frontier_checkpoint(source, scorer, metadata, target):
 def build_frontier_audit_callback():
     import pytorch_lightning as pl
     from pytorch_lightning.callbacks import ModelCheckpoint
+    from .dino_drift_agent import _model_keys
 
     class FrontierAuditCallback(pl.Callback):
-        """After val selection finishes, freeze frontier.ckpt and audit once on calibration."""
+        """After val selection finishes, freeze frontier.ckpt (with EMA when enabled) and audit once on calibration."""
 
         def on_fit_end(self, trainer, pl_module):
             if not trainer.is_global_zero or getattr(trainer, "fast_dev_run", False):
@@ -875,23 +977,29 @@ def build_frontier_audit_callback():
                 return
             best_path = Path(ckpt_cb.best_model_path)
             best = torch.load(best_path, map_location="cpu", weights_only=True)
-            prefix = "agent._model.final_selector."
-            scorer_state = {k[len(prefix):]: v for k, v in best["state_dict"].items() if k.startswith(prefix)}
+            raw = _model_keys(best["state_dict"])
+            if pl_module.agent.config.use_ema and "ema_state_dict" in best:
+                raw.update(_model_keys(best["ema_state_dict"]))
+            prefix = "final_selector."
+            scorer_state = {k[len(prefix):]: v for k, v in raw.items() if k.startswith(prefix)}
             acfg = pl_module.agent.config
             ego_dim = pl_module.agent._model.decoder.ego_projection.in_features
-            scorer = FrontierScorer(acfg.scene_dim, ego_dim)
+            scorer = build_frontier_scorer(acfg, ego_dim, load_w4s=False)
             scorer.load_state_dict(scorer_state, strict=True)
 
             out_dir = Path(trainer.default_root_dir)
             target = out_dir / "frontier.ckpt"
             metadata = dict(
+                arch=acfg.frontier_arch,
                 manifest=bundle["manifest_sha256"],
                 source=bundle["source_sha256"],
                 best_epoch=int(best.get("epoch", -1)),
                 val_pdms=float(ckpt_cb.best_model_score) * 100.0 if ckpt_cb.best_model_score is not None else None,
                 lr=float(pl_module.agent.lr),
                 weight_decay=float(acfg.weight_decay),
-                loss="conditional_pdm_bce",
+                use_ema=bool(acfg.use_ema),
+                regret_weight=float(acfg.frontier_regret_weight),
+                loss="conditional_pdm_bce+expected_pdms_regret" if acfg.frontier_regret_weight > 0 else "conditional_pdm_bce",
                 selection="val_selected_pdms",
                 best_model_path=str(best_path),
             )
@@ -902,10 +1010,13 @@ def build_frontier_audit_callback():
             write_json(out_dir / "frozen.json", {**metadata, "sha256": file_digest(target)})
 
             cal_loader = DataLoader(bundle["calibration_dataset"], batch_size=1, shuffle=False, num_workers=0)
-            results = evaluate_scorer(deployed._model.final_selector, cal_loader, device)
+            results = evaluate_scorer(
+                deployed._model.final_selector, cal_loader, device,
+                base_selector=deployed._model.selector,
+            )
             report = paired_report(bundle["calibration_keys"], results)
             write_json(out_dir / "calibration.json", report)
-            logger.info("Frozen Frontier checkpoint exported to %s", target)
+            logger.info("Frozen Frontier (%s) checkpoint exported to %s", acfg.frontier_arch, target)
             logger.info("Calibration report:\n%s", json.dumps(report, indent=2))
 
     return FrontierAuditCallback()

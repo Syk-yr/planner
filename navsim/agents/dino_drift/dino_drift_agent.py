@@ -45,6 +45,18 @@ def _model_keys(state):
     return trimmed
 
 
+def _detect_frontier_arch(raw):
+    if any(k.startswith("final_selector.ref.vision.") for k in raw):
+        return "wm_dual_vit"
+    if any(k.startswith("final_selector.ref.") for k in raw):
+        return "wm_shared_vit"
+    if "final_selector.delta_head.weight" in raw:
+        return "crzr_res"
+    if "final_selector.pdm_head.weight" in raw:
+        return "pointwise"
+    return None
+
+
 class DinoDriftAgent(AbstractAgent):
     def __init__(self, config: DinoDriftConfig, builders_only=False, pdm_selection=False,
                  teacher_selection=False, checkpoint_path=None, resume_path=None, lr=2e-4):
@@ -95,7 +107,8 @@ class DinoDriftAgent(AbstractAgent):
         raw = _model_keys(checkpoint.get("state_dict", checkpoint))
         legacy = "decoder.context.query.weight" in raw
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
-        pointwise_pdm = "final_selector.pdm_head.weight" in raw
+        detected_frontier_arch = _detect_frontier_arch(raw)
+        pointwise_pdm = detected_frontier_arch is not None
         frontier_pdm = pointwise_pdm or self.config.supervision_mode == "frontier_pdm"
         saved_frontier = (not pointwise_pdm) and ("final_selector.q_null_1" in raw)
         frontier = (not frontier_pdm) and (saved_frontier or self.config.freeze_proposal_frontend)
@@ -141,9 +154,10 @@ class DinoDriftAgent(AbstractAgent):
             source_selector = "anchor_cls" if "anchor_selector.0.weight" in raw else "drivor_quality"
             source_aux = any(k.startswith("selector.") for k in raw)
         mode = "frontier_pdm" if frontier_pdm else ("pdm_selector" if fixed_pool and not frontier else self.config.supervision_mode)
+        resolved_arch = detected_frontier_arch or self.config.frontier_arch
         self.config = replace(self.config, architecture_mode=architecture, freeze_proposal_frontend=frontier,
                               selector_type=source_selector, use_aux_quality_loss=source_aux,
-                              supervision_mode=mode,
+                              supervision_mode=mode, frontier_arch=resolved_arch,
                               full_history_status=ego_width == 4 * self.config.ego_dim,
                               use_future_emb_loss=with_future,
                               latent_distill_weight=self.config.latent_distill_weight if use_latent else 0.)
@@ -156,7 +170,7 @@ class DinoDriftAgent(AbstractAgent):
         if saved_pool and not frontier_pdm:
             self._model.enable_fixed_pool()
         if pointwise_pdm:
-            self._model.enable_pointwise_frontier_scorer()
+            self._model.enable_pointwise_frontier_scorer(load_w4s=False)
         elif saved_frontier:
             self._model.enable_frontier_selector(with_readouts=frontier_readouts)
         if resume:
@@ -197,7 +211,7 @@ class DinoDriftAgent(AbstractAgent):
         if fixed_pool and not saved_pool:
             self._model.enable_fixed_pool()
         if frontier_pdm and not pointwise_pdm:
-            self._model.enable_pointwise_frontier_scorer()
+            self._model.enable_pointwise_frontier_scorer(load_w4s=True)
         elif frontier and not saved_frontier:
             self._model.enable_frontier_selector(with_readouts=self.config.latent_distill_weight > 0)
         self._loaded_path = str(path)

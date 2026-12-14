@@ -222,3 +222,63 @@ def test_frozen_vision_crzr_init_and_decode_only_extraction(tmp_path):
     reloaded = DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(fold_ckpt))._model.eval()
     _, _, poses2, _ = reloaded.fixed_candidates(feats)
     torch.testing.assert_close(poses, poses2)
+
+
+def test_progressive_frontier_scorers_equivariance_loss_and_reload(tmp_path):
+    from navsim.agents.dino_drift.dino_drift_agent import DinoDriftAgent
+    from navsim.agents.dino_drift.dino_drift_config import DinoDriftConfig
+    from navsim.agents.dino_drift.dino_drift_model import DinoDriftModel
+    from navsim.agents.dino_drift.frontier_scorer import build_frontier_scorer, frontier_pdm_loss
+
+    torch.manual_seed(11)
+    poses = torch.randn(2, 20, 8, 3)
+    scene = torch.randn(2, 64, 256)
+    scene_w4s = torch.randn(2, 64, 256)
+    ego = torch.randn(2, 11)
+    base = torch.randn(2, 20, 5)
+    labels = torch.rand(2, 20, 5)
+    pdms = torch.rand(2, 20)
+    perm = list(reversed(range(20)))
+
+    # Synthetic source CRZR ckpt for export/reload verification
+    src_cfg = DinoDriftConfig(architecture_mode="crzr", use_ema=True)
+    src_model = DinoDriftModel(src_cfg, initialize_visual=False)
+    src_ckpt = tmp_path / "crzr.ckpt"
+    torch.save({
+        "state_dict": {"agent._model." + k: v for k, v in src_model.state_dict().items()},
+        "ema_state_dict": {"_model." + k: v.detach().clone() for k, v in src_model.named_parameters() if v.requires_grad},
+    }, src_ckpt)
+
+    for arch in ("crzr_res", "wm_shared_vit", "wm_dual_vit"):
+        cfg = DinoDriftConfig(architecture_mode="crzr", supervision_mode="frontier_pdm", frontier_arch=arch)
+        scorer = build_frontier_scorer(cfg, load_w4s=False).eval()
+        out = scorer(poses, scene, ego, base_logits=base, scene_w4s=scene_w4s if arch == "wm_dual_vit" else None)
+        assert out["subscore_logits"].shape == (2, 20, 5)
+        if arch == "crzr_res":
+            # Zero-initialized delta_head starts at exact CRZR base_logits.
+            torch.testing.assert_close(out["subscore_logits"], base, atol=1e-6, rtol=0)
+        else:
+            assert not any(p.requires_grad for p in scorer.ref.hist_encoding.parameters())
+            if arch == "wm_dual_vit":
+                assert not any(p.requires_grad for p in scorer.ref.vision.parameters())
+        # Permutation equivariance across candidate ordering
+        out_p = scorer(
+            poses[:, perm], scene, ego, base_logits=base[:, perm],
+            scene_w4s=scene_w4s if arch == "wm_dual_vit" else None,
+        )
+        torch.testing.assert_close(out_p["subscore_logits"], out["subscore_logits"][:, perm], atol=1e-5, rtol=1e-4)
+
+        # Pure conditional BCE + Expected PDMS Regret backward
+        scorer.train()
+        logits = scorer.predict_logits(
+            poses, scene, ego, base_logits=base, scene_w4s=scene_w4s if arch == "wm_dual_vit" else None,
+        )
+        loss, bce, reg = frontier_pdm_loss(logits, labels, pdms, regret_weight=1.5)
+        loss.backward()
+        assert torch.isfinite(loss) and torch.isfinite(bce) and torch.isfinite(reg)
+
+        # Export and auto-detect reload (without specifying frontier_arch in config)
+        exported_path = tmp_path / f"{arch}.ckpt"
+        reloaded = recording.export_frontier_checkpoint(src_ckpt, scorer.eval(), {"arch": arch}, exported_path)
+        assert reloaded.config.supervision_mode == "frontier_pdm"
+        assert reloaded.config.frontier_arch == arch

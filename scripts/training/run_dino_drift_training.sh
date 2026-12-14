@@ -14,7 +14,12 @@ export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 mode=frontier
 if (( $# )) && [[ $1 != *=* ]]; then mode=$1; shift; fi
 case "$mode" in
-  frontier) EPOCHS="${EPOCHS:-10}" ;;
+  frontier)
+    FRONTIER_ARCH="${FRONTIER_ARCH:-crzr_res}"
+    case "$FRONTIER_ARCH" in
+      wm_shared_vit|wm_dual_vit) EPOCHS="${EPOCHS:-8}" ;;
+      *) EPOCHS="${EPOCHS:-10}" ;;
+    esac ;;
   *) EPOCHS="${EPOCHS:-20}" ;;
 esac
 case "$mode" in
@@ -43,18 +48,47 @@ case "$mode" in
       "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
     ) ;;
   frontier)
-    exp_name="${EXP_NAME:-dino_drift_frontier_ep${EPOCHS}}"
-    BATCH_SIZE="${BATCH_SIZE:-128}"
+    exp_name="${EXP_NAME:-dino_drift_frontier_${FRONTIER_ARCH}_ep${EPOCHS}}"
+    case "$FRONTIER_ARCH" in
+      pointwise)
+        BATCH_SIZE="${BATCH_SIZE:-128}"
+        f_lr="${FRONTIER_LR:-2e-4}"
+        f_wd="${FRONTIER_WEIGHT_DECAY:-1e-4}"
+        f_ema="${FRONTIER_EMA:-false}"
+        f_regret="${FRONTIER_REGRET_WEIGHT:-0.0}"
+        f_warm="${FRONTIER_WARMUP_EPOCH:-0}" ;;
+      crzr_res)
+        BATCH_SIZE="${BATCH_SIZE:-128}"
+        f_lr="${FRONTIER_LR:-1e-4}"
+        f_wd="${FRONTIER_WEIGHT_DECAY:-1e-2}"
+        f_ema="${FRONTIER_EMA:-true}"
+        f_regret="${FRONTIER_REGRET_WEIGHT:-1.5}"
+        f_warm="${FRONTIER_WARMUP_EPOCH:-1}" ;;
+      wm_shared_vit|wm_dual_vit)
+        BATCH_SIZE="${BATCH_SIZE:-64}"
+        f_lr="${FRONTIER_LR:-1e-4}"
+        f_wd="${FRONTIER_WEIGHT_DECAY:-2e-3}"
+        f_ema="${FRONTIER_EMA:-true}"
+        f_regret="${FRONTIER_REGRET_WEIGHT:-1.5}"
+        f_warm="${FRONTIER_WARMUP_EPOCH:-1}" ;;
+      *) echo "未知 FRONTIER_ARCH=$FRONTIER_ARCH（可选 pointwise|crzr_res|wm_shared_vit|wm_dual_vit）" >&2; exit 2 ;;
+    esac
     NUM_WORKERS="${NUM_WORKERS:-2}"
     mode_args=(
       agent.config.architecture_mode=crzr
       agent.config.supervision_mode=frontier_pdm
-      agent.config.use_ema=false
-      "agent.lr=${FRONTIER_LR:-2e-4}"
-      "agent.config.weight_decay=${FRONTIER_WEIGHT_DECAY:-1e-4}"
-      "agent.config.warm_up_epoch=${FRONTIER_WARMUP_EPOCH:-0}"
+      "agent.config.frontier_arch=$FRONTIER_ARCH"
+      "agent.config.use_ema=$f_ema"
+      "agent.config.frontier_regret_weight=$f_regret"
+      "agent.config.frontier_regret_temperature=${FRONTIER_REGRET_TEMP:-0.04}"
+      "agent.config.frontier_ref_lr_multiplier=${FRONTIER_REF_LR_MULT:-0.1}"
+      "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
+      "agent.lr=$f_lr"
+      "agent.config.weight_decay=$f_wd"
+      "agent.config.warm_up_epoch=$f_warm"
       "seed=${FRONTIER_SEED:-42}"
       trainer.params.precision=32-true
+      trainer.params.gradient_clip_val=1.0
       trainer.params.strategy=auto
       "++trainer.params.devices=1"
     ) ;;
@@ -67,8 +101,8 @@ case "$mode" in
     echo "所有训练模式均通过 navsim/planning/script/run_training.py 执行，不包含数据处理。"
     echo "  crzr-folds : 训练记录隔离的折内 CRZR（默认冻结 full 视觉骨干，仅训轻量 decoder+selector，自动复用已完成折并覆盖残缺折）。"
     echo "               支持 FREEZE_VISION=true|false、FRONTIER_POOL_DIR、CKPT、FRONTIER_FOLDS、FRONTIER_PRODUCER、EPOCHS、BATCH_SIZE、CRZR_FOLD_LR、NUM_WORKERS。"
-    echo "  frontier   : 默认模式。读取 scripts/data/prepare_dino_drift_frontier.sh 准备的缓存训练精简评分器，并导出 frontier.ckpt。"
-    echo "               支持 EPOCHS、BATCH_SIZE、NUM_WORKERS、EXP_NAME、FRONTIER_POOL_DIR、FRONTIER_READY_FILE、FRONTIER_LR、FRONTIER_SEED、FRONTIER_RESUME。"
+    echo "  frontier   : 默认模式。读取 scripts/data/prepare_dino_drift_frontier.sh 准备的缓存训练评分器，并导出 frontier.ckpt。"
+    echo "               支持 FRONTIER_ARCH=crzr_res|wm_shared_vit|wm_dual_vit|pointwise、FRONTIER_REGRET_WEIGHT、FRONTIER_EMA、EPOCHS、BATCH_SIZE、FRONTIER_LR、FRONTIER_SEED。"
     echo "  crzr       : 训练全量一阶段 CRZR 生成器。"
     echo "  pdm        : 读取 scripts/data/prepare_dino_drift_pdm.sh 准备的固定候选，按 val/selected_pdms 选模。"
     echo "  baseline   : 训练基础 DINO-Drift 模型。"
