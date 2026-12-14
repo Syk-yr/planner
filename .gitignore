@@ -10,6 +10,7 @@ tests/*
 data/*
 navsim.egg-info
 !tests/test_dino_drift_frontier_replay.py
+!tests/test_frontier_recording.py
 
 # Independent upstream checkout used for reference only
 /World4Scorer/

@@ -1,5 +1,0 @@
-defaults:
-  - dino_drift_agent
-  - _self_
-_target_: navsim.agents.dino_drift.frontier_v13_replay_agent.V13ReplayAgent
-

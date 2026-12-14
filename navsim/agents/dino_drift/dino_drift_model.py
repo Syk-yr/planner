@@ -82,19 +82,9 @@ class DinoDriftModel(nn.Module):
         self.final_selector = final
         self.train(self.training)
 
-    def enable_manifold_ensemble_scorer(self):
-        from .frontier_dual_scorer import FrontierManifoldEnsembleScorer
-        self.requires_grad_(False)
-        self.manifold_ensemble_scorer = FrontierManifoldEnsembleScorer(self.config)
-        self.train(self.training)
-
     def train(self, mode=True):
         super().train(mode)
-        if hasattr(self, "manifold_ensemble_scorer"):
-            for name, module in self.named_children():
-                if name != "manifold_ensemble_scorer":
-                    module.eval()
-        elif hasattr(self, "final_selector"):
+        if hasattr(self, "final_selector"):
             for name, module in self.named_children():
                 if name != "final_selector":
                     module.eval()
@@ -127,25 +117,11 @@ class DinoDriftModel(nn.Module):
         device = features["image"].device.type
         # Ordinary NAVSIM inference runs the source in FP32. PDM replay sources
         # explicitly generate in FP16, so keep their original deployment precision.
-        fp16 = device == "cuda" and (hasattr(self, "prior_selector") or not self.config.freeze_proposal_frontend)
+        fp16 = device == "cuda" and hasattr(self, "prior_selector")
         with torch.autocast(device_type=device, dtype=torch.float16, enabled=fp16):
             scene, ego = self.scene_inputs(features)
             poses, _, _, prior, _ = self.generate_candidates(features, scene, ego)
         return scene, ego, poses, prior
-
-
-    def select_frontier_candidates(self, poses, scene, ego, *, features=None, scene_w4s=None, anchors_w4s=None):
-        """Select among frozen Stage-1 proposals using FrontierManifoldEnsembleScorer or final_selector."""
-        if hasattr(self, "manifold_ensemble_scorer"):
-            crzr_rollout = self.selector.forward_rollout(poses.float(), scene.float(), ego.float())
-            if scene_w4s is not None and anchors_w4s is not None:
-                return self.manifold_ensemble_scorer.score_from_cached(
-                    poses, scene, scene_w4s, anchors_w4s, ego, crzr_rollout
-                )
-            if features is None:
-                raise ValueError("Manifold ensemble scorer requires raw features or cached scoring inputs")
-            return self.manifold_ensemble_scorer(features, poses, scene, ego, crzr_rollout)
-        return self.final_selector(poses.float(), scene.float(), ego.float())
 
     def _frontier_forward(self, features, targets, teacher, teacher_selection):
         replay = is_frontier_replay_batch(features, targets)
@@ -160,7 +136,7 @@ class DinoDriftModel(nn.Module):
             scene, ego, poses, prior = self.fixed_candidates(features)
             scene, ego = scene.float(), ego.float()
             if targets is None and not teacher_selection:
-                output = self.select_frontier_candidates(poses, scene, ego, features=features)
+                output = self.final_selector(poses.float(), scene, ego)
                 output["trajectory_candidates"] = poses
                 if prior is not None:
                     output["prior_candidates"] = prior

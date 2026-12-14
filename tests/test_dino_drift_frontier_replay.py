@@ -1,7 +1,7 @@
 """Equivalence, resumability, integrity, and hot-path tests for Frontier FP32 pool replay."""
 from copy import deepcopy
+import os
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
 import pytest
@@ -381,10 +381,10 @@ def test_debug_check_finite_flag_and_auto_batch_size():
     assert resolve_auto_batch_size(torch.device("cpu")) == 2
 
 
-REAL_CKPT = Path(__file__).resolve().parents[1] / "data/ckpt/crzr_drift_ep19.ckpt"
-REAL_TEACHER = Path(__file__).resolve().parents[1] / "data/ckpt/w4s_navsim_ep23.ckpt"
-REAL_CACHE = Path(__file__).resolve().parents[1] / "data/dino_w4s_cache_v1"
-
+REAL_ROOT = Path(__file__).resolve().parents[1] / "data"
+REAL_CKPT = Path(os.environ.get("FRONTIER_TEST_CRZR", REAL_ROOT / "ckpt/crzr_drift_ep19.ckpt"))
+REAL_TEACHER = Path(os.environ.get("FRONTIER_TEST_W4S", REAL_ROOT / "ckpt/w4s_navsim_ep23.ckpt"))
+REAL_CACHE = Path(os.environ.get("FRONTIER_TEST_CACHE", REAL_ROOT / "dino_w4s_cache_v1"))
 
 @pytest.mark.skipif(
     not (REAL_CKPT.is_file() and REAL_TEACHER.is_file() and REAL_CACHE.is_dir()),
@@ -524,67 +524,3 @@ def test_real_checkpoint_online_vs_replay_forward_grad_and_step_equivalence(tmp_
         wdiff = (p_rep.detach() - p_on.detach()).abs().max().item()
         max_weight_diff = max(max_weight_diff, wdiff)
     assert max_weight_diff < 1e-5, f"max updated weight diff={max_weight_diff}"
-
-
-def test_v13_context_uses_separate_projection_before_rounding():
-    from types import SimpleNamespace
-    from navsim.agents.dino_drift.frontier_v13_replay_agent import V13ReplayAgent
-
-    visual = torch.full((1, 64, 256), 1.0004)
-    ego = torch.ones(1, 11)
-    generate = mock.Mock(return_value=torch.full((1, 64, 8, 3), 2.0004))
-    ref = SimpleNamespace(generate=generate)
-    ensemble = SimpleNamespace(w11_a=SimpleNamespace(ref=ref))
-    agent = SimpleNamespace(
-        _model=SimpleNamespace(manifold_ensemble_scorer=ensemble),
-        anchor_weight=torch.ones(256, 11),
-        anchor_bias=torch.ones(256),
-    )
-    scene, anchors = V13ReplayAgent.context(agent, visual, ego)
-    actual_visual, projection = generate.call_args.args
-    assert torch.equal(actual_visual, visual)
-    assert torch.equal(projection, torch.full((1, 1, 256), 12.0))
-    assert torch.equal(scene, visual.half().float())
-    assert torch.equal(anchors, generate.return_value.half().float())
-
-
-def test_v13_mixes_logits_and_skips_zero_weight_expert():
-    from types import SimpleNamespace
-    from navsim.agents.dino_drift.frontier_dual_scorer import FrontierManifoldEnsembleScorer
-
-    rng = torch.Generator().manual_seed(42)
-    poses = torch.randn(2, 20, 8, 3, generator=rng)
-    w10, c11, base = torch.randn(3, 2, 20, 6, generator=rng)
-    weights = torch.tensor([0.6, 0., 0.2, 0.2])[:, None].expand(4, 6)
-    ensemble = SimpleNamespace(
-        expert_weights=weights,
-        w11_a=SimpleNamespace(score_branch=mock.Mock(return_value=(None, w10, None))),
-        w11_b=SimpleNamespace(score_branch=mock.Mock(side_effect=AssertionError)),
-        c11=mock.Mock(return_value=(c11, None)),
-    )
-    empty = torch.empty(0)
-    result = FrontierManifoldEnsembleScorer.score_from_cached(
-        ensemble, poses, empty, empty, empty, empty,
-        {"z_2s": empty, "z_4s": empty, "subscore_logits": base},
-    )
-    expected = 0.6 * w10 + 0.2 * c11 + 0.2 * base
-    idx = nav1_selection_scores(expected).argmax(1)
-    torch.testing.assert_close(result["subscore_logits"], expected)
-    assert torch.equal(result["trajectory"], poses[torch.arange(2), idx])
-
-
-def test_v13_chain_loss_ignores_gated_targets_and_accepts_half_nc():
-    from scripts.training.train_frontier_manifold_v13 import exact_chain_rule_pdm_loss
-
-    logits = torch.zeros(1, 2, 6, requires_grad=True)
-    labels = torch.ones_like(logits)
-    labels[0, :, 0] = torch.tensor([0., 0.5])
-    loss = exact_chain_rule_pdm_loss(
-        logits, torch.zeros(1, 2), labels, torch.tensor([[0., 0.5]]),
-        torch.zeros_like(logits), torch.tensor([True]),
-        w_pdms_direct=0., w_fail_regret=0., w_anchor=0.,
-    )
-    loss.backward()
-    assert torch.isfinite(loss)
-    torch.testing.assert_close(logits.grad[0, 0, 1:], torch.zeros(5))
-    torch.testing.assert_close(logits.grad[0, 1], torch.tensor([0., -.125, 0., -.125, -.125, -.0625]))

@@ -92,7 +92,8 @@ class DinoDriftAgent(AbstractAgent):
         raw = _model_keys(checkpoint.get("state_dict", checkpoint))
         legacy = "decoder.context.query.weight" in raw
         architecture = "crzr" if "selector.prefix_encoder.0.weight" in raw else "baseline"
-        saved_frontier = "final_selector.q_null_1" in raw
+        pointwise_pdm = "final_selector.pdm_head.weight" in raw
+        saved_frontier = pointwise_pdm or "final_selector.q_null_1" in raw
         frontier = saved_frontier or self.config.freeze_proposal_frontend
         saved_pool = any(k.startswith("prior_selector.") for k in raw)
         fixed_pool = saved_pool or self.config.supervision_mode == "pdm_selector"
@@ -130,10 +131,11 @@ class DinoDriftAgent(AbstractAgent):
         self._model.config = self.config
         if saved_pool:
             self._model.enable_fixed_pool()
-        if saved_frontier:
+        if pointwise_pdm:
+            from .frontier_scorer import FrontierScorer
+            self._model.final_selector = FrontierScorer(self.config.scene_dim, ego_width)
+        elif saved_frontier:
             self._model.enable_frontier_selector(with_readouts=frontier_readouts)
-        if "manifold_ensemble_scorer.w11_a.ref.pos_embed.0.weight" in raw:
-            self._model.enable_manifold_ensemble_scorer()
         if resume:
             if frontier and not saved_frontier:
                 raise ValueError("Use agent.checkpoint_path to start from a source planner and ckpt_path to resume distillation")
@@ -177,8 +179,6 @@ class DinoDriftAgent(AbstractAgent):
             self._teacher = None
             if hasattr(final_selector, "base_readout"):
                 del final_selector.base_readout, final_selector.diff_readout
-        if hasattr(self._model, "manifold_ensemble_scorer"):
-            self._teacher = None
         self.eval()
         if torch.cuda.is_available():
             self.to(torch.device("cuda", torch.cuda.current_device()))

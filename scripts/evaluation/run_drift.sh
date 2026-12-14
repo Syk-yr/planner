@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtest}"
-: "${CHECKPOINT:?Set CHECKPOINT to a complete trained Drift checkpoint}"
+# TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtest}"
+# : "${CHECKPOINT:?Set CHECKPOINT to a complete trained Drift checkpoint}"
 
 # Match the checkpoint: default SegModeDecoder23; use is_seg_decoder=false for ModeDecoder23.
 
@@ -14,11 +14,12 @@ TRAIN_TEST_SPLIT="${TRAIN_TEST_SPLIT:-navtest}"
 # experiment_name=drift_agent_pdm_selection "$@"
 
 
-export CKPT=/home/syk/workspace/planner-navsim/exp/ckpt/frontier_v13_replay_context.ckpt
-python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py \
+CKPT="${CHECKPOINT:?Set CHECKPOINT to the frozen frontier.ckpt}"
+python "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py" \
         train_test_split=navtest \
-        agent=frontier_v13_replay_agent \
-        worker=ray_distributed \
-        agent.checkpoint_path=$CKPT \
+        agent=dino_drift_agent \
+        worker=sequential \
+        "agent.checkpoint_path=$CKPT" \
         agent.pdm_selection=false \
-        experiment_name=crzr_drift_ep20_val
+        agent.teacher_selection=false \
+        experiment_name=frontier_recording_eval "$@"

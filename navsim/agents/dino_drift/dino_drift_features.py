@@ -1,5 +1,5 @@
 """Four-camera NAVSIM feature and target builders; all cache fields are tensors."""
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 import os
 
@@ -27,17 +27,18 @@ class DinoDriftFeatureBuilder(AbstractFeatureBuilder):
     def __init__(self, config):
         self.config = config
 
+    @cached_property
+    def _scene_filename(self):
+        from .teacher_scene_cache import scene_filename
+        return scene_filename(self.config)
+
     def get_unique_name(self):
-        if self.config.use_cached_teacher_scene and self.config.teacher_checkpoint_path and not hasattr(self, "_scene_filename"):
-            from .teacher_scene_cache import scene_filename
-            self._scene_filename = scene_filename(self.config)
         return "dino_drift_feature_v1" + size_suffix(self.config) + ("" if self.config.save_calibration else "_nocalib")
 
     def load_cached_extras(self, pixel_path):
         if not self.config.use_cached_teacher_scene or not self.config.teacher_checkpoint_path:
             return {}
         from .teacher_scene_cache import read_scene
-        self.get_unique_name()
         tokens = read_scene(pixel_path, self._scene_filename)
         valid = tokens is not None
         return {"teacher_scene_tokens": tokens if valid else torch.zeros(64, 256, dtype=torch.float32),
