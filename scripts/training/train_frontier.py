@@ -10,24 +10,23 @@ from torch.utils.data import DataLoader, Dataset
 
 from navsim.agents.dino_drift.dino_drift_agent import DinoDriftAgent
 from navsim.agents.dino_drift.dino_drift_config import DinoDriftConfig
-from navsim.agents.dino_drift.frontier_recording import fold_names, recording_id, validate_manifest, write_once
+from navsim.agents.dino_drift.frontier_recording import fold_names, open_arrays, recording_id, split_keys, validate_manifest, write_once
 from navsim.agents.dino_drift.frontier_scorer import FrontierScorer, PDM_COLUMNS, conditional_pdm_bce
 from navsim.agents.dino_drift.pdm_pool_cache import file_digest
 
 
 class RecordingDataset(Dataset):
-    def __init__(self, root, rows):
-        self.root = root
+    def __init__(self, arrays, rows):
+        self.arrays = arrays
         self.rows = rows
 
     def __len__(self):
         return len(self.rows)
 
     def __getitem__(self, index):
-        _, path = self.rows[index]
-        with np.load(self.root / path, allow_pickle=False) as row:
-            return (row["trajectory_candidates"], row["scene_tokens"], row["ego"],
-                    row["pdm_subscores"][:, PDM_COLUMNS], row["pdms"], row["crzr_index"])
+        i, a = self.rows[index], self.arrays
+        return (a["trajectory_candidates"][i].copy(), a["scene_tokens"][i].copy(), a["ego_status"][i, -1].copy(),
+                a["pdm_subscores"][i][:, PDM_COLUMNS], a["pdms"][i].copy(), np.int64(a["status"][i]["chosen"]))
 
 
 @torch.no_grad()
@@ -94,7 +93,8 @@ def export(source, scorer, metadata, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--ready-file", type=Path, required=True)
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -107,14 +107,25 @@ def main():
     if min(args.epochs, args.batch_size) < 1 or args.workers < 0:
         parser.error("Expected positive epochs and batch size, non-negative worker count")
     torch.manual_seed(args.seed)
-    manifest_file = args.data / "manifest.json"
+    source, manifest_file = map(Path, args.ready_file.read_text().splitlines())
+    root = manifest_file.parent
     manifest = json.loads(manifest_file.read_text())
-    plan = json.loads((args.data / "plan.json").read_text())
+    if manifest.get("format") != "frontier_recording_fp32":
+        parser.error("Run scripts/data/prepare_dino_drift_frontier.sh before training")
+    plan = json.loads((root / "plan.json").read_text())
     validate_manifest(manifest, plan)
     full = manifest["sources"]["full"]
-    source = args.data / full["checkpoint"]
-    if file_digest(source) != full["sha256"]:
+    if source != root / full["checkpoint"] or file_digest(source) != full["sha256"]:
         raise ValueError("Deployment and validation must use the same CRZR checkpoint")
+    arrays = {}
+    for split, keys in split_keys(plan).items():
+        paths = manifest["files"][split]
+        arrays[split] = open_arrays(paths, len(keys))
+        if {k: file_digest(p) for k, p in paths.items()} != manifest["sha256"][split]:
+            raise ValueError(f"Changed {split} cache. Run scripts/data/prepare_dino_drift_frontier.sh to repair it")
+    if args.dry_run:
+        print(f"Verified {manifest_file}, {source}, {args.epochs} epochs, batch {args.batch_size}")
+        return
     protocol = dict(manifest=file_digest(manifest_file), source=full["sha256"], seed=args.seed,
                     epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, weight_decay=args.weight_decay,
                     loss="conditional_pdm_bce", selection="val_selected_pdms")
@@ -125,14 +136,15 @@ def main():
     rows = manifest["groups"]
 
     def loader(samples, training=False):
-        return DataLoader(RecordingDataset(args.data, samples), shuffle=training, drop_last=False,
+        dataset = RecordingDataset(arrays["train" if training else "val"], samples)
+        return DataLoader(dataset, shuffle=training, drop_last=False,
                           batch_size=args.batch_size if training else 1, num_workers=args.workers)
 
-    train = [row for name in fold_names(rows) for row in rows[name]]
-    scorer, metrics = fit(args, loader(train, True), loader(rows["val"]))
+    train = [row for name in fold_names(rows) for row in rows[name]["rows"]]
+    scorer, metrics = fit(args, loader(train, True), loader(rows["val"]["rows"]))
     deployed = export(source, scorer, {**protocol, **metrics}, target)
     write_once(args.output / "frozen.json", dict(**protocol, **metrics, sha256=file_digest(target)))
-    results = evaluate(deployed._model.final_selector, loader(rows["calibration"]), args.device)
+    results = evaluate(deployed._model.final_selector, loader(rows["calibration"]["rows"]), args.device)
     report = paired_report(plan["calibration"], results)
     write_once(args.output / "calibration.json", report)
     print(json.dumps(report, indent=2))

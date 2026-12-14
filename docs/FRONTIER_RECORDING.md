@@ -1,6 +1,6 @@
 # Frontier 单视觉评分器与按驾驶记录重建数据
 
-2026-12-14　·　当前入口为 `DinoDriftAgent`、`prepare_frontier_data` 和 `train_frontier`。
+2026-12-14　·　使用原有 `prepare_dino_drift_frontier.sh` 和 `run_dino_drift_training.sh frontier` 入口。
 
 **本轮完成代码和本机小规模验证。尚未运行全量重建、训练或新模型 navtest。** 旧版 94.00585 分只属于 [v13 历史报告](FRONTIER_NAVTEST_REPORT.md)。新评分头需要重新训练，不能直接使用 v13 集成权重。
 
@@ -16,7 +16,7 @@
 | 六路残差、额外标量头、失败加权、教师 BCE、重复样本、遗憾项 | 一个五输出线性头与条件 BCE，按场景均匀采样，每轮一次 | 所有输出都直接进入决策，目标的统计含义见下节 |
 | dev54 和测试回放选权 | 先按驾驶记录分折，val 只选训练轮次，冻结后才读 calibration 得分 | 新系统没有集成权重或按 token 改排序的逻辑 |
 
-**边界。** CRZR 生成器的 Pass-1 仍依赖原有六路预测和共享的视觉模型。更改它会改变候选，无法单独归因于重排。原始 W4S 权重和教师目标仍用于 CRZR 训练，本轮按要求暂不处理其训练数据覆盖。第二阶段和部署都无需额外 W4S 网络。旧的 `run_dino_drift_training.sh frontier` 是独立的教师蒸馏实验，与这里的闭环训练入口分开。
+**边界。** CRZR 生成器的 Pass-1 仍依赖原有六路预测和共享的视觉模型。更改它会改变候选，无法单独归因于重排。原始 W4S 权重和教师目标仍用于 CRZR 训练，本轮按要求暂不处理其训练数据覆盖。第二阶段和部署都无需额外 W4S 网络。训练脚本的 frontier 模式直接训练闭环评分器。
 
 **池不变性。** 固定图像特征、自车状态和某一条轨迹时，删除、添加、复制或重排其他轨迹不改变该条轨迹的数学评分。测试检查了有限精度下的容差。候选集合变动当然可能改变赢家，完全并列时沿用 `argmax` 的首项规则。此结论不涉及 CRZR 重新生成候选时的行为。
 
@@ -53,85 +53,24 @@ NC 为 0.5 时保留其数值。若门控期望为零，后续量在该条件下
 | calibration | 9,095 | 110 | 31 | 同一 full |
 | 合计 | 103,288 | 1,192 | 162 | 五组记录与 token 两两无交集 |
 
-- 每套生成器从相同 W4S 初始化独立训练，关闭验证和旧 CRZR 热启动，按预先固定的最后一轮取 EMA。核验实际 Hydra 日志清单、训练轮次、模型和配置哈希。仅在一个已看过全训练集的模型上重分索引不能产生真正折外预测。
-- 逐场景 FP32 提取与在线部署共用 `fixed_candidates`，一次保存场景特征、自车状态、候选、闭环真值和仅供审计的 CRZR 选择编号。特征提取固定 batch=1。一阶段优化器沿用原有训练精度，二阶段训练、缓存的输入和部署前向使用 FP32。不同硬件、内核和批量不承诺逐比特一致。
-- 每个场景用同一组 20 条候选做闭环仿真，EP 按候选与参考轨迹逐对归一化。像素缓存和场景 metric cache 可跨生成器复用。生成器变动后须重算受影响的候选及其真值。每行文件路径与生成器 SHA、像素及 metric 文件大小和时间戳绑定，完成一行再原子发布。全量新增行数据约 7.2 GB，不含 CRZR 权重、基础缓存及文件系统开销。
-- 清单校验要求 navtrain 完整覆盖。若缓存缺样本，应回到原始场景补齐。不同实验使用不同输出目录。构建中断可以重复执行 build。已完成并有 `producer.json` 的训练任务可以复用，未完成的 CRZR 训练目录不会被静默覆盖。
+- 三套折内生成器分别独立训练，关闭验证，固定取末轮 EMA。现有 full 的训练范围为 978 个日志，训练样本 85,109，末轮保存未按验证成绩选权。它曾计算原验证集指标，历史观测无法消除。
+- 训练机已登记完整的像素、自车、GT、教师标签、未来监督与仿真缓存。原验证池的 18,179 行 FP32 特征和对应的 `frontier_opt_v3/val_all_*.npy` 闭环真值一起复用，仅补算审计索引。该池按批量 8 提取，单帧复算存在约 1e-5 的坐标差异。新提取使用批量 1。
+- 折外生产者就绪后，原位改写 `frontier_pool` 内旧训练候选与特征及 `frontier_repair_20261212/train_{pdms,pdm_subscores}.npy`。按行分别核验特征和真值。更改仿真缓存只重算相关标签。旧实验的训练数组届时不再对应旧权重。存储路径见 `frontier_pool/storage.json`，首次登记依据见同目录 `origins.json`。本次登记没有更改旧数组。
 - val 取实测 Top-1 PDMS 最大的轮次，并列取较早轮次。选定并严格重载后写 `frozen.json`，再在 calibration 上生成 `calibration.json`。本版没有可拟合的校准参数，故保留该组做冻结审计。不允许反复按审计结果回选。配对差为场景加权均分差，按整条记录成对有放回抽样 10,000 次，区间用 2.5% 和 97.5% 分位数，另报新增零分、挽回零分、分项和 oracle 差距。
 - 三折模型比 full 少见约三分之一的训练数据，冻结生成器的特征也可能跨折漂移。必须看 full 产生的 val 和 calibration 结果。已有历史 navtest 反馈无法通过本轮重划消除，独立泛化结论需另用未触碰的记录。
 
-## 4. 训练机重建命令
-
-下列命令使用项目记录的训练机目录。先把当前源码同步到相应仓库。以下长任务本轮均未启动。已有完整的 `dino_w4s_cache_v1` 时可以直接使用。
+## 4. 在已登记的训练机运行
 
 ```bash
+ssh syk@222.27.81.100
 cd /home/syk/planner
-source /home/syk/miniconda3/etc/profile.d/conda.sh
-conda activate plan
-export NAVSIM_DEVKIT_ROOT="$PWD" PYTHONPATH="$PWD"
-export NAVSIM_EXP_ROOT="$PWD/data"
-export OPENSCENE_DATA_ROOT="$NAVSIM_EXP_ROOT/navsim"
-export NUPLAN_MAPS_ROOT="$NAVSIM_EXP_ROOT/maps"
-export W4S_CKPT="$NAVSIM_EXP_ROOT/ckpt/w4s_navsim_ep23.ckpt"
-export FUTURE_PT="$NAVSIM_EXP_ROOT/ckpt/realized_future_emb_navtrain_f7_camf0.pt"
-export DINO_CACHE="$NAVSIM_EXP_ROOT/dino_w4s_cache_v1"
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NVIDIA_TF32_OVERRIDE=0
-DATA="$NAVSIM_EXP_ROOT/frontier_recording_k3"
-RUN="$NAVSIM_EXP_ROOT/frontier_pointwise_seed42"
+bash scripts/data/prepare_dino_drift_frontier.sh &&
+bash scripts/training/run_dino_drift_training.sh frontier
 ```
 
-仅在需要从头构建像素、原生教师标签和未来监督时执行下一段。默认读 `navsim_logs/trainval` 和 `sensor_blobs/trainval`，要求已提供 W4S 和未来嵌入文件。切换新缓存目录前检查磁盘空间。
-
-```bash
-export DINO_CACHE="$NAVSIM_EXP_ROOT/dino_w4s_cache_recording"
-bash scripts/data/run_dino_drift_caching.sh main
-```
-
-先检查所有记录边界和训练配置，再执行重建。dry-run 会输出各折训练日志数，预期为 665、641、650 和 978。
-
-```bash
-python -m scripts.data.prepare_frontier_data --step dry-run --output "$DATA" --folds 3
-python -m scripts.data.prepare_frontier_data --step all --output "$DATA" \
-  --folds 3 --epochs 20 --batch-size 4 --workers 4 \
-  --metrics "$NAVSIM_EXP_ROOT/pdm_selector_metrics"
-python -m scripts.training.train_frontier --data "$DATA" --output "$RUN" \
-  --epochs 10 --batch-size 128 --lr 2e-4 --weight-decay 1e-4 --seed 42 --workers 2
-```
-
-如需按任务调度，可将上面的 `--step all` 拆开。两种执行方法选一种。缺失的场景 metric cache 会在 build 阶段从日志与地图补建。
-
-```bash
-for producer in fold_0 fold_1 fold_2 full; do
-  python -m scripts.data.prepare_frontier_data --step fit --output "$DATA" \
-    --folds 3 --epochs 20 --batch-size 4 --workers 4 --producer "$producer" || exit 1
-done
-python -m scripts.data.prepare_frontier_data --step build --output "$DATA" \
-  --folds 3 --epochs 20 --workers 4 --metrics "$NAVSIM_EXP_ROOT/pdm_selector_metrics"
-```
-
-数据产物为 `plan.json`、`producers/*/producer.json`、`cache/` 和 `manifest.json`。训练产物为 `protocol.json`、`frontier.ckpt`、`frozen.json` 和 `calibration.json`。训练时需要数据目录下的 full 权重。部署只需要单个 `frontier.ckpt`。
+使用现有 `/home/syk/planner/data`，无需运行像素缓存、旧 PDM 池或独立的 full 训练。三套折内 CRZR 默认各 20 轮，批量 4。评分头默认 10 轮，批量 128。新权重输出到 `data/dino_drift_frontier_ep10/frontier.ckpt`。可选预检查为 `FRONTIER_STEP=dry-run bash scripts/data/prepare_dino_drift_frontier.sh`。完成构建时才更新 `frontier_pool/ready.txt`。勿在原位更新期间并发使用旧池。已有旧池的首次登记脚本留存在该机 `exp/frontier_cleanup/bind_existing.py`，已经登记，无需重跑。
 
 ## 5. 本机验证与正式评测
-
-以下为本机无需全量重训的验证。smoke 只取 val 的四个场景和既有 CRZR 检查数据流，不会产出可训练的全量清单。
-
-```bash
-cd /home/syk/workspace/planner-navsim
-source /home/syk/miniconda3/etc/profile.d/conda.sh
-conda activate plan
-export PYTHONPATH="$PWD" NAVSIM_DEVKIT_ROOT="$PWD" NAVSIM_EXP_ROOT="$PWD/exp"
-export OPENSCENE_DATA_ROOT=/mnt/F/navsim NUPLAN_MAPS_ROOT=/home/syk/workspace/Planner/dataset/nuplan/maps
-export DINO_CACHE=/mnt/F/dino_w4s_cache_v1 W4S_CKPT="$PWD/exp/ckpt/w4s_navsim_ep23.ckpt"
-export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-export FRONTIER_TEST_CRZR="$PWD/exp/ckpt/dino_drift_ep19.ckpt"
-export FRONTIER_TEST_W4S="$W4S_CKPT" FRONTIER_TEST_CACHE="$DINO_CACHE"
-CHECK="$PWD/exp/frontier_cleanup/recording"
-python -m scripts.data.prepare_frontier_data --step dry-run --output "$CHECK"
-python -m scripts.data.prepare_frontier_data --step smoke --output "$CHECK" \
-  --smoke-ckpt "$FRONTIER_TEST_CRZR" --metrics "$PWD/exp/metric_cache_navtrain" --workers 2
-export FRONTIER_TEST_SMOKE="$CHECK/smoke.json"
-python -m pytest -q tests/test_frontier_recording.py tests/test_dino_drift_frontier_replay.py tests/test_dino_drift_pixel_cache.py
-```
 
 本机 Quadro RTX 6000，四路 1148×672，batch=1，关闭梯度。使用相同的 32 个 navtrain 验证场景，预热 5 次，计时前后同步 CUDA，不含图像解码、主机传输和仿真。旧版用本机留存的原始权重，新版仅用真实 CRZR 加随机初始化的评分头做结构测试，不能据此比较选轨质量。
 
@@ -144,13 +83,13 @@ python -m pytest -q tests/test_frontier_recording.py tests/test_dino_drift_front
 | PyTorch 峰值分配 | 642.24 MiB | 458.41 MiB |
 
 - 32 个场景的 20 条候选与旧版坐标逐元素相同。新评分头共 1,657,093 个参数。4 个 smoke 场景在线与缓存的 logits、效用、选轨索引和轨迹最大绝对差均为 0，每帧视觉前向一次。80 条候选逐条调用 `pdm_score` 与批量标签的 PDMS 最大绝对差为 0，六项分数最大绝对差约 2.92×10⁻⁸。
-- 本机证据在 `exp/frontier_cleanup/` 下的 `old_bench.json`、`new_bench.json`、`recording/plan.json`、`recording/pointwise.json` 和 `suite.log`。旧版代码留存于 `baseline_65546fc/`，原始权重未改。
-- 全仓测试收集时，旧 `navsim.agents.drift` 的四个测试依赖缺失的 `drift_matched_loss`、`drift_targets`。上面三个相关测试文件在本机运行，16 项测试及 2 个子测试均通过。
+- 本机证据在 `exp/frontier_cleanup/` 下的 `old_bench.json`、`new_bench.json`、`recording/plan.json`、`recording/pointwise.json` 和 `native_suite.log`。旧版代码留存于 `baseline_65546fc/`，原始权重未改。
+- 全仓测试收集时，旧 `navsim.agents.drift` 的四个测试依赖缺失的 `drift_matched_loss`、`drift_targets`。三个相关测试文件在本机运行，17 项测试及 2 个子测试均通过。
 
-**仅在训练与冻结审计完成后**，将训练产物放到本机 `exp/frontier_pointwise_seed42/`，沿用本机环境。先核对 SHA，再做一次正式报告。勿用 navtest 修改轮次、权重、排序精度或并列规则。
+**仅在训练与冻结审计完成后**，将训练产物放到本机 `exp/dino_drift_frontier_ep10/`，沿用本机环境。先核对 SHA，再做一次正式报告。勿用 navtest 修改轮次、权重、排序精度或并列规则。
 
 ```bash
-RUN="$PWD/exp/frontier_pointwise_seed42"
+RUN="$PWD/exp/dino_drift_frontier_ep10"
 python -c 'import json, pathlib, sys; p=pathlib.Path(sys.argv[1]); print(json.loads((p/"frozen.json").read_text())["sha256"], p/"frontier.ckpt", sep="  ")' "$RUN" | sha256sum -c - &&
 CHECKPOINT="$RUN/frontier.ckpt" bash scripts/evaluation/run_drift.sh
 ```

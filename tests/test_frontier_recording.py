@@ -45,19 +45,17 @@ def test_training_manifest_rejects_full_checkpoint_substitution(monkeypatch):
     monkeypatch.setattr(recording, "load_log_splits", lambda _: (
         recording.logs(train), recording.logs(val), set(recording.logs(train + val)),
         {k.split("/")[1] for k in train + val}))
-    spec = dict(schema=1, dtype="fp32", batch=1, prior="eval-seed0")
     sources = {p: dict(train_logs=recording.fit_logs(groups, p), sha256=p, teacher="w", plan=recording.digest(groups))
                for p in recording.fold_names(groups) + ["full"]}
-    prefix = "cache/" + recording.digest(spec)[:20]
-    rows = {}
-    for name, keys in groups.items():
-        producer = name if name in sources else "full"
-        rows[name] = [[k, f"{prefix}/{producer}/{k}-{'a'*16}.npz"] for k in keys]
-    manifest = dict(identity=spec, sources=sources, groups=rows, teacher="w")
+    rows = recording.group_rows(groups, sources)
+    manifest = dict(format="frontier_recording_fp32", sources=sources, groups=rows, teacher="w")
     recording.validate_manifest(manifest, groups)
-    first = rows["fold_0"][0]
-    first[1] = first[1].replace("fold_0", "full")
+    rows["fold_0"]["producer"] = "full"
     with pytest.raises(ValueError, match="Wrong producer"):
+        recording.validate_manifest(manifest, groups)
+    rows["fold_0"]["producer"] = "fold_0"
+    rows["val"]["rows"] = rows["calibration"]["rows"]
+    with pytest.raises(ValueError, match="row assignment"):
         recording.validate_manifest(manifest, groups)
     sources["fold_0"]["train_logs"] = recording.logs(train)
     with pytest.raises(ValueError, match="scope"):
@@ -98,18 +96,16 @@ def test_score_is_pointwise_for_removal_permutation_and_duplicate():
 
 def test_recording_training_and_audit_without_ddc(tmp_path):
     rng = np.random.default_rng(8)
-    rows = []
-    for i, key in enumerate(sum(_keys(), [])):
-        path = f"{i}.npz"
-        labels = rng.random((20, 6), dtype=np.float32)
-        labels[:, 2] = 99.  # DDC in the offline report cannot enter the objective.
-        np.savez(tmp_path / path, trajectory_candidates=rng.random((20, 8, 3), dtype=np.float32),
-                 scene_tokens=rng.random((64, 256), dtype=np.float32), ego=rng.random(11, dtype=np.float32),
-                 pdm_subscores=labels, pdms=rng.random(20), crzr_index=np.int64(3))
-        rows.append([key, path])
+    rows = list(range(7))
+    paths = {k: tmp_path / f"{k}.npy" for k in recording.FIELDS}
+    arrays = recording.open_arrays(paths, len(rows), writable=True)
+    for name in recording.FEATURES + recording.TRUTH:
+        arrays[name][:] = rng.random(arrays[name].shape, dtype=arrays[name].dtype)
+    arrays["pdm_subscores"][:, :, 2] = 99.  # DDC cannot enter the objective.
+    arrays["status"]["chosen"] = 3
 
     def loader(entries):
-        return DataLoader(RecordingDataset(tmp_path, entries), batch_size=2)
+        return DataLoader(RecordingDataset(arrays, entries), batch_size=2)
 
     train, val = loader(rows[:4]), loader(rows[4:6])
     assert next(iter(train))[3].max() <= 1.
@@ -132,7 +128,8 @@ def test_sensor_export_and_cached_scores_agree_on_real_scenes(tmp_path):
 
     path = Path(os.environ["FRONTIER_TEST_SMOKE"])
     smoke = json.loads(path.read_text())
-    rows = smoke["groups"]["val"]
+    keys = json.loads((path.parent / "plan.json").read_text())["val"]
+    arrays = recording.open_arrays(smoke["files"]["val"], len(keys))
     torch.manual_seed(42)
     head = FrontierScorer().eval()
     agent = export(smoke["sources"]["full"]["checkpoint"], head, {"test": True}, tmp_path / "test.ckpt")
@@ -141,8 +138,8 @@ def test_sensor_export_and_cached_scores_agree_on_real_scenes(tmp_path):
     assert not agent.requires_scene and not agent.requires_metric_cache and agent._teacher is None
     calls = []
     hook = agent._model.vision.register_forward_hook(lambda *_: calls.append(1))
-    data = RecordingDataset(path.parent, rows)
-    for i, (key, _) in enumerate(rows):
+    data = RecordingDataset(arrays, smoke["groups"]["val"]["rows"])
+    for i, key in enumerate(keys):
         raw = load_pickle_gz(Path(os.environ["FRONTIER_TEST_CACHE"]) / key / "dino_drift_feature_v1.gz")
         online = agent({k: v[None].to(device) for k, v in raw.items()})
         inputs = [torch.from_numpy(v)[None].to(device) for v in data[i][:3]]
@@ -151,6 +148,64 @@ def test_sensor_export_and_cached_scores_agree_on_real_scenes(tmp_path):
         for field, tensor in cached.items():
             torch.testing.assert_close(tensor, online[field])
     hook.remove()
-    assert len(calls) == len(rows)
+    assert len(calls) == len(keys)
     audited = evaluate(agent._model.final_selector, DataLoader(data, batch_size=1), "cpu")
-    assert audited.shape == (len(rows), 8) and np.isfinite(audited).all()
+    assert audited.shape == (len(keys), 8) and np.isfinite(audited).all()
+
+
+def test_incremental_repair_and_changed_producer(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from scripts.data import prepare_frontier_data as prep
+
+    keys = ["a_veh-01_00_12/a", "b_veh-01_00_12/b"]
+    paths = {name: tmp_path / f"{name}.npy" for name in recording.FIELDS}
+    arrays = recording.open_arrays(paths, 2, writable=True)
+    metrics = {}
+    for key in keys:
+        folder = tmp_path / key
+        folder.mkdir(parents=True)
+        (folder / "dino_drift_feature_v1.gz").write_bytes(b"pixels")
+        metrics[key] = folder / "metric.pkl"
+        metrics[key].write_bytes(b"metric")
+
+    calls = []
+    monkeypatch.setattr(prep, "metric_paths", lambda *_: metrics)
+    monkeypatch.setattr(prep, "load_model", lambda path, _: int(path.name))
+    monkeypatch.setattr(prep, "choose", lambda *_: 0)
+
+    def extract(model, pixels, values, i, device):
+        calls.append(("vision", i))
+        for name in recording.FEATURES:
+            values[name][i] = 10 * model + i
+
+    def score(metric, poses):
+        calls.append(("simulation", metric.parent.name))
+        return np.ones((20, 6), np.float32), np.ones(20)
+
+    monkeypatch.setattr(prep, "extract", extract)
+    monkeypatch.setattr(prep, "score_candidates", score)
+    args = SimpleNamespace(output=tmp_path, cache=tmp_path, device="cpu", workers=1)
+
+    def build(version="1"):
+        calls.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            prep.build_group(args, "fold_0", keys, [0, 1], dict(sha256=version, checkpoint=version), arrays, pool)
+
+    build()
+    assert len(calls) == 4
+    build()
+    assert not calls
+    arrays["pdms"][1, 0] = np.nan
+    build()
+    assert calls == [("simulation", "b")]
+    assert np.isfinite(arrays["pdms"]).all()
+    metrics[keys[0]].write_bytes(b"changed metric")
+    build()
+    assert calls == [("simulation", "a")]
+    arrays["scene_tokens"][0, 1, 0] = np.nan
+    build()
+    assert calls == [("vision", 0)]
+    build("2")
+    assert len(calls) == 4
+    assert np.array_equal(arrays["trajectory_candidates"][:, 0, 0, 0], [20, 21])
+    assert np.all(recording.valid_scores(arrays["pdm_subscores"], arrays["pdms"]))

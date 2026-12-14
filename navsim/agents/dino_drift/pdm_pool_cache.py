@@ -133,7 +133,7 @@ def resume_pool_paths(checkpoint, pool):
     return source.resolve(), manifest.resolve()
 
 
-def score_and_save(metric_path, destination, row, *, pdms_dtype=np.float32):
+def score_candidates(metric_path, poses):
     from nuplan.planning.simulation.trajectory.trajectory_sampling import TrajectorySampling
     from navsim.common.dataclasses import Trajectory
     from navsim.evaluate.pdm_score import score_pdm_candidate_group
@@ -143,10 +143,14 @@ def score_and_save(metric_path, destination, row, *, pdms_dtype=np.float32):
     with lzma.open(metric_path, "rb") as stream:
         metric = pickle.load(stream)
     sampling = TrajectorySampling(num_poses=40, interval_length=.1)
-    candidates = [Trajectory(poses=pose) for pose in row["trajectory_candidates"]]
+    candidates = [Trajectory(poses=pose) for pose in poses]
     result = score_pdm_candidate_group(metric, candidates, sampling, PDMSimulator(sampling), PDMScorer(sampling))
-    row["pdm_subscores"] = np.stack([result[k] for k in SUBSCORE_NAMES], axis=-1).astype(np.float32)
-    row["pdms"] = result["score"].astype(pdms_dtype)
+    return np.stack([result[k] for k in SUBSCORE_NAMES], axis=-1).astype(np.float32), result["score"]
+
+
+def score_and_save(metric_path, destination, row):
+    row["pdm_subscores"], pdms = score_candidates(metric_path, row["trajectory_candidates"])
+    row["pdms"] = pdms.astype(np.float32)
     if not all(np.isfinite(value).all() for value in row.values()):
         raise ValueError(f"Non-finite PDM cache data for {metric_path}")
     destination.parent.mkdir(parents=True, exist_ok=True)

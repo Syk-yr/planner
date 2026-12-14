@@ -5,6 +5,8 @@ import json
 import re
 from pathlib import Path
 
+import numpy as np
+
 from .frontier_pool_cache import _atomic_write_bytes, load_log_splits
 
 
@@ -69,7 +71,8 @@ def write_once(path, data):
     payload = json.dumps(data, sort_keys=True, indent=2).encode()
     if path.exists() and path.read_bytes() != payload:
         raise ValueError(f"Refusing to replace a different experiment at {path}")
-    _atomic_write_bytes(path, payload)
+    if not path.exists():
+        _atomic_write_bytes(path, payload)
 
 
 def digest(data):
@@ -87,7 +90,7 @@ def plan_from_cache(cache, folds):
             for entry in (Path(cache) / log).iterdir():
                 if not entry.is_dir():
                     continue
-                if not all((entry / filename).is_file() for filename in fields):
+                if not all((entry / filename).is_file() and (entry / filename).stat().st_size > 0 for filename in fields):
                     if entry.name in allowed_tokens:
                         raise FileNotFoundError(f"Incomplete CRZR cache: {entry}")
                     continue
@@ -98,28 +101,82 @@ def plan_from_cache(cache, folds):
     return groups
 
 
+def split_keys(groups):
+    return {
+        "train": sorted(key for fold in fold_names(groups) for key in groups[fold]),
+        "val": sorted(groups["val"] + groups.get("calibration", [])),
+    }
+
+
+def group_rows(groups, sources):
+    """Training folds share a sorted array. Validation and calibration share another."""
+    positions = {key: i for keys in split_keys(groups).values() for i, key in enumerate(keys)}
+    return {name: dict(producer=sources.get(name, sources["full"])["sha256"],
+                       rows=[positions[key] for key in keys]) for name, keys in groups.items()}
+
+
 def validate_manifest(manifest, groups):
-    """Bind each row to its producer, key and FP32 candidate pool before training."""
     check_navtrain(groups)
-    spec = manifest["identity"]
-    if (spec["schema"], spec["dtype"], spec["batch"], spec["prior"]) != (1, "fp32", 1, "eval-seed0"):
-        raise ValueError("Unexpected Frontier extraction format")
+    if manifest.get("format") != "frontier_recording_fp32":
+        raise ValueError("Run scripts/data/prepare_dino_drift_frontier.sh before training")
     sources = manifest["sources"]
     if (set(sources) != set(fold_names(groups) + ["full"])
-            or len(set(s["sha256"] for s in sources.values())) != len(sources)
-            or set(manifest["groups"]) != set(groups)):
-        raise ValueError("Missing or duplicate CRZR producers or folds")
+            or len(set(s["sha256"] for s in sources.values())) != len(sources)):
+        raise ValueError("Missing or duplicate CRZR producers")
     plan_hash = digest(groups)
     for name, source in sources.items():
         if (source["train_logs"] != fit_logs(groups, name) or source["plan"] != plan_hash
                 or source["teacher"] != manifest["teacher"]):
             raise ValueError(f"Invalid producer scope: {name}")
-    root = Path("cache") / digest(spec)[:20]
-    for name, rows in manifest["groups"].items():
-        if [row[0] for row in rows] != groups[name]:
-            raise ValueError(f"Unexpected row order, missing or duplicate key in {name}")
-        producer = sources.get(name, sources["full"])["sha256"]
-        for key, scored in rows:
-            prefix = str(root / producer / key)
-            if not scored.startswith(prefix) or not re.fullmatch(r"-[0-9a-f]{16}\.npz", scored[len(prefix):]):
-                raise ValueError(f"Wrong producer or token for {scored}")
+    if manifest["groups"] != group_rows(groups, sources):
+        raise ValueError("Wrong producer or row assignment")
+
+
+# Use the original pool's contiguous NPY arrays. Each row has two independent receipts:
+# a changed metric cache does not require another vision pass.
+FEATURES = ("scene_tokens", "ego_status", "trajectory_candidates")
+TRUTH = ("pdm_subscores", "pdms")
+FIELDS = {
+    "scene_tokens": (np.float32, (64, 256)),
+    "ego_status": (np.float32, (4, 11)),
+    "trajectory_candidates": (np.float32, (20, 8, 3)),
+    "pdm_subscores": (np.float32, (20, 6)),
+    "pdms": (np.float64, (20,)),
+    "status": (np.dtype([("features", "S32"), ("truth", "S32"), ("batch", "i2"), ("chosen", "i2")]), ()),
+}
+
+
+def open_arrays(files, size, *, writable=False):
+    """Open in place. Only a missing or unreadable field can need a replacement file."""
+    result = {}
+    for name, (dtype, dims) in FIELDS.items():
+        path = Path(files[name])
+        shape = (size, *dims)
+        try:
+            array = np.load(path, mmap_mode="r+" if writable else "r", allow_pickle=False)
+            if array.shape != shape or array.dtype != dtype:
+                raise ValueError(f"Invalid shape or dtype: {path}")
+        except (FileNotFoundError, ValueError, EOFError):
+            if not writable:
+                raise
+            path.parent.mkdir(parents=True, exist_ok=True)
+            array = np.lib.format.open_memmap(path, mode="w+", shape=shape, dtype=dtype)
+        result[name] = array
+    return result
+
+
+def receipt(key, source, path, arrays, fields, i):
+    """Bind the row's actual bytes, input stamp and producer to the scene key."""
+    stat = path.stat()
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{key}/{source}/{stat.st_size}/{stat.st_mtime_ns}".encode())
+    for name in fields:
+        h.update(arrays[name][i])
+    return h.hexdigest().encode()
+
+
+def valid_scores(subscores, pdms):
+    nc, dac, _, ttc, ep, comfort = np.moveaxis(subscores.astype(np.float64), -1, 0)
+    expected = nc * dac * (5 * ttc + 5 * ep + 2 * comfort) / 12
+    return (np.all((subscores >= 0) & (subscores <= 1), axis=(-2, -1))
+            & np.all((pdms >= 0) & (pdms <= 1) & (abs(pdms - expected) <= 1e-7), axis=-1))
