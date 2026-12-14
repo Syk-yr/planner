@@ -97,6 +97,8 @@ class DinoDriftConfig:
     frontier_step: str = "build"
     frontier_device: str = "cuda"
     frontier_producer_epochs: int = 20
+    freeze_vision: bool = False
+    scene_tokens_cache_path: Optional[str] = None
     debug_check_finite: bool = False
 
     def __post_init__(self):
@@ -127,7 +129,7 @@ class DinoDriftConfig:
             "positive_weight_mode": ("uniform", "utility_softmax"),
             "selector_type": ("drivor_quality", "anchor_cls"),
             "image_cache_codec": ("webp_lossless", "jpeg95", "jpeg92", "raw"),
-            "frontier_step": ("plan", "build", "smoke"),
+            "frontier_step": ("plan", "vision", "build", "smoke"),
         }
         for field, values in choices.items():
             if getattr(self, field) not in values:
@@ -165,6 +167,8 @@ class DinoDriftConfig:
             raise ValueError("Frozen-proposal distillation requires native or online teacher supervision")
         if self.use_future_emb_loss and self.architecture_mode != "crzr":
             raise ValueError("use_future_emb_loss requires architecture_mode='crzr'")
+        if self.freeze_vision and self.architecture_mode != "crzr":
+            raise ValueError("freeze_vision requires architecture_mode='crzr'")
         if self.supervision_mode == "frontier_pdm":
             if self.architecture_mode != "crzr" or self.num_modes != 20:
                 raise ValueError("Frontier PDM mode requires the 20-mode CRZR configuration")

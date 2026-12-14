@@ -98,13 +98,18 @@ class DinoDriftModel(nn.Module):
             self.vision.eval()
             self.decoder.eval()
             self.prior_selector.eval()
+        elif self.config.freeze_vision:
+            self.vision.eval()
         return self
 
     def scene_inputs(self, features):
-        scene = self.vision(features["image"])
-        if self.view_embedding is not None:
-            views = scene.reshape(len(scene), 4, -1, scene.shape[-1])
-            scene = (views + self.view_embedding.to(scene.dtype)).flatten(1, 2)
+        if "scene_tokens" in features:
+            scene = features["scene_tokens"]
+        else:
+            scene = self.vision(features["image"])
+            if self.view_embedding is not None:
+                views = scene.reshape(len(scene), 4, -1, scene.shape[-1])
+                scene = (views + self.view_embedding.to(scene.dtype)).flatten(1, 2)
         history = features["ego_status"]
         return scene, history.flatten(1) if self.config.full_history_status else history[:, -1]
 
@@ -120,7 +125,7 @@ class DinoDriftModel(nn.Module):
 
     @torch.no_grad()
     def fixed_candidates(self, features):
-        device = features["image"].device.type
+        device = features["image"].device.type if "image" in features else features["scene_tokens"].device.type
         # Ordinary NAVSIM inference runs the source in FP32. PDM replay sources
         # explicitly generate in FP16, so keep their original deployment precision.
         fp16 = device == "cuda" and hasattr(self, "prior_selector")

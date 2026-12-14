@@ -123,6 +123,24 @@ def main(cfg: DictConfig) -> None:
         agent.frontier_audit_bundle = audit_bundle
         # Match single-scene FP32 deployment during validation selection.
         val_loader_params["batch_size"] = 1
+    elif getattr(agent_cfg, "freeze_vision", False) and getattr(agent_cfg, "scene_tokens_cache_path", None):
+        from navsim.agents.dino_drift.frontier_recording import FrozenVisionCRZRDataset
+        logger.info("Using frozen-vision scene_tokens cache: %s", agent_cfg.scene_tokens_cache_path)
+        train_data = FrozenVisionCRZRDataset(
+            feature_cache=cfg.cache_path,
+            pool_root=agent_cfg.scene_tokens_cache_path,
+            agent_config=agent_cfg,
+            log_names=cfg.train_logs,
+        )
+        val_data = (
+            FrozenVisionCRZRDataset(
+                feature_cache=cfg.cache_path,
+                pool_root=agent_cfg.scene_tokens_cache_path,
+                agent_config=agent_cfg,
+                log_names=cfg.val_logs,
+            )
+            if cfg.val_logs else []
+        )
     elif (
         getattr(agent_cfg, "freeze_proposal_frontend", False)
         and cfg.cache_path is not None

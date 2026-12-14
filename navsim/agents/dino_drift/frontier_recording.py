@@ -224,12 +224,22 @@ def storage(root, groups):
 # CRZR producer verification (read-only; training is always run via run_training.py)
 # ---------------------------------------------------------------------------
 
-def validate_fit(config, expected_logs, epochs):
+def validate_fit(config, expected_logs, epochs, *, full_sha256=None):
     trainer = config["trainer"]["params"]
+    agent_cfg = config["agent"]["config"]
+    freeze_vision = bool(agent_cfg.get("freeze_vision", False))
+    ckpt = config["agent"]["checkpoint_path"]
     if (sorted(config["train_logs"]) != expected_logs or config["val_logs"] or trainer["limit_val_batches"]
-            or trainer["max_epochs"] != epochs or config["ckpt_path"] or config["agent"]["checkpoint_path"]
-            or config["agent"]["config"]["architecture_mode"] != "crzr"):
-        raise ValueError("Wrong CRZR training logs, validation, warm start or epoch budget")
+            or trainer["max_epochs"] != epochs or config["ckpt_path"]
+            or agent_cfg["architecture_mode"] != "crzr"):
+        raise ValueError("Wrong CRZR training logs, validation, resume or epoch budget")
+    if freeze_vision:
+        if not ckpt or not Path(ckpt).is_file():
+            raise ValueError("Frozen-vision CRZR fold requires the full CRZR checkpoint_path")
+        if full_sha256 is not None and file_digest(ckpt) != full_sha256:
+            raise ValueError("Frozen-vision CRZR fold must share the exact full CRZR vision weights")
+    elif ckpt:
+        raise ValueError("Full-model CRZR fold must not warm-start from a checkpoint")
 
 
 def full_source(checkpoint, groups, *, exp_root, cache, teacher, epochs):
@@ -270,7 +280,7 @@ def full_source(checkpoint, groups, *, exp_root, cache, teacher, epochs):
                 teacher=file_digest(teacher), checkpoint=str(checkpoint), sha256=sha, plan=digest(groups))
 
 
-def inspect_producer(pool, groups, name, *, epochs, teacher, cache):
+def inspect_producer(pool, groups, name, *, epochs, teacher, cache, full_sha256=None):
     """Inspect <pool>/producers/<name> and return verified metadata, or None if missing/incomplete."""
     pool = Path(pool).resolve()
     run = pool / "producers" / name
@@ -280,7 +290,7 @@ def inspect_producer(pool, groups, name, *, epochs, teacher, cache):
     try:
         cfg = yaml.load(config.read_text(), Loader=yaml.CSafeLoader)
         expected = fit_logs(groups, name)
-        validate_fit(cfg, expected, epochs)
+        validate_fit(cfg, expected, epochs, full_sha256=full_sha256)
         if Path(cfg["cache_path"]).resolve() != Path(cache).resolve():
             return None
         if Path(cfg["agent"]["config"]["teacher_checkpoint_path"]).resolve() != Path(teacher).resolve():
@@ -292,6 +302,7 @@ def inspect_producer(pool, groups, name, *, epochs, teacher, cache):
         meta = torch.load(ckpt, map_location="meta", weights_only=True, mmap=True)
         if meta.get("epoch") != epochs - 1 or not meta.get("ema_state_dict"):
             return None
+        freeze_vision = bool(cfg["agent"]["config"].get("freeze_vision", False))
         info = dict(
             train_logs=expected,
             epochs=epochs,
@@ -300,7 +311,10 @@ def inspect_producer(pool, groups, name, *, epochs, teacher, cache):
             checkpoint=str(ckpt.relative_to(pool)),
             sha256=file_digest(ckpt),
             plan=digest(groups),
+            freeze_vision=freeze_vision,
         )
+        if freeze_vision:
+            info["frozen_vision_source"] = file_digest(cfg["agent"]["checkpoint_path"])
         write_json(run / "producer.json", info)
         return info
     except (OSError, ValueError, KeyError, RuntimeError, yaml.YAMLError) as exc:
@@ -313,10 +327,11 @@ def resolve_producers(pool, groups, *, checkpoint, exp_root, cache, teacher, epo
     full = full_source(checkpoint, groups, exp_root=exp_root, cache=cache, teacher=teacher, epochs=epochs)
     if full is None:
         full = inspect_producer(pool, groups, "full", epochs=epochs, teacher=teacher, cache=cache)
+    full_sha = full["sha256"] if full is not None else None
     result = {}
     missing = []
     for name in fold_names(groups):
-        info = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache)
+        info = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache, full_sha256=full_sha)
         if info is None:
             missing.append(name)
         else:
@@ -342,8 +357,11 @@ def prepare_fold_training_jobs(pool, cache, teacher, checkpoint, exp_root, folds
     teacher = Path(teacher).resolve()
     groups = plan_from_cache(cache, folds)
     write_once(pool / "plan.json", groups)
+    paths = storage(pool, groups)
+    write_once(pool / "storage.json", dict(keys=digest(split_keys(groups)), files=paths))
 
     full = full_source(checkpoint, groups, exp_root=exp_root, cache=cache, teacher=teacher, epochs=epochs)
+    full_sha = full["sha256"] if full is not None else None
     names = fold_names(groups) + ([] if full else ["full"])
     if producer:
         if producer == "full" and full is not None:
@@ -354,7 +372,8 @@ def prepare_fold_training_jobs(pool, cache, teacher, checkpoint, exp_root, folds
 
     jobs = []
     for name in names:
-        existing = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache)
+        existing = inspect_producer(pool, groups, name, epochs=epochs, teacher=teacher, cache=cache,
+                                    full_sha256=full_sha if name != "full" else None)
         if existing is not None:
             print(f"{name}: reuse {pool / existing['checkpoint']}", flush=True)
             continue
@@ -408,6 +427,25 @@ def extract(model, pixels, arrays, i, device):
         arrays[field][i] = row
 
 
+def has_cached_vision_row(arrays, i):
+    scene, ego = arrays["scene_tokens"][i], arrays["ego_status"][i]
+    return bool(np.isfinite(scene).all() and np.any(scene != 0) and np.isfinite(ego).all() and np.any(ego != 0))
+
+
+@torch.no_grad()
+def extract_candidates_from_scene(model, arrays, i, device):
+    """Generate out-of-fold candidates directly from frozen full-CRZR scene_tokens (0 ViT compute)."""
+    features = {
+        "scene_tokens": torch.as_tensor(arrays["scene_tokens"][i], device=device)[None],
+        "ego_status": torch.as_tensor(arrays["ego_status"][i], device=device)[None],
+    }
+    _, _, poses, _ = model.fixed_candidates(features)
+    row = poses[0].cpu().numpy()
+    if row.dtype != np.float32 or not np.isfinite(row).all():
+        raise ValueError(f"Invalid trajectory_candidates at row {i}")
+    arrays["trajectory_candidates"][i] = row
+
+
 @torch.no_grad()
 def choose(model, arrays, i, device):
     scene, ego, poses = (torch.as_tensor(arrays[k][i], device=device)[None] for k in FEATURES)
@@ -424,12 +462,15 @@ def save_scores(job, arrays):
     arrays["status"][i]["truth"] = signature()
 
 
-def build_group(args, name, keys, rows, source, arrays, pool):
+def build_group(args, name, keys, rows, source, arrays, pool, *, full_sha256=None):
     paths = metric_paths(args.metrics, args.navsim_logs, args.maps_root, keys, pool)
     pending = deque()
     model = None
     counts = Counter()
     force = bool(getattr(args, "force", False))
+    reuse_frozen_vision = bool(
+        not force and full_sha256 and source.get("freeze_vision") and source.get("frozen_vision_source") == full_sha256
+    )
     for n, (key, i) in enumerate(zip(keys, rows, strict=True), 1):
         status = arrays["status"][i]
         pixels = args.cache / key / "dino_drift_feature_v1.gz"
@@ -447,10 +488,14 @@ def build_group(args, name, keys, rows, source, arrays, pool):
                 model = load_model(args.output / source["checkpoint"], args.device)
             if refresh:
                 status["chosen"] = -1
-                extract(model, pixels, arrays, i, args.device)
+                if reuse_frozen_vision and has_cached_vision_row(arrays, i):
+                    extract_candidates_from_scene(model, arrays, i, args.device)
+                    counts["decoded"] += 1
+                else:
+                    extract(model, pixels, arrays, i, args.device)
+                    counts["extracted"] += 1
                 status["features"] = features()
                 status["batch"] = 1
-                counts["extracted"] += 1
             status["chosen"] = choose(model, arrays, i, args.device)
         if force or status["truth"] != truth():
             job = pool.submit(score_candidates, paths[key], arrays["trajectory_candidates"][i].copy())
@@ -464,7 +509,8 @@ def build_group(args, name, keys, rows, source, arrays, pool):
         save_scores(job, arrays)
     for array in arrays.values():
         array.flush()
-    print(f"{name}: {len(keys)} rows, {counts['extracted']} extracted, {counts['scored']} simulated", flush=True)
+    print(f"{name}: {len(keys)} rows, {counts['extracted']} vision+decode, "
+          f"{counts['decoded']} decode-only, {counts['scored']} simulated", flush=True)
 
 
 def build_pool(args, groups, sources, *, smoke=False):
@@ -474,6 +520,7 @@ def build_pool(args, groups, sources, *, smoke=False):
     manifest = dict(format="frontier_recording_fp32", teacher=file_digest(args.teacher),
                     sources=sources, groups=assignment, files=files)
     keys = split_keys(groups)
+    full_sha = sources["full"]["sha256"]
     ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=args.workers, mp_context=ctx) as pool:
         for split, paths in files.items():
@@ -481,7 +528,7 @@ def build_pool(args, groups, sources, *, smoke=False):
             for name in (fold_names(groups) if split == "train" else ["val", "calibration"]):
                 if name in groups:
                     build_group(args, name, groups[name], assignment[name]["rows"],
-                                sources.get(name, sources["full"]), arrays, pool)
+                                sources.get(name, sources["full"]), arrays, pool, full_sha256=full_sha)
     manifest["sha256"] = {s: {k: file_digest(p) for k, p in paths.items()} for s, paths in files.items()}
     manifest_path = root / "manifest.json"
     _atomic_write_bytes(manifest_path, json.dumps(manifest, sort_keys=True).encode())
@@ -492,6 +539,28 @@ def build_pool(args, groups, sources, *, smoke=False):
         _atomic_write_bytes(args.ready_file, f"{source}\n{manifest_path}\n".encode())
     print(manifest_path, flush=True)
     return manifest_path
+
+
+def ensure_train_vision_cache(args, groups, full):
+    """Pre-extract full-CRZR scene_tokens + ego_status for missing/corrupted train rows only."""
+    files = storage(args.output, groups)
+    keys = split_keys(groups)["train"]
+    arrays = open_arrays(files["train"], len(keys), writable=True)
+    model = None
+    extracted = 0
+    for i, key in enumerate(keys):
+        if not args.force and has_cached_vision_row(arrays, i):
+            continue
+        if model is None:
+            model = load_model(args.output / full["checkpoint"], args.device)
+        pixels = args.cache / key / "dino_drift_feature_v1.gz"
+        extract(model, pixels, arrays, i, args.device)
+        extracted += 1
+        if extracted % 512 == 0:
+            print(f"vision(train): extracted {extracted}/{len(keys)}", flush=True)
+    for array in arrays.values():
+        array.flush()
+    print(f"vision(train): {len(keys)} rows, {extracted} extracted, {len(keys) - extracted} reused", flush=True)
 
 
 def run_frontier_caching(cfg):
@@ -550,6 +619,13 @@ def run_frontier_caching(cfg):
     write_once(pool / "plan.json", groups)
     write_once(pool / "storage.json", dict(keys=digest(split_keys(groups)), files=paths))
 
+    if step == "vision":
+        full = full_source(checkpoint, groups, exp_root=exp_root, cache=cache, teacher=teacher,
+                           epochs=int(acfg.frontier_producer_epochs))
+        if full is None:
+            raise FileNotFoundError(f"Full CRZR checkpoint required for vision caching: {checkpoint}")
+        return ensure_train_vision_cache(args, groups, full)
+
     sources = resolve_producers(
         pool, groups,
         checkpoint=checkpoint,
@@ -562,8 +638,85 @@ def run_frontier_caching(cfg):
         print("All CRZR producers verified and ready for data caching.", flush=True)
         return None
     if step != "build":
-        raise ValueError(f"Unsupported frontier_step={step!r}; expected 'plan', 'build', or 'smoke'")
+        raise ValueError(f"Unsupported frontier_step={step!r}; expected 'plan', 'vision', 'build', or 'smoke'")
     return build_pool(args, groups, sources, smoke=False)
+
+
+# ---------------------------------------------------------------------------
+# Fast Frozen-Vision CRZR Dataset (reads cached scene_tokens.npy, 0 ViT I/O)
+# ---------------------------------------------------------------------------
+
+class FrozenVisionCRZRDataset(Dataset):
+    """Memmap scene_tokens + lightweight per-scene targets for frozen-vision fold CRZR training."""
+
+    def __init__(self, feature_cache, pool_root, agent_config, log_names):
+        from .teacher_scene_cache import scene_filename
+
+        self.feature_cache = Path(feature_cache).resolve()
+        pool = Path(pool_root).resolve()
+        plan = json.loads((pool / "plan.json").read_text())
+        files = storage(pool, plan)
+        self.keys = split_keys(plan)["train"]
+        allowed = set(log_names)
+        self.rows = [i for i, key in enumerate(self.keys) if key.split("/")[0] in allowed]
+        if not self.rows:
+            raise ValueError(f"No matching train scenes for {len(allowed)} logs in {pool}")
+
+        scene_path = Path(files["train"]["scene_tokens"])
+        ego_path = Path(files["train"]["ego_status"])
+        self.scene_tokens = np.load(scene_path, mmap_mode="r", allow_pickle=False)
+        self.ego_status = np.load(ego_path, mmap_mode="r", allow_pickle=False)
+        n = len(self.keys)
+        if self.scene_tokens.shape != (n, 64, 256) or self.ego_status.shape != (n, 4, 11):
+            raise ValueError(f"Unexpected scene_tokens/ego_status shape in {scene_path.parent}")
+
+        # Reuse contiguous native teacher arrays when already present alongside scene_tokens.npy.
+        traj_path = scene_path.parent / "teacher_trajectories.npy"
+        logit_path = scene_path.parent / "teacher_subscore_logits.npy"
+        if traj_path.is_file() and logit_path.is_file():
+            t_traj = np.load(traj_path, mmap_mode="r", allow_pickle=False)
+            t_logits = np.load(logit_path, mmap_mode="r", allow_pickle=False)
+            if t_traj.shape == (n, 64, 8, 3) and t_logits.shape == (n, 64, 6):
+                self.teacher_trajectories, self.teacher_subscore_logits = t_traj, t_logits
+            else:
+                self.teacher_trajectories = self.teacher_subscore_logits = None
+        else:
+            self.teacher_trajectories = self.teacher_subscore_logits = None
+
+        self.use_future = bool(agent_config.use_future_emb_loss)
+        self.scene_filename = scene_filename(agent_config) if agent_config.use_cached_teacher_scene else None
+
+    def __len__(self):
+        return len(self.rows)
+
+    def __getitem__(self, index):
+        from .teacher_scene_cache import read_scene
+
+        row = self.rows[index]
+        key = self.keys[row]
+        token_dir = self.feature_cache / key
+        features = {
+            "scene_tokens": torch.from_numpy(self.scene_tokens[row].copy()),
+            "ego_status": torch.from_numpy(self.ego_status[row].copy()),
+        }
+        if self.scene_filename:
+            tokens = read_scene(token_dir / "dino_drift_feature_v1.gz", self.scene_filename)
+            if tokens is None:
+                raise FileNotFoundError(
+                    f"Missing cached teacher scene tokens {token_dir / self.scene_filename} for frozen-vision training"
+                )
+            features["teacher_scene_tokens"] = tokens
+            features["teacher_scene_valid"] = torch.tensor(True)
+
+        targets = dict(load_pickle_gz(token_dir / "dino_drift_target_v1.gz"))
+        if self.teacher_trajectories is not None:
+            targets["teacher_trajectories"] = torch.from_numpy(self.teacher_trajectories[row].copy())
+            targets["teacher_subscore_logits"] = torch.from_numpy(self.teacher_subscore_logits[row].copy())
+        else:
+            targets.update(load_pickle_gz(token_dir / "dino_drift_teacher_w4s_v1.gz"))
+        if self.use_future:
+            targets.update(load_pickle_gz(token_dir / "dino_drift_future_emb_v1.gz"))
+        return features, targets
 
 
 # ---------------------------------------------------------------------------

@@ -53,7 +53,7 @@ NC 为 0.5 时保留其数值。若门控期望为零，后续量在该条件下
 | calibration | 9,095 | 110 | 31 | 同一 full |
 | 合计 | 103,288 | 1,192 | 162 | 五组记录与 token 两两无交集 |
 
-- 三套折内生成器分别独立训练，关闭验证，固定取末轮 EMA。现有 full 的训练范围为 978 个日志，训练样本 85,109，末轮保存未按验证成绩选权。它曾计算原验证集指标，历史观测无法消除。
+- 三套折内生成器默认采用**冻结视觉方案（`FREEZE_VISION=true`）**：从已有 `full` CRZR EMA 加载并冻结 `vision + view_embedding`，随机初始化 `decoder + selector`，直接读取已缓存的 `scene_tokens.npy` 与轻量目标，在留出其余两折上独立训练（关闭验证，固定取末轮 EMA）。这既保证 85,109 条训练候选完全折外，又避免 3 折与 `full` 之间的视觉特征漂移，且把训练时间从约 4.6 天压缩到约 30 分钟。如需连同视觉 LoRA 一起重训，可显式设 `FREEZE_VISION=false`。现有 full 的训练范围为 978 个日志，训练样本 85,109，末轮保存未按验证成绩选权。
 - 训练机已登记完整的像素、自车、GT、教师标签、未来监督与仿真缓存。原验证池的 18,179 行 FP32 特征和对应的 `frontier_opt_v3/val_all_*.npy` 闭环真值一起复用，仅补算审计索引。该池按批量 8 提取，单帧复算存在约 1e-5 的坐标差异。新提取使用批量 1。
 - 折外生产者就绪后，原位改写 `frontier_pool` 内旧训练候选与特征及 `frontier_repair_20261212/train_{pdms,pdm_subscores}.npy`。按行分别核验特征和真值。更改仿真缓存只重算相关标签。旧实验的训练数组届时不再对应旧权重。存储路径见 `frontier_pool/storage.json`，首次登记依据见同目录 `origins.json`。本次登记没有更改旧数组。
 - val 取实测 Top-1 PDMS 最大的轮次，并列取较早轮次。选定并严格重载后写 `frozen.json`，再在 calibration 上生成 `calibration.json`。本版没有可拟合的校准参数，故保留该组做冻结审计。不允许反复按审计结果回选。配对差为场景加权均分差，按整条记录成对有放回抽样 10,000 次，区间用 2.5% 和 97.5% 分位数，另报新增零分、挽回零分、分项和 oracle 差距。
@@ -67,17 +67,17 @@ NC 为 0.5 时保留其数值。若门控期望为零，后续量在该条件下
 ssh syk@222.27.81.100
 cd /home/syk/planner
 
-# 1. 训练折内 CRZR（纯训练；自动复用已有 full CRZR 与已完成折，自动清理并覆盖未完成折）
+# 1. 训练冻结视觉的 3 折轻量 CRZR Decoder（纯训练；batch=128，不跑 ViT，总计约 30 分钟；自动复用 full 与已完成折，清理残缺 fold_0）
 bash scripts/training/run_dino_drift_training.sh crzr-folds
 
-# 2. 构建/更新 Frontier 数据集（纯数据处理；复用已有像素、仿真与 val/calibration 池，原位覆盖失效 train）
+# 2. 构建/更新 Frontier 数据集（纯数据处理；复用已有 scene_tokens、val/calibration 池与仿真缓存，仅解码折外候选并原位覆盖失效 train）
 bash scripts/data/prepare_dino_drift_frontier.sh
 
 # 3. 训练精简 FrontierScorer（纯训练；val 选模后自动冻结导出 frontier.ckpt 并在 calibration 上审计一次）
 bash scripts/training/run_dino_drift_training.sh frontier
 ```
 
-使用现有 `/home/syk/planner/data`，无需重跑像素缓存、W4S 缓存、仿真缓存或全训练集 CRZR。三套折内 CRZR 默认各 20 轮，批量 4；评分头默认 10 轮，批量 128，严格 FP32 (`precision=32-true`)。新权重及审计报告输出到 `data/dino_drift_frontier_ep10/{frontier.ckpt,frozen.json,calibration.json}`。可选检查：`FRONTIER_STEP=plan bash scripts/data/prepare_dino_drift_frontier.sh`。完成构建时才原子更新 `frontier_pool/ready.txt`。
+使用现有 `/home/syk/planner/data`，无需重跑像素缓存、W4S 缓存、仿真缓存、训练集 `scene_tokens` 提取或全训练集 CRZR。三套冻结视觉折内 Decoder 默认各 20 轮、`batch_size=128`、`lr=4e-4`（不跑 ViT，直接读 `scene_tokens.npy`）；评分头默认 10 轮、`batch_size=128`，严格 FP32 (`precision=32-true`)。新权重及审计报告输出到 `data/dino_drift_frontier_ep10/{frontier.ckpt,frozen.json,calibration.json}`。可选检查：`FRONTIER_STEP=plan bash scripts/data/prepare_dino_drift_frontier.sh`；新机器若缺少 `train/scene_tokens.npy`，可先执行 `FRONTIER_STEP=vision bash scripts/data/prepare_dino_drift_frontier.sh`。完成构建时才原子更新 `frontier_pool/ready.txt`。
 
 ## 5. 本机验证与正式评测
 

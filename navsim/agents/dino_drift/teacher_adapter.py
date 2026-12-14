@@ -154,7 +154,8 @@ class TeacherAdapter:
     def label(self, features, *, candidates=None, prior_candidates=None, native=True, return_latent=False,
               scene_tokens=None, scene_valid=None, ghost_candidates=None, native_anchors=None):
         """Score complete groups independently, sharing one clean image encoding."""
-        device = self.device_for(features["image"].device)
+        source_device = features["image"].device if "image" in features else features["ego_status"].device
+        device = self.device_for(source_device)
         generate_anchors = native or (ghost_candidates is not None and native_anchors is None)
         scoring_only = scene_tokens is not None and not generate_anchors
         if (self._model is None or self._pid != os.getpid()
@@ -219,7 +220,7 @@ class TeacherAdapter:
                     result["student_trajectories"] = poses
         if getattr(self.config, "debug_check_finite", False) and any(not tensor.isfinite().all() for tensor in result.values()):
             raise ValueError("Non-finite teacher candidate geometry or scores")
-        return {k: v.to(features["image"].device) for k, v in result.items()}
+        return {k: v.to(source_device) for k, v in result.items()}
 
     def score_external_candidates(self, features, candidates):
         return self.label(features, candidates=candidates, native=False)["student_subscore_logits"]

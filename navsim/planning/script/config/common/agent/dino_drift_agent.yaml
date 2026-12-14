@@ -88,6 +88,8 @@ config:
   frontier_step: 'build'
   frontier_device: 'cuda'
   frontier_producer_epochs: 20
+  freeze_vision: false
+  scene_tokens_cache_path: null
   debug_check_finite: false
   use_aux_quality_loss: null
   validate_student_scores: false

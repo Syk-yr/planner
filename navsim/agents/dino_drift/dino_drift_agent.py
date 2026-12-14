@@ -78,6 +78,8 @@ class DinoDriftAgent(AbstractAgent):
                 raise ValueError("Frozen-proposal distillation needs a trained planner checkpoint_path")
             elif config.supervision_mode in ("pdm_selector", "frontier_pdm"):
                 raise ValueError(f"{config.supervision_mode} training needs the frozen CRZR source checkpoint")
+            elif config.freeze_vision:
+                raise ValueError("freeze_vision training needs the frozen CRZR source checkpoint_path")
             elif config.visual_init_mode == "dinov2" or config.visual_pretrained_ckpt or config.teacher_checkpoint_path:
                 self._model = DinoDriftModel(config)
             # Deployment code may set checkpoint_path immediately before initialize().
@@ -101,6 +103,25 @@ class DinoDriftAgent(AbstractAgent):
         fixed_pool = (not frontier_pdm) and (saved_pool or self.config.supervision_mode == "pdm_selector")
         if self.config.architecture_mode == "crzr" and architecture != "crzr":
             raise ValueError("Configured architecture_mode='crzr', but checkpoint contains baseline weights")
+        frozen_vision_init = self.config.freeze_vision and not frontier_pdm and not frontier and not fixed_pool
+        if frozen_vision_init and not resume:
+            # Load ONLY frozen vision + view_embedding from full CRZR EMA; keep decoder & selector freshly initialized.
+            ema = _model_keys(checkpoint["ema_state_dict"]) if "ema_state_dict" in checkpoint else None
+            if not ema:
+                raise ValueError("freeze_vision requires a source CRZR checkpoint with EMA state")
+            raw.update(ema)
+            self._model = DinoDriftModel(self.config, initialize_visual=False)
+            vision_keys = {k for k in self._model.state_dict() if k.startswith("vision.") or k == "view_embedding"}
+            missing = vision_keys - raw.keys()
+            if missing:
+                raise ValueError(f"Source checkpoint missing frozen vision keys: {sorted(missing)[:5]}")
+            self._model.load_state_dict({k: raw[k] for k in vision_keys}, strict=False)
+            self._model.vision.requires_grad_(False)
+            if self._model.view_embedding is not None:
+                self._model.view_embedding.requires_grad_(False)
+            self._model.train(self._model.training)
+            self._loaded_path = str(path)
+            return
         readout_keys = ("selector.future_readout_2s.weight", "selector.future_readout_2s.bias",
                         "selector.latent_readout.weight")
         with_future = (not frontier and not frontier_pdm) and (resume or fixed_pool) and readout_keys[0] in raw
@@ -145,6 +166,10 @@ class DinoDriftAgent(AbstractAgent):
                 raise ValueError("Use checkpoint_path to warm-start from CRZR and ckpt_path to resume a PDM run")
             if frontier_pdm and not pointwise_pdm:
                 raise ValueError("Use agent.checkpoint_path to start from CRZR and ckpt_path to resume a Frontier run")
+            if self.config.freeze_vision:
+                self._model.vision.requires_grad_(False)
+                if self._model.view_embedding is not None:
+                    self._model.view_embedding.requires_grad_(False)
             # Lightning restores live weights, optimizer, scheduler, and callback state together.
             self._legacy_optimizer = bool(checkpoint.get("optimizer_states") and
                                           len(checkpoint["optimizer_states"][0]["param_groups"]) == 1 and legacy)
@@ -164,7 +189,8 @@ class DinoDriftAgent(AbstractAgent):
                     ema.pop(key, None)
         if ema is not None:
             learned = {name for name, p in self._model.named_parameters() if p.requires_grad}
-            if (ema.keys() != raw.keys() and ema.keys() != learned) or not ema.keys() <= raw.keys():
+            frozen_vision_learned = {name for name in learned if not name.startswith("vision.") and name != "view_embedding"}
+            if ema.keys() not in (raw.keys(), learned, frozen_vision_learned) or not ema.keys() <= raw.keys():
                 raise ValueError("Incomplete student EMA checkpoint")
             raw.update(ema)
         self._model.load_state_dict(raw, strict=True)

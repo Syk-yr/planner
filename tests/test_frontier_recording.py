@@ -182,3 +182,43 @@ def test_incremental_repair_and_changed_producer(tmp_path, monkeypatch):
     assert len(calls) == 4
     assert np.array_equal(arrays["trajectory_candidates"][:, 0, 0, 0], [20, 21])
     assert np.all(recording.valid_scores(arrays["pdm_subscores"], arrays["pdms"]))
+
+
+def test_frozen_vision_crzr_init_and_decode_only_extraction(tmp_path):
+    from navsim.agents.dino_drift.dino_drift_agent import DinoDriftAgent
+    from navsim.agents.dino_drift.dino_drift_config import DinoDriftConfig
+    from navsim.agents.dino_drift.dino_drift_model import DinoDriftModel
+
+    # Create a tiny synthetic full CRZR checkpoint with EMA.
+    base_cfg = DinoDriftConfig(architecture_mode="crzr", use_future_emb_loss=True, use_ema=True)
+    full_model = DinoDriftModel(base_cfg, initialize_visual=False)
+    with torch.no_grad():
+        full_model.view_embedding.fill_(0.25)
+    ckpt = tmp_path / "full_crzr.ckpt"
+    state = {"agent._model." + k: v for k, v in full_model.state_dict().items()}
+    ema = {"_model." + k: v.detach().clone() for k, v in full_model.named_parameters() if v.requires_grad}
+    torch.save({"state_dict": state, "ema_state_dict": ema, "epoch": 19, "global_step": 100}, ckpt)
+
+    # Frozen-vision fold loads ONLY vision + view_embedding, keeps decoder/selector trainable & freshly initialized.
+    fold_cfg = DinoDriftConfig(architecture_mode="crzr", use_future_emb_loss=True, freeze_vision=True, use_ema=True)
+    fold_agent = DinoDriftAgent(fold_cfg, checkpoint_path=str(ckpt))
+    trainable = [n for n, p in fold_agent._model.named_parameters() if p.requires_grad]
+    assert trainable and all(not n.startswith("vision.") and n != "view_embedding" for n in trainable)
+    torch.testing.assert_close(fold_agent._model.view_embedding, full_model.view_embedding)
+
+    # Decode candidates directly from cached scene_tokens without touching vision.
+    fold_agent._model.eval()
+    vision_calls = []
+    fold_agent._model.vision.register_forward_hook(lambda *_: vision_calls.append(1))
+    feats = {"scene_tokens": torch.randn(2, 64, 256), "ego_status": torch.randn(2, 4, 11)}
+    scene, ego, poses, _ = fold_agent._model.fixed_candidates(feats)
+    assert poses.shape == (2, 20, 8, 3) and not vision_calls
+
+    # Verify frozen-vision EMA checkpoint (decoder+selector only in ema_state_dict) reloads cleanly for extraction.
+    fold_ckpt = tmp_path / "fold_0.ckpt"
+    fold_state = {"agent._model." + k: v for k, v in fold_agent._model.state_dict().items()}
+    fold_ema = {"_model." + k: v.detach().clone() for k, v in fold_agent._model.named_parameters() if v.requires_grad}
+    torch.save({"state_dict": fold_state, "ema_state_dict": fold_ema, "epoch": 19, "global_step": 50}, fold_ckpt)
+    reloaded = DinoDriftAgent(DinoDriftConfig(), checkpoint_path=str(fold_ckpt))._model.eval()
+    _, _, poses2, _ = reloaded.fixed_candidates(feats)
+    torch.testing.assert_close(poses, poses2)
