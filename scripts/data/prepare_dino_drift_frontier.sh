@@ -5,9 +5,9 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   echo "用法: bash scripts/data/prepare_dino_drift_frontier.sh [Hydra 参数...]"
   echo "纯数据处理入口（经由 navsim/planning/script/run_dataset_caching.py），不执行模型训练。"
-  echo "请先运行 bash scripts/training/run_dino_drift_training.sh crzr-folds 训练缺失的折内 CRZR。"
-  echo "默认复用已有的有效数据（像素缓存、仿真缓存、val/calibration 池及校验通过的行），原位覆盖缺失或失效的数据。"
-  echo "环境变量: FRONTIER_STEP=build|vision|w4s-scene|plan|smoke, FORCE_CACHE=false|true, FRONTIER_FOLDS=3, FRONTIER_PRODUCER_EPOCHS=20"
+  echo "直接使用全量一阶段 CRZR (full) 构建在策 FP32 候选与闭环真值池，并打包冻结 W4S 视觉特征与 64 锚点。"
+  echo "默认复用已有的有效数据（像素缓存、仿真缓存、val 池及校验通过的行），原位覆盖缺失或失效的数据。"
+  echo "环境变量: FRONTIER_STEP=build|vision|w4s-scene|plan|smoke, FORCE_CACHE=false|true, FRONTIER_PRODUCER_EPOCHS=20"
   echo "路径变量: NAVSIM_EXP_ROOT, OPENSCENE_DATA_ROOT, NUPLAN_MAPS_ROOT, W4S_CKPT, DINO_CACHE, CKPT, PDM_METRIC_CACHE, FRONTIER_POOL_DIR, FRONTIER_READY_FILE"
   exit 0
 fi
