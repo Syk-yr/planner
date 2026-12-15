@@ -57,7 +57,8 @@ def optimizer_groups(model, lr, config):
 
 
 class TrainableEMA(pl.Callback):
-    def __init__(self):
+    def __init__(self, max_decay: float = 0.999):
+        self.max_decay = float(max_decay)
         self.average = {}
         self.live = {}
         self.last_step = 0
@@ -72,7 +73,7 @@ class TrainableEMA(pl.Callback):
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         step = trainer.global_step
         if step > self.last_step:
-            decay = min(.999, (1 + step) / (10 + step))
+            decay = min(self.max_decay, (1 + step) / (10 + step))
             for name, p in pl_module.agent._model.named_parameters():
                 if p.requires_grad:
                     self.average[name].lerp_(p.detach(), 1 - decay)

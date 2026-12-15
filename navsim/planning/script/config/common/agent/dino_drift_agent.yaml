@@ -88,10 +88,12 @@ config:
   frontier_step: 'build'
   frontier_device: 'cuda'
   frontier_producer_epochs: 20
-  frontier_arch: 'crzr_res'
-  frontier_regret_weight: 1.5
+  frontier_prior_weight: 1.2
+  frontier_regret_weight: 1.2
   frontier_regret_temperature: 0.04
-  frontier_ref_lr_multiplier: 0.1
+  frontier_ref_lr_multiplier: 0.08
+  frontier_consensus_weight: 0.65
+  frontier_val_bins: 4
   freeze_vision: false
   scene_tokens_cache_path: null
   debug_check_finite: false

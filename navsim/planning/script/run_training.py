@@ -117,12 +117,20 @@ def main(cfg: DictConfig) -> None:
         val_loader_params["batch_size"] = 1
     elif getattr(agent_cfg, "supervision_mode", None) == "frontier_pdm":
         from navsim.agents.dino_drift.frontier_recording import frontier_recording_datasets
+        from navsim.agents.dino_drift.frontier_scorer import _ActiveW4SReference
+
         train_data, val_data, audit_bundle = frontier_recording_datasets(
-            cfg.cache_path, cfg.agent.checkpoint_path, frontier_arch=agent_cfg.frontier_arch,
+            cfg.cache_path, cfg.agent.checkpoint_path,
+            val_bins=agent_cfg.frontier_val_bins,
         )
         agent.frontier_audit_bundle = audit_bundle
-        if audit_bundle.get("oof_selectors") is not None:
-            agent._model._oof_selectors = audit_bundle["oof_selectors"]
+        frozen_ref = _ActiveW4SReference(agent_cfg, with_frontend=False)
+        frozen_ref.load_w4s_reference(agent_cfg.teacher_checkpoint_path)
+        frozen_ref.requires_grad_(False).eval()
+        agent._model._train_refs = {
+            "frozen_w4s_ref": frozen_ref,
+            "prior_shift_ratios": audit_bundle["prior_shift_ratios"],
+        }
         # Match single-scene FP32 deployment during validation selection.
         val_loader_params["batch_size"] = 1
     elif getattr(agent_cfg, "freeze_vision", False) and getattr(agent_cfg, "scene_tokens_cache_path", None):

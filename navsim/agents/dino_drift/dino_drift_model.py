@@ -68,12 +68,10 @@ class DinoDriftModel(nn.Module):
         self.selector.requires_grad_(True)
         self.train(self.training)
 
-    def enable_pointwise_frontier_scorer(self, *, load_w4s=False):
+    def enable_pointwise_frontier_scorer(self, *, load_w4s=False, with_aux=False):
         from .frontier_scorer import build_frontier_scorer
         self.requires_grad_(False)
-        self.final_selector = build_frontier_scorer(
-            self.config, self.decoder.ego_projection.in_features, load_w4s=load_w4s,
-        )
+        self.final_selector = build_frontier_scorer(self.config, load_w4s=load_w4s, with_aux=with_aux)
         self.train(self.training)
 
     def enable_frontier_selector(self, *, with_readouts):
@@ -218,62 +216,73 @@ class DinoDriftModel(nn.Module):
         return output
 
     @torch.no_grad()
-    def _frontier_base_logits(self, poses, scene, ego, fold_ids=None):
+    def _frontier_context(self, poses, scene, ego):
         from .frontier_scorer import PDM_COLUMNS
 
-        oof = getattr(self, "_oof_selectors", None)
-        if fold_ids is not None and oof:
-            out = poses.new_empty(len(poses), poses.shape[1], len(PDM_COLUMNS))
-            fold_ids_cpu = fold_ids.detach().cpu().tolist()
-            by_fold = {}
-            for idx, fid in enumerate(fold_ids_cpu):
-                by_fold.setdefault(int(fid), []).append(idx)
-            for fid, indices in by_fold.items():
-                sel = oof.get(fid, self.selector)
-                if next(sel.parameters()).device != poses.device:
-                    sel.to(poses.device)
-                sel.eval()
-                idx_t = torch.tensor(indices, device=poses.device, dtype=torch.long)
-                out[idx_t] = sel.predict_logits(poses[idx_t], scene[idx_t], ego[idx_t])[..., PDM_COLUMNS]
-            return out
-        return self.selector.predict_logits(poses, scene, ego)[..., PDM_COLUMNS]
+        rollout = self.selector.forward_rollout(poses, scene, ego)
+        return rollout["z_2s"], rollout["z_4s"], rollout["subscore_logits"][..., PDM_COLUMNS]
+
+    @torch.no_grad()
+    def _frontier_ref_scores(self, anchors, poses, scene_w4s, ego):
+        refs = getattr(self, "_train_refs", None) or {}
+        frozen_w4s = refs.get("frozen_w4s_ref")
+        if frozen_w4s is None:
+            raise RuntimeError("Frontier training requires frozen_w4s_ref in _train_refs")
+        if next(frozen_w4s.parameters()).device != poses.device:
+            frozen_w4s.to(poses.device)
+        frozen_w4s.eval()
+        nat_ref, ref_logits, _, _ = frozen_w4s.score_with_anchors(anchors, poses, scene_w4s, ego)
+        return nat_ref, ref_logits
 
     def _frontier_pdm_forward(self, features, targets):
+        from .frontier_scorer import expected_pdms, frontier_pdm_loss
+
         if targets is None:
             scene, ego, poses, prior = self.fixed_candidates(features)
             poses_f, scene_f, ego_f = poses.float(), scene.float(), ego.float()
-            base_logits = self._frontier_base_logits(poses_f, scene_f, ego_f)
-            scene_w4s = self.final_selector.encode_w4s_scene(features) if getattr(self.final_selector, "dual_vit", False) else None
-            output = self.final_selector(poses_f, scene_f, ego_f, base_logits=base_logits, scene_w4s=scene_w4s)
+            z_2s, z_4s, base_logits = self._frontier_context(poses_f, scene_f, ego_f)
+            scene_w4s, anchors = self.final_selector.extract_frontend(features, ego_f)
+            output = self.final_selector(anchors, poses_f, scene_w4s, ego_f, base_logits, z_2s, z_4s)
             output["trajectory_candidates"] = poses
             if prior is not None:
                 output["prior_candidates"] = prior
             return output
-        from .frontier_scorer import frontier_pdm_loss
 
         poses = features["trajectory_candidates"].float()
         scene = features["scene_tokens"].float()
         history = features["ego_status"].float()
         ego = history.flatten(1) if self.config.full_history_status else history[:, -1]
-        base_logits = self._frontier_base_logits(poses, scene, ego, features.get("fold_id"))
-        scene_w4s = features.get("w4s_scene_tokens")
-        output = self.final_selector(poses, scene, ego, base_logits=base_logits, scene_w4s=scene_w4s)
+        scene_w4s = features["w4s_scene_tokens"].float()
+        anchors = features["native_anchors"].float()
+        z_2s, z_4s, base_logits = self._frontier_context(poses, scene, ego)
+        output = self.final_selector(anchors, poses, scene_w4s, ego, base_logits, z_2s, z_4s)
         output["trajectory_candidates"] = poses
         labels = targets["pdm_subscores"].float()
         pdms = targets["pdms"].float()
-        loss, loss_bce, loss_regret = frontier_pdm_loss(
-            output["subscore_logits"], labels, pdms,
+        nat_ref, ref_logits = self._frontier_ref_scores(anchors, poses, scene_w4s, ego)
+        refs = getattr(self, "_train_refs", None) or {}
+        ratios = refs.get("prior_shift_ratios") if self.training else None
+        loss, loss_bce, loss_prior, loss_regret, loss_nat = frontier_pdm_loss(
+            output["branch_logits"], labels, pdms, ref_logits,
+            nat_logits=output["native_logits"], nat_ref_logits=nat_ref,
+            aux_pdms_logits=output.get("aux_logits"),
+            is_oos=features.get("is_oos"), prior_shift_ratios=ratios,
+            prior_weight=self.config.frontier_prior_weight,
             regret_weight=self.config.frontier_regret_weight,
             regret_temperature=self.config.frontier_regret_temperature,
         )
         with torch.no_grad():
             rows = torch.arange(len(poses), device=poses.device)
             chosen = output["selected_index"]
+            b_idx = expected_pdms(output["branch_logits"]).argmax(dim=1)
             losses = {
                 "loss": loss,
                 "loss_bce": loss_bce,
+                "loss_prior": loss_prior,
                 "loss_regret": loss_regret,
+                "loss_nat": loss_nat,
                 "selected_pdms": pdms[rows, chosen].mean(),
+                "branch_pdms": pdms[rows, b_idx].mean(),
                 "oracle_pdms": pdms.amax(dim=1).mean(),
             }
             if "baseline_index" in targets:
