@@ -231,18 +231,18 @@ class DinoDriftModel(nn.Module):
         if next(frozen_w4s.parameters()).device != poses.device:
             frozen_w4s.to(poses.device)
         frozen_w4s.eval()
-        nat_ref, ref_logits, _, _ = frozen_w4s.score_with_anchors(anchors, poses, scene_w4s, ego)
-        return nat_ref, ref_logits
+        _, ref_logits, _, ref_latent = frozen_w4s.score_with_anchors(anchors, poses, scene_w4s, ego)
+        return ref_logits, ref_latent
 
     def _frontier_pdm_forward(self, features, targets):
         from .frontier_scorer import expected_pdms, frontier_pdm_loss
 
+        need_base = float(self.final_selector.consensus_weight.item()) < 1.0
         if targets is None:
             scene, ego, poses, prior = self.fixed_candidates(features)
             poses_f, scene_f, ego_f = poses.float(), scene.float(), ego.float()
-            z_2s, z_4s, base_logits = self._frontier_context(poses_f, scene_f, ego_f)
-            scene_w4s, anchors = self.final_selector.extract_frontend(features, ego_f)
-            output = self.final_selector(anchors, poses_f, scene_w4s, ego_f, base_logits, z_2s, z_4s)
+            base_logits = self._frontier_context(poses_f, scene_f, ego_f)[2] if need_base else None
+            output = self.final_selector(poses_f, scene_f, ego_f, base_logits)
             output["trajectory_candidates"] = poses
             if prior is not None:
                 output["prior_candidates"] = prior
@@ -254,35 +254,44 @@ class DinoDriftModel(nn.Module):
         ego = history.flatten(1) if self.config.full_history_status else history[:, -1]
         scene_w4s = features["w4s_scene_tokens"].float()
         anchors = features["native_anchors"].float()
-        z_2s, z_4s, base_logits = self._frontier_context(poses, scene, ego)
-        output = self.final_selector(anchors, poses, scene_w4s, ego, base_logits, z_2s, z_4s)
+        base_logits = self._frontier_context(poses, scene, ego)[2] if need_base else None
+        output = self.final_selector(poses, scene, ego, base_logits)
         output["trajectory_candidates"] = poses
         labels = targets["pdm_subscores"].float()
         pdms = targets["pdms"].float()
-        nat_ref, ref_logits = self._frontier_ref_scores(anchors, poses, scene_w4s, ego)
+        ref_logits, ref_latent = self._frontier_ref_scores(anchors, poses, scene_w4s, ego)
         refs = getattr(self, "_train_refs", None) or {}
         ratios = refs.get("prior_shift_ratios") if self.training else None
-        loss, loss_bce, loss_prior, loss_regret, loss_nat = frontier_pdm_loss(
-            output["branch_logits"], labels, pdms, ref_logits,
-            nat_logits=output["native_logits"], nat_ref_logits=nat_ref,
+        loss, loss_bce, loss_prior, loss_regret, loss_sasc, loss_scene, loss_latent = frontier_pdm_loss(
+            output["subscore_logits"], labels, pdms, ref_logits,
+            wm_latent=output["wm_latent"],
+            ref_latent=ref_latent,
+            scene_aligned=output["scene_aligned"],
+            target_scene=scene_w4s,
             aux_pdms_logits=output.get("aux_logits"),
-            is_oos=features.get("is_oos"), prior_shift_ratios=ratios,
+            is_oos=features.get("is_oos"),
+            prior_shift_ratios=ratios,
             prior_weight=self.config.frontier_prior_weight,
             regret_weight=self.config.frontier_regret_weight,
             regret_temperature=self.config.frontier_regret_temperature,
+            safe_scene_weight=self.config.frontier_safe_scene_weight,
+            sasc_weight=self.config.frontier_sasc_weight,
+            distill_weight=self.config.frontier_distill_weight,
         )
         with torch.no_grad():
             rows = torch.arange(len(poses), device=poses.device)
             chosen = output["selected_index"]
-            b_idx = expected_pdms(output["branch_logits"]).argmax(dim=1)
+            wm_idx = expected_pdms(output["wm_logits"]).argmax(dim=1)
             losses = {
                 "loss": loss,
                 "loss_bce": loss_bce,
                 "loss_prior": loss_prior,
                 "loss_regret": loss_regret,
-                "loss_nat": loss_nat,
+                "loss_sasc": loss_sasc,
+                "loss_scene": loss_scene,
+                "loss_latent": loss_latent,
                 "selected_pdms": pdms[rows, chosen].mean(),
-                "branch_pdms": pdms[rows, b_idx].mean(),
+                "wm_pdms": pdms[rows, wm_idx].mean(),
                 "oracle_pdms": pdms.amax(dim=1).mean(),
             }
             if "baseline_index" in targets:

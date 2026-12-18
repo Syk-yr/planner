@@ -116,15 +116,28 @@ def main(cfg: DictConfig) -> None:
         # Deployment scores one scene at a time. FP16 batching can change the winner of a near tie.
         val_loader_params["batch_size"] = 1
     elif getattr(agent_cfg, "supervision_mode", None) == "frontier_pdm":
+        import numpy as np
+        import torch
         from navsim.agents.dino_drift.frontier_recording import frontier_recording_datasets
-        from navsim.agents.dino_drift.frontier_scorer import _ActiveW4SReference
+        from navsim.agents.dino_drift.frontier_scorer import _OfflineW4STeacher
 
         train_data, val_data, audit_bundle = frontier_recording_datasets(
             cfg.cache_path, cfg.agent.checkpoint_path,
             val_bins=agent_cfg.frontier_val_bins,
         )
         agent.frontier_audit_bundle = audit_bundle
-        frozen_ref = _ActiveW4SReference(agent_cfg, with_frontend=False)
+        if not cfg.ckpt_path and hasattr(agent._model.final_selector, "scene_adapter"):
+            oof_ds = train_data.datasets[0]
+            rng = np.random.default_rng(cfg.seed)
+            n_fit = min(16384, len(oof_ds.rows))
+            fit_rows = [oof_ds.rows[j] for j in rng.choice(len(oof_ds.rows), size=n_fit, replace=False)]
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            x_fit = torch.from_numpy(oof_ds.arrays["scene_tokens"][fit_rows].copy()).to(dev)
+            y_fit = torch.from_numpy(oof_ds.w4s_scene[fit_rows].copy()).to(dev)
+            agent._model.final_selector.scene_adapter.init_from_ridge(x_fit, y_fit)
+            del x_fit, y_fit
+            logger.info("Initialized SceneAdapter.proj via closed-form ridge regression on %d train scenes", n_fit)
+        frozen_ref = _OfflineW4STeacher()
         frozen_ref.load_w4s_reference(agent_cfg.teacher_checkpoint_path)
         frozen_ref.requires_grad_(False).eval()
         agent._model._train_refs = {
@@ -133,24 +146,6 @@ def main(cfg: DictConfig) -> None:
         }
         # Match single-scene FP32 deployment during validation selection.
         val_loader_params["batch_size"] = 1
-    elif getattr(agent_cfg, "freeze_vision", False) and getattr(agent_cfg, "scene_tokens_cache_path", None):
-        from navsim.agents.dino_drift.frontier_recording import FrozenVisionCRZRDataset
-        logger.info("Using frozen-vision scene_tokens cache: %s", agent_cfg.scene_tokens_cache_path)
-        train_data = FrozenVisionCRZRDataset(
-            feature_cache=cfg.cache_path,
-            pool_root=agent_cfg.scene_tokens_cache_path,
-            agent_config=agent_cfg,
-            log_names=cfg.train_logs,
-        )
-        val_data = (
-            FrozenVisionCRZRDataset(
-                feature_cache=cfg.cache_path,
-                pool_root=agent_cfg.scene_tokens_cache_path,
-                agent_config=agent_cfg,
-                log_names=cfg.val_logs,
-            )
-            if cfg.val_logs else []
-        )
     elif (
         getattr(agent_cfg, "freeze_proposal_frontend", False)
         and cfg.cache_path is not None

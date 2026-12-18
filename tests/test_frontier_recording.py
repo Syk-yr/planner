@@ -38,25 +38,24 @@ def test_recording_disjoint_and_deterministic():
         recording.recording_id("truncated-log")
 
 
-def test_training_manifest_rejects_full_checkpoint_substitution(monkeypatch):
+def test_training_manifest_validates_on_policy_full_producer(monkeypatch):
     train, val = _keys()
     groups = recording.make_plan(train, val, 3)
     monkeypatch.setattr(recording, "load_log_splits", lambda _: (
         recording.logs(train), recording.logs(val), set(recording.logs(train + val)),
         {k.split("/")[1] for k in train + val}))
-    sources = {p: dict(train_logs=recording.fit_logs(groups, p), sha256=p, teacher="w", plan=recording.digest(groups))
-               for p in recording.fold_names(groups) + ["full"]}
+    sources = {"full": dict(train_logs=recording.fit_logs(groups, "full"), sha256="full", teacher="w", plan=recording.digest(groups))}
     rows = recording.group_rows(groups, sources)
     manifest = dict(format="frontier_recording_fp32", sources=sources, groups=rows, teacher="w")
     recording.validate_manifest(manifest, groups)
-    rows["fold_0"]["producer"] = "full"
+    rows["fold_0"]["producer"] = "other"
     with pytest.raises(ValueError, match="Wrong producer"):
         recording.validate_manifest(manifest, groups)
-    rows["fold_0"]["producer"] = "fold_0"
+    rows["fold_0"]["producer"] = "full"
     rows["val"]["rows"] = rows["calibration"]["rows"]
     with pytest.raises(ValueError, match="row assignment"):
         recording.validate_manifest(manifest, groups)
-    sources["fold_0"]["train_logs"] = recording.logs(train)
+    sources["full"]["train_logs"] = recording.logs(val)
     with pytest.raises(ValueError, match="scope"):
         recording.validate_manifest(manifest, groups)
 
@@ -77,22 +76,56 @@ def test_conditional_optimum_for_fractional_nc_and_dependent_targets():
     assert torch.equal(only_fail.grad, torch.tensor([[[.5, 0., 0., 0., 0.]]]))
 
 
-def test_score_is_pointwise_for_removal_permutation_and_duplicate():
-    torch.manual_seed(7)
-    model = FrontierScorer().eval()
-    poses = torch.randn(2, 20, 8, 3)
-    scene, ego = torch.randn(2, 64, 256), torch.randn(2, 11)
-    with torch.no_grad():
-        out = model(poses, scene, ego)
-        assert out["subscore_logits"].shape == (2, 20, 5)
-        for order in ([7], [5, 0, 5, 19], list(reversed(range(20)))):
-            other = model(poses[:, order], scene, ego)
-            for key in ("subscore_logits", "selection_scores"):
-                torch.testing.assert_close(other[key], out[key][:, order], atol=2e-6, rtol=1e-5)
-        assert torch.equal(out["trajectory"], poses[torch.arange(2), out["selection_scores"].argmax(1)])
+def test_conjugate_prior_exact_bayes_optimum_and_censored_anchor():
+    from navsim.agents.dino_drift.frontier_scorer import conjugate_prior_pdm_bce
+
+    # Binary safety channels + continuous EP/C: at p_ref == q_true, Bayes optimum is EXACTLY q_true!
+    y = torch.tensor([[0., 1., 1., 1., 1.], [1., 1., 0., .1, 1.],
+                      [1., 0., 0., 1., 1.], [1., 1., 1., .8, 0.]])
+    gate = y[:, 0] * y[:, 1]
+    q_true = torch.tensor([y[:, 0].mean(), gate.sum() / y[:, 0].sum(), *((gate[:, None] * y[:, 2:]).sum(0) / gate.sum())])
+    ref_logits = torch.logit(q_true).expand(1, 4, 5)
+    raw = torch.logit(q_true).requires_grad_()
+    loss, _, _ = conjugate_prior_pdm_bce(raw.expand(1, 4, 5), y[None], ref_logits, prior_weight=1.2)
+    loss.backward()
+    torch.testing.assert_close(raw.grad, torch.zeros(5), atol=1e-6, rtol=0)
+
+    # Symmetric Conjugate Beta-Binomial posterior mean: q* = (Z * p_oos + lam * p_ref) / (Z + lam).
+    # For a single NC=0 failure (Z=1, p_oos=0) with lam=1.2 and p_ref=0.8 -> q* = 1.2 * 0.8 / 2.2.
+    lam, p_ref_val = 1.2, 0.8
+    q_post = torch.tensor(lam * p_ref_val / (1.0 + lam))
+    post_logits = torch.full((1, 1, 5), torch.logit(torch.tensor(p_ref_val)).item())
+    post_logits[0, 0, 0] = torch.logit(q_post)
+    post_logits.requires_grad_()
+    ref_l = torch.full((1, 1, 5), torch.logit(torch.tensor(p_ref_val)).item())
+    l_post, _, _ = conjugate_prior_pdm_bce(post_logits, torch.tensor([[[0., 1., 1., 1., 1.]]]), ref_l, prior_weight=lam)
+    l_post.backward()
+    torch.testing.assert_close(post_logits.grad, torch.zeros(1, 1, 5), atol=1e-6, rtol=0)
+
+    # When NC=DAC=0 (censored TTC/EP/C), censored channels anchor cleanly to p_ref without drifting.
+    ref_cens = torch.tensor([[[2.0, 2.0, 0.5, -0.5, 1.0]]])
+    cens_logits = ref_cens.clone().requires_grad_()
+    cens_labels = torch.tensor([[[0.0, 0.0, 0.0, 0.0, 0.0]]])
+    loss_c, _, _ = conjugate_prior_pdm_bce(cens_logits, cens_labels, ref_cens, prior_weight=1.2)
+    loss_c.backward()
+    assert cens_logits.grad[0, 0, 0].item() > 0.0   # NC=0 pulls logit down
+    torch.testing.assert_close(cens_logits.grad[0, 0, 1:], torch.zeros(4), atol=1e-6, rtol=0)
+
+    # Exact Radon-Nikodym label-shift recovery: source fail rate 1/4 -> target fail rate 1/2.
+    y_src = torch.ones(1, 4, 5)
+    y_src[0, 0, 0] = 0.0  # pi_tr = 0.25 -> pass rate 0.75
+    pi_tr, pi_oos = 0.25, 0.50
+    ratios = torch.tensor([[pi_oos / pi_tr, 1.0, 1.0], [(1 - pi_oos) / (1 - pi_tr), 1.0, 1.0]])
+    z_opt = torch.zeros(1, 4, 5, requires_grad=True)  # sigmoid(0) = 0.50 == 1 - pi_oos
+    conditional_pdm_bce(z_opt, y_src, is_oos=torch.tensor([False]), prior_shift_ratios=ratios).backward()
+    torch.testing.assert_close(z_opt.grad[:, :, 0].sum(), torch.tensor(0.0), atol=1e-6, rtol=0)
 
 
 def test_recording_dataset_training_step_and_audit_without_ddc(tmp_path):
+    from navsim.agents.dino_drift.dino_drift_config import DinoDriftConfig
+    from navsim.agents.dino_drift.frontier_scorer import build_frontier_scorer, frontier_pdm_loss
+    from navsim.agents.dino_drift.selector import TrajectoryQualitySelector
+
     rng = np.random.default_rng(8)
     rows = list(range(7))
     paths = {k: tmp_path / f"{k}.npy" for k in recording.FIELDS}
@@ -101,22 +134,38 @@ def test_recording_dataset_training_step_and_audit_without_ddc(tmp_path):
         arrays[name][:] = rng.random(arrays[name].shape, dtype=arrays[name].dtype)
     arrays["pdm_subscores"][:, :, 2] = 99.  # DDC cannot enter the objective.
     arrays["status"]["chosen"] = 3
+    w4s_scene = rng.random((len(rows), 64, 256), dtype=np.float32)
+    native_anchors = rng.random((len(rows), 64, 8, 3), dtype=np.float32)
 
-    train = DataLoader(recording.FrontierRecordingDataset(arrays, rows[:4]), batch_size=2)
-    cal = DataLoader(recording.FrontierRecordingDataset(arrays, rows[4:]), batch_size=1)
+    train = DataLoader(recording.FrontierRecordingDataset(arrays, rows[:4], w4s_scene=w4s_scene, native_anchors=native_anchors), batch_size=2)
+    val = DataLoader(recording.FrontierRecordingDataset(arrays, rows[4:], w4s_scene=w4s_scene, native_anchors=native_anchors), batch_size=1)
     features, targets = next(iter(train))
     assert targets["pdm_subscores"].shape == (2, 20, 5)
     assert targets["pdm_subscores"].max() <= 1.
 
-    scorer = FrontierScorer()
-    optimizer = torch.optim.AdamW(scorer.parameters(), lr=2e-4, weight_decay=1e-4)
-    out = scorer(features["trajectory_candidates"], features["scene_tokens"], features["ego_status"][:, -1])
-    loss = conditional_pdm_bce(out["subscore_logits"], targets["pdm_subscores"])
+    cfg = DinoDriftConfig(architecture_mode="crzr", supervision_mode="frontier_pdm")
+    scorer = build_frontier_scorer(cfg, load_w4s=False, with_aux=True)
+    base_sel = TrajectoryQualitySelector(256, 11, num_layers=2, causal_rollout=True).eval()
+    poses = features["trajectory_candidates"]
+    scene = features["scene_tokens"]
+    ego = features["ego_status"][:, -1]
+    with torch.no_grad():
+        roll = base_sel.forward_rollout(poses, scene, ego)
+        base_logits = roll["subscore_logits"][..., recording.PDM_COLUMNS]
+    out = scorer(poses, scene, ego, base_logits)
+    assert "aux_logits" in out
+    loss, bce, prior, reg, sasc, l_sc, l_lat = frontier_pdm_loss(
+        out["subscore_logits"], targets["pdm_subscores"], targets["pdms"], base_logits,
+        wm_latent=out["wm_latent"], ref_latent=out["wm_latent"].detach(),
+        scene_aligned=out["scene_aligned"], target_scene=features["w4s_scene_tokens"],
+        aux_pdms_logits=out["aux_logits"],
+    )
+    optimizer = torch.optim.AdamW([p for p in scorer.parameters() if p.requires_grad], lr=1e-4)
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
     optimizer.step()
-    assert torch.isfinite(loss)
-    assert np.isfinite(recording.evaluate_scorer(scorer, cal, "cpu")).all()
+    assert all(torch.isfinite(x) for x in (loss, bce, prior, reg, sasc, l_sc, l_lat))
+    assert np.isfinite(recording.evaluate_scorer(scorer, val, "cpu", base_selector=base_sel)).all()
 
     results = np.zeros((3, 8))
     results[:, :3] = [[0., 1., 1.], [.5, .5, .5], [1., 0., 1.]]
@@ -224,23 +273,71 @@ def test_frozen_vision_crzr_init_and_decode_only_extraction(tmp_path):
     torch.testing.assert_close(poses, poses2)
 
 
-def test_progressive_frontier_scorers_equivariance_loss_and_reload(tmp_path):
-    from navsim.agents.dino_drift.dino_drift_agent import DinoDriftAgent
+def test_single_vit_single_decoder_frontier_scorer_equivariance_and_reload(tmp_path):
     from navsim.agents.dino_drift.dino_drift_config import DinoDriftConfig
     from navsim.agents.dino_drift.dino_drift_model import DinoDriftModel
     from navsim.agents.dino_drift.frontier_scorer import build_frontier_scorer, frontier_pdm_loss
 
     torch.manual_seed(11)
     poses = torch.randn(2, 20, 8, 3)
-    scene = torch.randn(2, 64, 256)
+    scene_crzr = torch.randn(2, 64, 256)
     scene_w4s = torch.randn(2, 64, 256)
+    z_2s = torch.randn(2, 20, 256)
+    z_4s = torch.randn(2, 20, 256)
     ego = torch.randn(2, 11)
     base = torch.randn(2, 20, 5)
-    labels = torch.rand(2, 20, 5)
+    labels = torch.ones(2, 20, 5)
+    labels[0, 0, 0] = 0.0
+    labels[0, 1, 1] = 0.0
     pdms = torch.rand(2, 20)
+    pdms[0, 0] = 0.0
+    pdms[0, 1] = 0.0
     perm = list(reversed(range(20)))
 
-    # Synthetic source CRZR ckpt for export/reload verification
+    cfg = DinoDriftConfig(architecture_mode="crzr", supervision_mode="frontier_pdm")
+    scorer = build_frontier_scorer(cfg, load_w4s=False, with_aux=True)
+    # Strictly single-ViT + single-decoder: zero 2nd ViT, zero 2nd 64-anchor decoder!
+    assert not hasattr(scorer.world_model, "vision")
+    assert not hasattr(scorer.world_model, "trajectory_decoder")
+    assert not hasattr(scorer.world_model, "traj_head")
+    assert not any(p.requires_grad for p in scorer.world_model.hist_encoding.parameters())
+    assert any(p.requires_grad for p in scorer.scene_adapter.parameters())
+    assert any(p.requires_grad for p in scorer.world_model.future_predictor.parameters())
+
+    # Ridge init smoke check
+    scorer.scene_adapter.init_from_ridge(scene_crzr, scene_w4s)
+
+    scorer.eval()
+    out = scorer(poses, scene_crzr, ego, base)
+    assert out["subscore_logits"].shape == (2, 20, 5)
+    assert "aux_logits" not in out
+    # Pure world-model scorer at consensus_weight=1.0 outputs wm_logits directly (zero train-test mismatch).
+    torch.testing.assert_close(out["subscore_logits"], out["wm_logits"], atol=1e-6, rtol=0)
+
+    # Train-test consistency when scene noise is disabled.
+    scorer.scene_noise = 0.0
+    scorer.train()
+    out_tr_clean = scorer(poses, scene_crzr, ego, base)
+    torch.testing.assert_close(out_tr_clean["subscore_logits"], out["subscore_logits"], atol=1e-6, rtol=0)
+
+    # Permutation equivariance of the 4-layer world-model trunk.
+    scorer.eval()
+    out_p = scorer(poses[:, perm], scene_crzr, ego, base[:, perm])
+    torch.testing.assert_close(out_p["subscore_logits"], out["subscore_logits"][:, perm], atol=1e-5, rtol=1e-4)
+
+    scorer.scene_noise = 0.05
+    scorer.train()
+    out_tr = scorer(poses, scene_crzr, ego, base)
+    losses = frontier_pdm_loss(
+        out_tr["subscore_logits"], labels, pdms, base,
+        wm_latent=out_tr["wm_latent"], ref_latent=out_tr["wm_latent"].detach(),
+        scene_aligned=out_tr["scene_aligned"], target_scene=scene_w4s,
+        aux_pdms_logits=out_tr["aux_logits"],
+    )
+    losses[0].backward()
+    assert all(torch.isfinite(x) for x in losses)
+
+    # Synthetic source CRZR ckpt for export/reload verification (aux_head must be stripped)
     src_cfg = DinoDriftConfig(architecture_mode="crzr", use_ema=True)
     src_model = DinoDriftModel(src_cfg, initialize_visual=False)
     src_ckpt = tmp_path / "crzr.ckpt"
@@ -248,37 +345,9 @@ def test_progressive_frontier_scorers_equivariance_loss_and_reload(tmp_path):
         "state_dict": {"agent._model." + k: v for k, v in src_model.state_dict().items()},
         "ema_state_dict": {"_model." + k: v.detach().clone() for k, v in src_model.named_parameters() if v.requires_grad},
     }, src_ckpt)
-
-    for arch in ("crzr_res", "wm_shared_vit", "wm_dual_vit"):
-        cfg = DinoDriftConfig(architecture_mode="crzr", supervision_mode="frontier_pdm", frontier_arch=arch)
-        scorer = build_frontier_scorer(cfg, load_w4s=False).eval()
-        out = scorer(poses, scene, ego, base_logits=base, scene_w4s=scene_w4s if arch == "wm_dual_vit" else None)
-        assert out["subscore_logits"].shape == (2, 20, 5)
-        if arch == "crzr_res":
-            # Zero-initialized delta_head starts at exact CRZR base_logits.
-            torch.testing.assert_close(out["subscore_logits"], base, atol=1e-6, rtol=0)
-        else:
-            assert not any(p.requires_grad for p in scorer.ref.hist_encoding.parameters())
-            if arch == "wm_dual_vit":
-                assert not any(p.requires_grad for p in scorer.ref.vision.parameters())
-        # Permutation equivariance across candidate ordering
-        out_p = scorer(
-            poses[:, perm], scene, ego, base_logits=base[:, perm],
-            scene_w4s=scene_w4s if arch == "wm_dual_vit" else None,
-        )
-        torch.testing.assert_close(out_p["subscore_logits"], out["subscore_logits"][:, perm], atol=1e-5, rtol=1e-4)
-
-        # Pure conditional BCE + Expected PDMS Regret backward
-        scorer.train()
-        logits = scorer.predict_logits(
-            poses, scene, ego, base_logits=base, scene_w4s=scene_w4s if arch == "wm_dual_vit" else None,
-        )
-        loss, bce, reg = frontier_pdm_loss(logits, labels, pdms, regret_weight=1.5)
-        loss.backward()
-        assert torch.isfinite(loss) and torch.isfinite(bce) and torch.isfinite(reg)
-
-        # Export and auto-detect reload (without specifying frontier_arch in config)
-        exported_path = tmp_path / f"{arch}.ckpt"
-        reloaded = recording.export_frontier_checkpoint(src_ckpt, scorer.eval(), {"arch": arch}, exported_path)
-        assert reloaded.config.supervision_mode == "frontier_pdm"
-        assert reloaded.config.frontier_arch == arch
+    exported_path = tmp_path / "frontier.ckpt"
+    reloaded = recording.export_frontier_checkpoint(src_ckpt, scorer.eval(), {"loss": "stage_a"}, exported_path)
+    assert reloaded.config.supervision_mode == "frontier_pdm"
+    assert not reloaded.requires_scene and not reloaded.requires_metric_cache
+    assert reloaded._model.final_selector.aux_head is None
+    assert not hasattr(reloaded._model.final_selector.world_model, "vision")

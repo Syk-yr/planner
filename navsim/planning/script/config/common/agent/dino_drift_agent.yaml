@@ -89,10 +89,14 @@ config:
   frontier_device: 'cuda'
   frontier_producer_epochs: 20
   frontier_prior_weight: 1.2
-  frontier_regret_weight: 1.2
+  frontier_regret_weight: 1.5
   frontier_regret_temperature: 0.04
-  frontier_ref_lr_multiplier: 0.08
-  frontier_consensus_weight: 0.65
+  frontier_safe_scene_weight: 0.25
+  frontier_sasc_weight: 0.4
+  frontier_distill_weight: 1.0
+  frontier_ref_lr_multiplier: 0.15
+  frontier_adapter_lr_multiplier: 2.0
+  frontier_consensus_weight: 1.0
   frontier_val_bins: 4
   freeze_vision: false
   scene_tokens_cache_path: null

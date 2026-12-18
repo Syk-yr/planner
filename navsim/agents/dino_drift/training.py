@@ -47,8 +47,10 @@ def optimizer_groups(model, lr, config):
         decay = param.ndim > 1 and id(param) not in embeddings and name not in ("view_embedding", "vision.scene_embeds")
         if config.supervision_mode == "pdm_selector":
             rate = lr if name.startswith("selector.subscore_heads.") else lr * config.pdm_trunk_lr_multiplier
-        elif config.supervision_mode == "frontier_pdm" and name.startswith("final_selector.ref."):
+        elif config.supervision_mode == "frontier_pdm" and name.startswith("final_selector.world_model."):
             rate = lr * config.frontier_ref_lr_multiplier
+        elif config.supervision_mode == "frontier_pdm" and name.startswith("final_selector.scene_adapter."):
+            rate = lr * config.frontier_adapter_lr_multiplier
         else:
             rate = lr * config.visual_lr_multiplier if visual else lr
         key = (rate, config.weight_decay if decay else 0.)

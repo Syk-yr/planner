@@ -14,7 +14,7 @@ export PYTHONPATH="$NAVSIM_DEVKIT_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 mode=frontier
 if (( $# )) && [[ $1 != *=* ]]; then mode=$1; shift; fi
 case "$mode" in
-  frontier) EPOCHS="${EPOCHS:-6}" ;;
+  frontier) EPOCHS="${EPOCHS:-8}" ;;
   *) EPOCHS="${EPOCHS:-20}" ;;
 esac
 case "$mode" in
@@ -33,7 +33,7 @@ case "$mode" in
       "agent.config.pdm_trunk_lr_multiplier=${PDM_TRUNK_LR_MULT:-0.1}"
       trainer.params.strategy=auto "++trainer.params.devices=1")
     ;;
-  crzr|crzr-folds)
+  crzr)
     exp_name="${EXP_NAME:-crzr_drift_ep${EPOCHS}}"
     mode_args=(
       agent.config.architecture_mode=crzr
@@ -53,11 +53,15 @@ case "$mode" in
       "agent.config.frontier_prior_weight=${FRONTIER_PRIOR_WEIGHT:-1.2}"
       "agent.config.frontier_regret_weight=${FRONTIER_REGRET_WEIGHT:-1.5}"
       "agent.config.frontier_regret_temperature=${FRONTIER_REGRET_TEMP:-0.04}"
-      "agent.config.frontier_ref_lr_multiplier=${FRONTIER_REF_LR_MULT:-0.067}"
-      "agent.config.frontier_consensus_weight=${FRONTIER_CONSENSUS_WEIGHT:-0.65}"
+      "agent.config.frontier_safe_scene_weight=${FRONTIER_SAFE_SCENE_WEIGHT:-0.25}"
+      "agent.config.frontier_sasc_weight=${FRONTIER_SASC_WEIGHT:-0.4}"
+      "agent.config.frontier_distill_weight=${FRONTIER_DISTILL_WEIGHT:-1.0}"
+      "agent.config.frontier_ref_lr_multiplier=${FRONTIER_REF_LR_MULT:-0.15}"
+      "agent.config.frontier_adapter_lr_multiplier=${FRONTIER_ADAPTER_LR_MULT:-2.0}"
+      "agent.config.frontier_consensus_weight=${FRONTIER_CONSENSUS_WEIGHT:-1.0}"
       "agent.config.frontier_val_bins=${FRONTIER_VAL_BINS:-4}"
       "agent.config.teacher_checkpoint_path='$W4S_CKPT'"
-      "agent.lr=${FRONTIER_LR:-1.2e-4}"
+      "agent.lr=${FRONTIER_LR:-2.0e-4}"
       "agent.config.weight_decay=${FRONTIER_WEIGHT_DECAY:-2e-3}"
       "agent.config.warm_up_epoch=${FRONTIER_WARMUP_EPOCH:-0}"
       "seed=${FRONTIER_SEED:-42}"
@@ -71,12 +75,10 @@ case "$mode" in
     mode_args=(agent.config.architecture_mode=baseline
                agent.config.dedup_lat_scale=0 agent.config.positive_weight_mode=utility_softmax) ;;
   --help|-h)
-    echo "用法: $0 [crzr|crzr-folds|frontier|pdm|baseline] [Hydra 参数...]"
+    echo "用法: $0 [crzr|frontier|pdm|baseline] [Hydra 参数...]"
     echo "所有训练模式均通过 navsim/planning/script/run_training.py 执行，不包含数据处理。"
-    echo "  crzr-folds : 训练记录隔离的折内 CRZR（默认冻结 full 视觉骨干，仅训轻量 decoder+selector，自动复用已完成折并覆盖残缺折）。"
-    echo "               支持 FREEZE_VISION=true|false、FRONTIER_POOL_DIR、CKPT、FRONTIER_FOLDS、FRONTIER_PRODUCER、EPOCHS、BATCH_SIZE、CRZR_FOLD_LR、NUM_WORKERS。"
-    echo "  frontier   : 默认模式。读取 scripts/data/prepare_dino_drift_frontier.sh 准备的缓存训练核心 FrontierScorer，并导出 frontier.ckpt。"
-    echo "               支持 FRONTIER_PRIOR_WEIGHT、FRONTIER_REGRET_WEIGHT、FRONTIER_CONSENSUS_WEIGHT、EPOCHS、BATCH_SIZE、FRONTIER_LR、FRONTIER_SEED。"
+    echo "  frontier   : 默认模式。读取 scripts/data/prepare_dino_drift_frontier.sh 准备的缓存训练单视觉单解码器 FrontierScorer，并导出 frontier.ckpt。"
+    echo "               支持 FRONTIER_PRIOR_WEIGHT、FRONTIER_REGRET_WEIGHT、FRONTIER_SAFE_SCENE_WEIGHT、FRONTIER_SASC_WEIGHT、FRONTIER_DISTILL_WEIGHT、FRONTIER_CONSENSUS_WEIGHT、EPOCHS、BATCH_SIZE、FRONTIER_LR、FRONTIER_SEED。"
     echo "  crzr       : 训练全量一阶段 CRZR 生成器。"
     echo "  pdm        : 读取 scripts/data/prepare_dino_drift_pdm.sh 准备的固定候选，按 val/selected_pdms 选模。"
     echo "  baseline   : 训练基础 DINO-Drift 模型。"
@@ -90,116 +92,6 @@ if [[ ${CONDA_DEFAULT_ENV:-} != plan ]] && [[ -f /home/syk/miniconda3/etc/profil
 fi
 set -u
 unset DINO_CPU_AFFINITY
-
-if [[ $mode == crzr-folds ]]; then
-  pool="${FRONTIER_POOL_DIR:-$NAVSIM_EXP_ROOT/frontier_pool}"
-  ckpt="${CKPT:-$NAVSIM_EXP_ROOT/ckpt/crzr_drift_ep19.ckpt}"
-  folds="${FRONTIER_FOLDS:-3}"
-  freeze_vision="${FREEZE_VISION:-true}"
-  if [[ $freeze_vision == true ]]; then
-    BATCH_SIZE="${BATCH_SIZE:-128}"
-    fold_lr="${CRZR_FOLD_LR:-4e-4}"
-    fold_warmup="${CRZR_FOLD_WARMUP:-2}"
-  else
-    BATCH_SIZE="${BATCH_SIZE:-4}"
-    fold_lr="${CRZR_FOLD_LR:-2e-4}"
-    fold_warmup="${CRZR_FOLD_WARMUP:-3}"
-  fi
-  NUM_WORKERS="${NUM_WORKERS:-4}"
-  export OMP_NUM_THREADS="${FRONTIER_OMP_THREADS:-1}" OPENBLAS_NUM_THREADS="${FRONTIER_BLAS_THREADS:-1}"
-  export NVIDIA_TF32_OVERRIDE=0
-
-  jobs_file=$(mktemp "${TMPDIR:-/tmp}/frontier-fold-jobs.XXXXXXXX")
-  trap 'rm -f -- "$jobs_file"' EXIT
-  python -X faulthandler - "$pool" "$DINO_CACHE" "$W4S_CKPT" "$ckpt" "$NAVSIM_EXP_ROOT" "$folds" "$EPOCHS" "${FRONTIER_PRODUCER:-}" "$freeze_vision" "$jobs_file" <<'PY'
-import json, sys
-from pathlib import Path
-from navsim.agents.dino_drift.frontier_recording import prepare_fold_training_jobs, storage
-
-pool, cache, teacher, ckpt, exp_root, folds, epochs, producer, freeze_vision, out = sys.argv[1:11]
-jobs = prepare_fold_training_jobs(
-    pool, cache, teacher, ckpt, exp_root, int(folds), int(epochs), producer or None,
-)
-if jobs and freeze_vision == "true":
-    if not Path(ckpt).is_file():
-        raise FileNotFoundError(f"freeze_vision=true requires full CRZR checkpoint: {ckpt}")
-    plan = json.loads((Path(pool) / "plan.json").read_text())
-    scene_path = Path(storage(pool, plan)["train"]["scene_tokens"])
-    if not scene_path.is_file():
-        raise FileNotFoundError(
-            f"Missing cached train scene_tokens at {scene_path}. "
-            "Run 'FRONTIER_STEP=vision bash scripts/data/prepare_dino_drift_frontier.sh' first."
-        )
-with open(out, "w", encoding="utf-8") as stream:
-    for job in jobs:
-        stream.write(json.dumps(job) + "\n")
-PY
-
-  if [[ ! -s "$jobs_file" ]]; then
-    echo "所有 CRZR 生产者均已就绪，无需重复训练。"
-    exit 0
-  fi
-
-  extra_args=()
-  if [[ $NUM_WORKERS == 0 ]]; then extra_args+=(dataloader.params.prefetch_factor=null); fi
-
-  while IFS= read -r line; do
-    [[ -z "$line" ]] && continue
-    name=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$line")
-    run_dir=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["output_dir"])' "$line")
-    train_logs=$(python -c 'import json,sys; print(",".join(json.loads(sys.argv[1])["train_logs"]))' "$line")
-    fold_args=("agent.lr=$fold_lr" "agent.config.warm_up_epoch=$fold_warmup")
-    if [[ $freeze_vision == true && $name != full ]]; then
-      fold_args+=(
-        agent.config.freeze_vision=true
-        "agent.config.scene_tokens_cache_path='$pool'"
-        "agent.checkpoint_path='$ckpt'"
-      )
-      echo "[$name] 通过 run_training.py 训练冻结视觉折内 Decoder (batch=$BATCH_SIZE, epochs=$EPOCHS) -> $run_dir"
-    else
-      fold_args+=(agent.config.freeze_vision=false)
-      echo "[$name] 通过 run_training.py 训练全量折内 CRZR (batch=$BATCH_SIZE, epochs=$EPOCHS) -> $run_dir"
-    fi
-    python -X faulthandler "$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training.py" \
-      agent=dino_drift_agent \
-      agent.config.image_cache_codec=raw \
-      "train_test_split=$TRAIN_TEST_SPLIT" \
-      "experiment_name=frontier_recording_${name}" \
-      "output_dir='$run_dir'" \
-      "cache_path='$DINO_CACHE'" \
-      use_cache_without_dataset=true \
-      force_cache_computation=false \
-      "train_logs=[$train_logs]" \
-      "val_logs=[]" \
-      trainer.params.limit_val_batches=0 \
-      trainer.params.strategy=auto \
-      "++trainer.params.devices=1" \
-      "dataloader.params.batch_size=$BATCH_SIZE" \
-      "dataloader.params.num_workers=$NUM_WORKERS" \
-      "trainer.params.max_epochs=$EPOCHS" \
-      "${mode_args[@]}" \
-      "${fold_args[@]}" \
-      "${extra_args[@]}" \
-      "$@"
-    if [[ " $* " != *" --cfg "* ]]; then
-      python -X faulthandler - "$pool" "$DINO_CACHE" "$W4S_CKPT" "$ckpt" "$folds" "$EPOCHS" "$name" <<'PY'
-import sys
-from pathlib import Path
-from navsim.agents.dino_drift.frontier_recording import inspect_producer, plan_from_cache
-from navsim.agents.dino_drift.pdm_pool_cache import file_digest
-
-pool, cache, teacher, ckpt, folds, epochs, name = sys.argv[1:8]
-groups = plan_from_cache(cache, int(folds))
-full_sha = file_digest(ckpt) if name != "full" and Path(ckpt).is_file() else None
-info = inspect_producer(pool, groups, name, epochs=int(epochs), teacher=teacher, cache=cache, full_sha256=full_sha)
-if info is None:
-    raise RuntimeError(f"Training completed for {name}, but no valid final-epoch EMA checkpoint was found.")
-print(f"{name}: verified {info['checkpoint']} (freeze_vision={info['freeze_vision']}, sha256={info['sha256'][:12]})", flush=True)
-PY
-    fi
-  done < "$jobs_file"
-  exit 0
-fi
 
 if [[ $mode == pdm ]]; then
   pool="${PDM_CACHE:-$NAVSIM_EXP_ROOT/crzr_pdm_pool}"

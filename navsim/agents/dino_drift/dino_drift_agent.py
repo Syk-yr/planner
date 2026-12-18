@@ -46,7 +46,7 @@ def _model_keys(state):
 
 
 def _is_frontier_pdm_checkpoint(raw):
-    return any(k.startswith("final_selector.ref.future_predictor.") for k in raw)
+    return any(k.startswith("final_selector.world_model.future_predictor.") for k in raw)
 
 
 class DinoDriftAgent(AbstractAgent):

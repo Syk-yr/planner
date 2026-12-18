@@ -98,10 +98,14 @@ class DinoDriftConfig:
     frontier_device: str = "cuda"
     frontier_producer_epochs: int = 20
     frontier_prior_weight: float = 1.2
-    frontier_regret_weight: float = 1.2
+    frontier_regret_weight: float = 1.5
     frontier_regret_temperature: float = 0.04
-    frontier_ref_lr_multiplier: float = 0.08
-    frontier_consensus_weight: float = 0.65
+    frontier_safe_scene_weight: float = 0.25
+    frontier_sasc_weight: float = 0.4
+    frontier_distill_weight: float = 1.0
+    frontier_ref_lr_multiplier: float = 0.15
+    frontier_adapter_lr_multiplier: float = 2.0
+    frontier_consensus_weight: float = 1.0
     frontier_val_bins: int = 4
     freeze_vision: bool = False
     scene_tokens_cache_path: Optional[str] = None
@@ -183,10 +187,14 @@ class DinoDriftConfig:
             if (not math.isfinite(self.frontier_prior_weight) or self.frontier_prior_weight < 0
                     or not math.isfinite(self.frontier_regret_weight) or self.frontier_regret_weight < 0
                     or not math.isfinite(self.frontier_regret_temperature) or self.frontier_regret_temperature <= 0
+                    or not 0.0 <= self.frontier_safe_scene_weight <= 1.0
+                    or not math.isfinite(self.frontier_sasc_weight) or self.frontier_sasc_weight < 0
+                    or not math.isfinite(self.frontier_distill_weight) or self.frontier_distill_weight < 0
                     or not math.isfinite(self.frontier_ref_lr_multiplier) or self.frontier_ref_lr_multiplier <= 0
+                    or not math.isfinite(self.frontier_adapter_lr_multiplier) or self.frontier_adapter_lr_multiplier <= 0
                     or not 0.0 <= self.frontier_consensus_weight <= 1.0
                     or self.frontier_val_bins < 2):
-                raise ValueError("Invalid Frontier prior, regret, consensus, val_bins or reference LR parameters")
+                raise ValueError("Invalid Frontier prior, regret, sasc, distill, consensus, val_bins or LR parameters")
         if self.supervision_mode == "pdm_selector":
             if self.architecture_mode != "crzr" or self.teacher_type != "world4scorer" or self.num_modes != 20:
                 raise ValueError("Fixed-pool PDM training requires the 20-mode CRZR World4Scorer configuration")
